@@ -27,7 +27,7 @@ use objc2_app_kit::{
 	NSMenu, NSMenuItem, NSResponder, NSScreen, NSTextCursorAccessoryPlacement, NSTextInputClient,
 	NSTouch, NSTouchPhase, NSTouchTypeMask, NSTrackingArea, NSTrackingAreaOptions, NSView,
 	NSViewFrameDidChangeNotification, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
-	NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+	NSWindowStyleMask, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 #[cfg(feature = "tray")]
 use objc2_app_kit::{NSCellImagePosition, NSStatusBar, NSStatusItem, NSVariableStatusItemLength};
@@ -84,6 +84,37 @@ pub struct ViewConfig {
 	pub text_accessories: bool,
 }
 
+/// A window's full screen. macOS refuses the second of two transitions at
+/// once, as when a relaunch reopens several full-screen windows, so a toggle
+/// waits until no window is entering or leaving it.
+#[derive(Default)]
+struct FullScreen {
+	/// Entering or in full screen.
+	on:    Cell<bool>,
+	/// Entering or leaving it.
+	moves: Cell<bool>,
+	/// Asked to toggle, not started yet.
+	waits: Cell<bool>,
+}
+
+impl FullScreen {
+	/// Asks to toggle, or takes back a toggle that waits.
+	fn toggle(&self) {
+		self.waits.set(!self.waits.get());
+	}
+
+	/// Whether the window is in full screen once the toggle that waits ran.
+	const fn wanted(&self) -> bool {
+		self.on.get() != self.waits.get()
+	}
+
+	/// Whether to start the toggle that waits, given that a window is
+	/// `moving`; once.
+	fn starts(&self, moving: bool) -> bool {
+		!moving && self.waits.take()
+	}
+}
+
 /// The app together with the host handle it is called with.
 pub struct Client {
 	/// The application.
@@ -105,7 +136,8 @@ pub enum Deferred {
 	Zoom,
 	/// `zoom:` unless zoomed or in full screen.
 	Maximize,
-	/// `toggleFullScreen:`.
+	/// `toggleFullScreen:` if the toggle still waits and no window's
+	/// transition runs.
 	ToggleFullScreen,
 	/// Close the window (`close`, which skips `windowShouldClose:`).
 	Close,
@@ -249,6 +281,8 @@ impl Clock {
 enum Queued {
 	/// An event to deliver.
 	Event(Event),
+	/// A replacement needs the app's answer before falling back to keys.
+	Replace { suffix: String, text: String },
 	/// A resize (+ synchronous frame) to run; `coalesce` as passed to
 	/// [`StencilView::notify_resize`].
 	Resize { coalesce: bool },
@@ -272,6 +306,8 @@ pub struct ViewIvars {
 	/// Inside the `attach` of a window that shows once attached: its frames
 	/// draw and present as on screen ([`StencilView::opening`]).
 	opening: Cell<bool>,
+	/// AppKit is ordering the window front ([`StencilView::while_showing`]).
+	showing: Cell<bool>,
 	/// Events and resizes that arrived re-entrantly.
 	queued: RefCell<Vec<Queued>>,
 	/// A [`Proxy::wake`](crate::Proxy::wake) waits on the main queue; shared
@@ -338,6 +374,9 @@ pub struct ViewIvars {
 	ime: Cell<bool>,
 	/// Keys' editing commands are what PCs bind them to (`set_pc_keys`).
 	pc_keys: Cell<bool>,
+	/// Held keys type again instead of going to the input system
+	/// (`set_key_repeat`).
+	key_repeat: Cell<bool>,
 	/// Current IME marked text.
 	marked: RefCell<String>,
 	/// IME selection inside `marked`, in UTF-16 units.
@@ -348,11 +387,14 @@ pub struct ViewIvars {
 	typed: RefCell<String>,
 	/// Inside `viewWillStartLiveResize` / `viewDidEndLiveResize`.
 	live_resizing: Cell<bool>,
-	/// Entering or in full screen.
-	fullscreen: Cell<bool>,
+	/// Whether the window is in full screen, moving or waiting to.
+	fullscreen: FullScreen,
 	/// The window's frame (screen coordinates) before `zoom:` last zoomed
 	/// it, until it zooms back.
 	unzoomed: Cell<Option<NSRect>>,
+	/// The window's frame (screen coordinates) before it last entered full
+	/// screen.
+	windowed: Cell<NSRect>,
 	/// Last reported dark appearance.
 	dark: Cell<bool>,
 	/// Last reported Reduce Motion setting.
@@ -430,6 +472,7 @@ impl ViewIvars {
 			client: RefCell::new(None),
 			attached: Cell::new(false),
 			opening: Cell::new(false),
+			showing: Cell::new(false),
 			queued: RefCell::new(Vec::new()),
 			wake_queued: Arc::new(AtomicBool::new(false)),
 			clock: RefCell::new(None),
@@ -458,12 +501,14 @@ impl ViewIvars {
 			caret: Cell::new(None),
 			ime: Cell::new(true),
 			pc_keys: Cell::new(false),
+			key_repeat: Cell::new(false),
 			marked: RefCell::new(String::new()),
 			marked_selection: Cell::new(NSRange::new(0, 0)),
 			typed: RefCell::new(String::new()),
 			live_resizing: Cell::new(false),
-			fullscreen: Cell::new(false),
+			fullscreen: FullScreen::default(),
 			unzoomed: Cell::new(None),
+			windowed: Cell::new(NSRect::ZERO),
 			dark: Cell::new(false),
 			reduce_motion: Cell::new(false),
 			reduce_transparency: Cell::new(false),
@@ -829,6 +874,22 @@ define_class!(
 				self.ivars().typed.borrow_mut().clear();
 				return;
 			}
+			// A held key types again. The input system would read the repeats as
+			// press-and-hold; a composition still gets them, and so does a key
+			// the input method typed as other text (full-width `，` for `,`).
+			if event.isARepeat()
+				&& self.ivars().key_repeat.get()
+				&& self.ivars().marked.borrow().is_empty()
+				&& self.is_first_responder()
+				&& let Some(text) = input::repeated_text(
+					event.modifierFlags(),
+					event.characters().map_or_default(|chars| chars.to_string()),
+				)
+				&& *self.ivars().typed.borrow() == text
+			{
+				self.dispatch_ns(event, Event::Text(text));
+				return;
+			}
 			// A key a web view left unhandled comes up the responder chain
 			// here: the document's text input is not its to type into.
 			if self.ivars().caret.get().is_some() && self.is_first_responder() {
@@ -1113,27 +1174,16 @@ define_class!(
 		fn insert_text(&self, string: &AnyObject, replacement: NSRange) {
 			let text = ns_text(string);
 			let iv = self.ivars();
-			// A composition's commit replaces the marked text; otherwise the
-			// range is in what was typed before (the press-and-hold accent
-			// menu replacing the `e` typed as the key went down with `é`),
-			// which Backspace takes back as typing would.
-			let replaced = if iv.marked.borrow().is_empty() {
-				input::typed_replaced(&iv.typed.borrow(), replacement)
+			// A composition replaces the marked text. Otherwise the accent
+			// menu, for example, replaces a suffix of the previous commit.
+			let suffix = if iv.marked.borrow().is_empty() {
+				input::typed_replaced(&iv.typed.borrow(), replacement).to_owned()
 			} else {
-				0
+				String::new()
 			};
 			self.end_composition();
-			for _ in 0..replaced {
-				self.tap_backspace();
-			}
-			{
-				let mut typed = iv.typed.borrow_mut();
-				typed.clear();
-				typed.push_str(&text);
-			}
-			if !text.is_empty() {
-				self.dispatch(Event::Text(text));
-			}
+			iv.typed.borrow_mut().clone_from(&text);
+			self.commit_text(suffix, text);
 		}
 
 		#[unsafe(method(doCommandBySelector:))]
@@ -1347,8 +1397,36 @@ impl StencilView {
 		iv.accessibility.attached(self);
 	}
 
+	/// Runs `frame` now for a window its app shows right after: the view
+	/// counts as visible meanwhile ([`Self::opening`]), so the frame presents
+	/// ahead of the window, as [`Self::attach`]'s does. A shown window's
+	/// display link takes several refreshes to start, and the window would
+	/// stay empty until its first tick.
+	pub(crate) fn frame_before_showing(&self, frame: impl FnOnce(FrameTime)) {
+		let iv = self.ivars();
+		let now = CACurrentMediaTime();
+		iv.frame_requested.set(false);
+		iv.frame_gate.ran(now);
+		iv.opening.set(true);
+		frame(FrameTime { now, target: now });
+		iv.opening.set(false);
+	}
+
+	/// Runs `show`, which orders the window front: the events AppKit sends
+	/// the app from inside it are not yet the run loop's.
+	pub(crate) fn while_showing(&self, show: impl FnOnce()) {
+		let outer = self.ivars().showing.replace(true);
+		show();
+		self.ivars().showing.set(outer);
+	}
+
+	/// Whether [`Self::while_showing`] runs.
+	pub(crate) fn showing(&self) -> bool {
+		self.ivars().showing.get()
+	}
+
 	/// Whether the view is inside the `attach` of a window that shows once
-	/// attached ([`Host::visible`]).
+	/// attached, or the frame before a window shows ([`Host::visible`]).
 	pub(crate) fn opening(&self) -> bool {
 		self.ivars().opening.get()
 	}
@@ -1423,7 +1501,7 @@ impl StencilView {
 			return;
 		}
 		if let Some(window) = self.window() {
-			let fullscreen = iv.fullscreen.get();
+			let fullscreen = iv.fullscreen.on.get();
 			let native = fullscreen || iv.decorations.get() == Decorations::Server;
 			window::show_traffic_lights(&window, native);
 			if native && !fullscreen {
@@ -1471,7 +1549,7 @@ impl StencilView {
 	pub(crate) fn traffic_lights_inset(&self) -> f64 {
 		let iv = self.ivars();
 		if !iv.config.chrome.is_switchable()
-			|| iv.fullscreen.get()
+			|| iv.fullscreen.on.get()
 			|| iv.decorations.get() == Decorations::Client
 		{
 			return 0.0;
@@ -1490,7 +1568,7 @@ impl StencilView {
 		let iv = self.ivars();
 		if iv.config.chrome.is_frameless() {
 			Decorations::Client
-		} else if iv.fullscreen.get() || iv.config.chrome == Chrome::System {
+		} else if iv.fullscreen.on.get() || iv.config.chrome == Chrome::System {
 			Decorations::Server
 		} else {
 			iv.decorations.get()
@@ -1513,15 +1591,54 @@ impl StencilView {
 	/// full-screen titlebar shows the native traffic lights even where the
 	/// app draws its own.
 	pub(crate) fn set_fullscreen(&self, on: bool) {
-		if self.ivars().fullscreen.replace(on) != on {
+		if self.ivars().fullscreen.on.replace(on) != on {
+			// Already in full screen when it failed to leave it.
+			if on
+				&& let Some(window) = self.window()
+				&& !window.styleMask().contains(NSWindowStyleMask::FullScreen)
+			{
+				self.ivars().windowed.set(window.frame());
+			}
 			self.dispatch(Event::Fullscreen(on));
 		}
 		self.layout_traffic_lights();
 	}
 
+	/// Toggles full screen after the current callback returns and any
+	/// window's transition ended; a second call before that takes it back.
+	pub(crate) fn toggle_fullscreen(&self) {
+		self.ivars().fullscreen.toggle();
+		self.defer(Deferred::ToggleFullScreen);
+	}
+
+	/// Notes that a full-screen transition began or ended.
+	pub(crate) fn set_fullscreen_moves(&self, on: bool) {
+		self.ivars().fullscreen.moves.set(on);
+		if !on {
+			// macOS ignores a toggle of the window whose end it is telling.
+			DispatchQueue::main().post(start_waiting_fullscreen);
+		}
+	}
+
 	/// Entering or in full screen.
 	pub(crate) fn is_fullscreen(&self) -> bool {
-		self.ivars().fullscreen.get()
+		self.ivars().fullscreen.on.get()
+	}
+
+	/// Whether the window is in full screen once a toggle that waits ran.
+	pub(crate) fn wants_fullscreen(&self) -> bool {
+		self.ivars().fullscreen.wanted()
+	}
+
+	/// The frame (screen coordinates) the window had before full screen,
+	/// moved onto the display its Space is on now (Mission Control moves a
+	/// full-screen Space between displays).
+	pub(crate) fn windowed(&self) -> NSRect {
+		let frame = self.ivars().windowed.get();
+		self
+			.window()
+			.and_then(|window| window.screen())
+			.map_or(frame, |screen| window::within(frame, screen.visibleFrame()))
 	}
 
 	/// Notes the frame the window is about to zoom from
@@ -2019,6 +2136,11 @@ impl StencilView {
 	/// ([`Host::set_pc_keys`]).
 	pub(crate) fn set_pc_keys(&self, on: bool) {
 		self.ivars().pc_keys.set(on);
+	}
+
+	/// See [`Host::set_key_repeat`](super::host::Host::set_key_repeat).
+	pub(crate) fn set_key_repeat(&self, on: bool) {
+		self.ivars().key_repeat.set(on);
 	}
 
 	/// Turns input methods on (the default) or off in focused text fields.
@@ -2570,6 +2692,7 @@ impl StencilView {
 					Queued::Event(event) => {
 						self.dispatch(event);
 					},
+					Queued::Replace { suffix, text } => self.commit_text(suffix, text),
 					Queued::Resize { coalesce } => self.notify_resize(coalesce),
 					Queued::Wake => self.wake(),
 					Queued::Terminate => {
@@ -2616,7 +2739,12 @@ impl StencilView {
 				}
 			},
 			Deferred::ToggleFullScreen => {
-				if let Some(window) = self.window() {
+				let moving = window::open_views()
+					.iter()
+					.any(|view| view.ivars().fullscreen.moves.get());
+				if self.ivars().fullscreen.starts(moving)
+					&& let Some(window) = self.window()
+				{
 					window.toggleFullScreen(None);
 				}
 			},
@@ -2869,6 +2997,30 @@ impl StencilView {
 		self.addTrackingArea(&area);
 	}
 
+	/// Fields can replace the exact suffix. Opaque clients such as a PTY
+	/// still get one Backspace per Unicode scalar followed by the commit.
+	fn commit_text(&self, suffix: String, text: String) {
+		if !suffix.is_empty() {
+			if self.is_busy() {
+				let iv = self.ivars();
+				iv.queued
+					.borrow_mut()
+					.push(Queued::Replace { suffix, text });
+				return;
+			}
+			let erase = suffix.chars().count();
+			if self.dispatch(Event::ReplaceText { suffix, text: text.clone() }) {
+				return;
+			}
+			for _ in 0..erase {
+				self.tap_backspace();
+			}
+		}
+		if !text.is_empty() {
+			self.dispatch(Event::Text(text));
+		}
+	}
+
 	/// A Backspace press and release as the app gets typing one: the key,
 	/// then, unless the app took it, the text system's `deleteBackward:`.
 	fn tap_backspace(&self) {
@@ -2920,6 +3072,16 @@ pub(super) fn ns_text(object: &AnyObject) -> String {
 	}
 }
 
+/// Starts the full-screen toggles that waited for a window's transition; its
+/// own then holds back those after the first.
+fn start_waiting_fullscreen() {
+	for view in window::open_views() {
+		if view.ivars().fullscreen.waits.get() {
+			view.defer(Deferred::ToggleFullScreen);
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::ptr::NonNull;
@@ -2933,6 +3095,24 @@ mod tests {
 	thread_local! {
 		static FRAME_PENDING: Cell<bool> = const { Cell::new(false) };
 		static DELIVERED_INTERVAL: Cell<Option<f64>> = const { Cell::new(None) };
+	}
+
+	/// A screen block asks for full screen while another window's transition
+	/// runs and ends before that does: its window must not enter afterwards.
+	#[test]
+	fn full_screen_taken_back_while_it_waits_never_starts() {
+		let window = FullScreen::default();
+		window.toggle();
+		assert!(!window.starts(true));
+		assert!(window.wanted(), "the block's end sees full screen to leave");
+		window.toggle();
+		assert!(!window.wanted());
+		assert!(!window.starts(false));
+
+		window.toggle();
+		assert!(!window.starts(true));
+		assert!(window.starts(false), "one still wanted starts");
+		assert!(!window.starts(false), "once");
 	}
 
 	#[test]

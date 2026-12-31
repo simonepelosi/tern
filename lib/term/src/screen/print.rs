@@ -38,7 +38,7 @@ impl Screen {
 		// stops holding typing for it (`hermes` without its Tern frontend).
 		self.shell.command_drew |= !self.shell.command_hello;
 		let bytes = text.as_bytes();
-		self.writing_row(self.cursor.row);
+		self.writing_row();
 		if ascii
 			&& let Some(&last) = bytes.last()
 			&& self.can_draw_ascii()
@@ -196,7 +196,7 @@ impl Screen {
 		};
 		let mut n = n.clamp(1, REP_MAX);
 		if c.is_ascii() && is_printable_ascii(c as u8) && self.can_draw_ascii() {
-			self.writing_row(self.cursor.row);
+			self.writing_row();
 			let cell = self.text_cell(c);
 			self.draw_ascii_rows(n, |line, col, span| line.repeat_cell(col, col + span.len(), cell));
 			return;
@@ -637,7 +637,7 @@ impl Screen {
 		self.linefeed();
 		self.cursor.col = 0;
 		self.cursor.wrap_pending = false;
-		self.writing_row(self.cursor.row);
+		self.writing_row();
 	}
 
 	/// Text is about to land on row `row`. kitty clears a selection touching
@@ -649,7 +649,21 @@ impl Screen {
 	/// the row is erased. Not behind a `ConPTY`: it repaints rows from a
 	/// screen of its own that never saw the anchor (`Write-Progress`
 	/// restoring what it covered), which takes nothing back.
-	fn writing_row(&mut self, row: usize) {
+	fn writing_row(&mut self) {
+		// A precmd hook can step back up to append a time to the last
+		// output line. A lens took that line out of the grid. Give the
+		// annotation the empty row below it, keeping its column.
+		if let Some(key) = self.shell.finished_lens
+			&& self.grid[self.cursor.row].surface == Some(key)
+		{
+			self.shell.finished_lens = None;
+			if self.cursor.row < self.vt.bottom
+				&& super::surface::holds_nothing(&self.grid[self.cursor.row + 1])
+			{
+				self.cursor.row += 1;
+			}
+		}
+		let row = self.cursor.row;
 		self.clear_selection_on_line(row);
 		if !self.behind_conpty()
 			&& let Some(line) = self.grid.get_mut(row)

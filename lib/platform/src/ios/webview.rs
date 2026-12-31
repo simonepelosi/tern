@@ -88,9 +88,11 @@ extern_protocol!(
 /// Where a web view reports to.
 pub struct Target {
 	/// The id the app knows it by.
-	id:   WebViewId,
+	id:    WebViewId,
 	/// The app's view (its superview).
-	view: Weak<StencilView>,
+	view:  Weak<StencilView>,
+	/// The app is asking for focus right now: any other focus is a press's.
+	asked: Cell<bool>,
 }
 
 impl Target {
@@ -118,7 +120,12 @@ define_class!(
 			// SAFETY: forwarding the same selector to WKWebView.
 			let became: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
 			if became {
-				self.ivars().report(WebViewEvent::Focus(true));
+				let target = self.ivars();
+				target.report(if target.asked.get() {
+					WebViewEvent::Focus(true)
+				} else {
+					WebViewEvent::PointerFocus
+				});
 			}
 			became
 		}
@@ -395,7 +402,11 @@ impl WebView {
 		// `initWithFrame:configuration:` is WKWebView's designated initializer.
 		let web: Retained<Self> = unsafe {
 			let configuration: Retained<AnyObject> = msg_send![class, new];
-			let this = Self::alloc(mtm).set_ivars(Target { id, view: Weak::from(view) });
+			let this = Self::alloc(mtm).set_ivars(Target {
+				id,
+				view: Weak::from(view),
+				asked: Cell::new(false),
+			});
 			msg_send![super(this), initWithFrame: frame(rect), configuration: &*configuration]
 		};
 		// Safari's Web Inspector on a Mac (iOS 16.4+, [`WebViews::inspect`]).
@@ -404,7 +415,11 @@ impl WebView {
 			// BOOL.
 			let _: () = unsafe { msg_send![&*web, setInspectable: true] };
 		}
-		let watcher = Watcher::install(mtm, &web, Target { id, view: Weak::from(view) });
+		let watcher = Watcher::install(mtm, &web, Target {
+			id,
+			view: Weak::from(view),
+			asked: Cell::new(false),
+		});
 		web.load(url);
 		(web, watcher)
 	}
@@ -486,13 +501,39 @@ impl WebView {
 		}
 	}
 
+	/// Zooms the page by `zoom` (positive; 1: none): its viewport is the
+	/// view's size over it, drawn `zoom` times as large.
+	///
+	/// iOS lays a page out at the viewport its `<meta name="viewport">` asks
+	/// for. `pageZoom` scales the content but not that viewport, so a
+	/// `width=device-width` page ends short of the view's edge below 1 and
+	/// past it above. The view scale divides the viewport too. A `WebKit`
+	/// without that private property shows the page unzoomed.
+	/// Any `zoom` that is not positive and finite counts as 1: `WebKit` raises
+	/// an exception for it.
+	fn zoom_page(&self, zoom: f64) {
+		let zoom = if zoom > 0.0 && zoom.is_finite() {
+			zoom
+		} else {
+			1.0
+		};
+		if self.class().responds_to(sel!(_setViewScale:)) {
+			// SAFETY: selector presence checked on the line above; it takes a
+			// positive CGFloat (does nothing when unchanged), on the main
+			// thread.
+			let _: () = unsafe { msg_send![self, _setViewScale: zoom] };
+		}
+	}
+
 	/// Gives it keyboard focus, or hands focus back to the app's view while
 	/// the page holds it (its content view, a subview, is first responder:
 	/// the web view itself never is).
 	fn focus(&self, on: bool) {
 		if on {
+			self.ivars().asked.set(true);
 			// SAFETY: `becomeFirstResponder` takes nothing and returns a BOOL.
 			let _: bool = unsafe { msg_send![self, becomeFirstResponder] };
+			self.ivars().asked.set(false);
 		} else if holds_first_responder(self)
 			&& let Some(view) = self.ivars().view.load()
 		{
@@ -642,14 +683,7 @@ impl Entry {
 			self.bars.set(look.scrollbars);
 			self.web.show_scrollbars(look.scrollbars);
 		}
-		// SAFETY: `pageZoom` is a CGFloat property (iOS 14+), accessed on the
-		// main thread.
-		unsafe {
-			let current: f64 = msg_send![&*self.web, pageZoom];
-			if (current - look.page_zoom).abs() > 1e-6 {
-				let _: () = msg_send![&*self.web, setPageZoom: look.page_zoom];
-			}
-		}
+		self.web.zoom_page(look.page_zoom);
 		let uneven = even.is_none().then_some(radius);
 		drop(look);
 		let tilt = layer_of(&self.tilt);
@@ -862,7 +896,7 @@ impl WebViews {
 		let Some(web) = self.get(id) else {
 			return Some(Err(stencil_i18n::tr!("web_error.page_gone").into_owned()));
 		};
-		let target = Target { id, view: web.ivars().view.clone() };
+		let target = Target { id, view: web.ivars().view.clone(), asked: Cell::new(false) };
 		crate::webcall::wk_find(web, text, backwards, move |answer| {
 			target.report(WebViewEvent::Answer { call, result: Ok(answer) });
 		});

@@ -711,7 +711,8 @@ fn act(app: &mut Tern, a: Act) {
 		},
 		(Act::OpenBrowser, Target::Url { url, hyperlink }) => {
 			via(app, url, hyperlink, move |app, url| {
-				if !super::routed_link(app, pane, &url, Modifiers::default()) {
+				if !super::routed_link(app, pane, &url, Modifiers::default(), super::LinkOrigin::InApp)
+				{
 					app.system.open_url(url);
 				}
 			});

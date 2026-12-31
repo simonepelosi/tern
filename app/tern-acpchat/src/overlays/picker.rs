@@ -35,6 +35,8 @@ pub use level::Level;
 
 /// The key of the sessions picker (fed pages of `session/list`).
 pub const SESSIONS: &str = "sessions";
+/// The key of the settings picker (fed updated config options).
+pub const CONFIG: &str = "config";
 
 /// What picking a row does.
 #[derive(Clone, Debug)]
@@ -411,42 +413,13 @@ impl Picker {
 	/// model's with the thinking slider `level`.
 	pub fn config(options: &[acp::SessionConfigOption], level: Option<&Level>) -> Self {
 		let mut picker = Self::new(
-			"config",
+			CONFIG,
 			stencil_i18n::tr!("overlays_picker.title_config").into_owned(),
 			"settings",
 			"overlays_picker.noun_config",
 		);
 		picker.verb = "overlays_picker.verb_change";
-		picker.rows = options
-			.iter()
-			.map(|o| {
-				let (value, pick) = match &o.kind {
-					acp::SessionConfigKind::Select(s) => {
-						let pick = if o.category == Some(acp::SessionConfigOptionCategory::Model) {
-							Pick::Models(Box::new((o.clone(), level.cloned())))
-						} else {
-							Pick::Values(Box::new(o.clone()))
-						};
-						(current_name(s).unwrap_or_default().to_owned(), pick)
-					},
-					acp::SessionConfigKind::Boolean(b) => {
-						(toggle(b.current_value), Pick::Flip(o.id.clone(), b.current_value))
-					},
-					_ => (String::new(), Pick::Nothing),
-				};
-				let mut facts = Map::new();
-				facts.insert("value".into(), Value::String(value));
-				Row {
-					id: o.id.0.to_string(),
-					label: o.name.clone(),
-					detail: o.description.clone(),
-					group: None,
-					facts,
-					title: None,
-					pick,
-				}
-			})
-			.collect();
+		picker.rows = config_rows(options, level);
 		picker.selected = picker.rows.first().map(|r| r.id.clone());
 		picker
 	}
@@ -732,6 +705,41 @@ impl Picker {
 		}
 		Step::Stay
 	}
+}
+
+/// The rows of `/config` for `options`, with the model row's thinking slider
+/// `level`.
+fn config_rows(options: &[acp::SessionConfigOption], level: Option<&Level>) -> Vec<Row> {
+	options
+		.iter()
+		.map(|o| {
+			let (value, pick) = match &o.kind {
+				acp::SessionConfigKind::Select(s) => {
+					let pick = if o.category == Some(acp::SessionConfigOptionCategory::Model) {
+						Pick::Models(Box::new((o.clone(), level.cloned())))
+					} else {
+						Pick::Values(Box::new(o.clone()))
+					};
+					(current_name(s).unwrap_or_default().to_owned(), pick)
+				},
+				acp::SessionConfigKind::Boolean(b) => {
+					(toggle(b.current_value), Pick::Flip(o.id.clone(), b.current_value))
+				},
+				_ => (String::new(), Pick::Nothing),
+			};
+			let mut facts = Map::new();
+			facts.insert("value".into(), Value::String(value));
+			Row {
+				id: o.id.0.to_string(),
+				label: o.name.clone(),
+				detail: o.description.clone(),
+				group: None,
+				facts,
+				title: None,
+				pick,
+			}
+		})
+		.collect()
 }
 
 /// The row of a stored session; `folder` is the folder it shows (another
@@ -1105,7 +1113,17 @@ impl Overlay for Picker {
 						.map(|r| r.id.clone());
 				}
 			},
-			Feed::Agents(_) | Feed::TrafficAppend(_) => {},
+			Feed::Config { options, level } if self.key == CONFIG => {
+				self.rows = config_rows(&options, level.as_ref());
+				if self
+					.selected
+					.as_ref()
+					.is_none_or(|id| !self.rows.iter().any(|r| r.id == *id))
+				{
+					self.selected = self.rows.first().map(|r| r.id.clone());
+				}
+			},
+			Feed::Config { .. } | Feed::Agents(_) | Feed::TrafficAppend(_) => {},
 		}
 	}
 }
@@ -1430,5 +1448,79 @@ mod tests {
 		assert!(matches!(picker.key_press(&Key::named("backspace")), Step::Stay));
 		assert_eq!(picker.confirm, None);
 		assert!(picker.notice.is_some());
+	}
+
+	#[test]
+	fn config_feed_refreshes_rows_sub_pickers_and_selection() {
+		let config =
+			|model: &str, effort: &str, fast: bool, mode: &str| -> Vec<acp::SessionConfigOption> {
+				serde_json::from_value(json!([
+					{"id": "model", "name": "Model", "category": "model", "type": "select",
+						"currentValue": model, "options": [
+							{"value": "sonnet", "name": "Sonnet"},
+							{"value": "opus", "name": "Opus"}]},
+					{"id": "effort", "name": "Reasoning effort", "category": "thought_level", "type": "select",
+						"currentValue": effort, "options": [
+							{"value": "low", "name": "Low"},
+							{"value": "high", "name": "High"}]},
+					{"id": "fast", "name": "Fast mode", "type": "boolean", "currentValue": fast},
+					{"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+						"currentValue": mode, "options": [
+							{"value": "auto", "name": "Auto review"},
+							{"value": "full", "name": "Full access"}]},
+				]))
+				.expect("config")
+			};
+		let initial = config("opus", "high", false, "auto");
+		let mut picker = Picker::config(&initial, Level::of(&initial[1]).as_ref());
+		picker.action(Action::Select("mode".into()));
+		picker.query = "m".into();
+
+		let updated = config("sonnet", "low", true, "full");
+		picker.feed(Feed::Config { options: updated.clone(), level: Level::of(&updated[1]) });
+		assert_eq!(picker.selected.as_deref(), Some("mode"));
+		assert_eq!(picker.query, "m");
+		let value = |p: &Picker, id: &str| {
+			p.rows
+				.iter()
+				.find(|r| r.id == id)
+				.and_then(|r| r.facts.get("value"))
+				.and_then(Value::as_str)
+				.map(str::to_owned)
+		};
+		assert_eq!(value(&picker, "model").as_deref(), Some("Sonnet"));
+		assert_eq!(value(&picker, "effort").as_deref(), Some("Low"));
+		assert_eq!(value(&picker, "fast").as_deref(), Some("on"));
+		assert_eq!(value(&picker, "mode").as_deref(), Some("Full access"));
+
+		let Step::Run(Effect::Open(modes)) = picker.action(Action::Activate("mode".into())) else {
+			panic!("activating mode opens its values picker");
+		};
+		let modes_node = modes.node("layer.modes");
+		assert_eq!(modes_node.props().get("current"), Some(&json!(["full"])));
+		assert_eq!(modes_node.props().get("selected"), Some(&json!("full")));
+
+		let Step::Run(Effect::Open(models)) = picker.action(Action::Activate("model".into())) else {
+			panic!("activating model opens the model switcher");
+		};
+		let models_node = models.node("layer.models");
+		assert_eq!(models_node.props().get("current"), Some(&json!(["sonnet"])));
+		assert_eq!(
+			models_node
+				.props()
+				.get("level")
+				.and_then(|l| l.get("value")),
+			Some(&json!("low"))
+		);
+
+		// Dropping the selected row falls back to the first remaining row.
+		picker.feed(Feed::Config { options: updated[..2].to_vec(), level: Level::of(&updated[1]) });
+		assert_eq!(picker.selected.as_deref(), Some("model"));
+
+		// Non-config pickers ignore Feed::Config.
+		let mut other = Picker::values(&initial[3]).expect("a select option");
+		other.feed(Feed::Config { options: updated, level: None });
+		assert_eq!(other.current.as_deref(), Some("auto"));
+		assert_eq!(other.rows.len(), 2);
 	}
 }

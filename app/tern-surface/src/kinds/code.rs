@@ -1409,8 +1409,13 @@ impl CodeState {
 		ui.set_attr(el, "aria-expanded", if open { "true" } else { "false" });
 		// An open card keeps the title it hid and gives it back on closing.
 		if !hover.silences(el) {
-			let verb = if open { "Hide" } else { "Show" };
-			ui.set_attr(el, "title", format!("{verb} {}", line_span(*from, *to, '–')));
+			let span = line_span(*from, *to, '–');
+			let title = if open {
+				tr!("code.hide_span", span = span.as_str())
+			} else {
+				tr!("code.show_span", span = span.as_str())
+			};
+			ui.set_attr(el, "title", title);
 		}
 		#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 		enum LabelPart {

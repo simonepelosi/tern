@@ -298,7 +298,7 @@ fn request_reveal(doc: &mut Document, node: NodeId) {
 	}
 }
 
-pub(super) fn flush_reveal(doc: &mut Document) {
+pub fn flush_reveal(doc: &mut Document) {
 	if let Some(node) = doc.input.reveal.take()
 		&& doc.focused() == Some(node)
 	{
@@ -1006,20 +1006,23 @@ pub(super) fn select_word(doc: &mut Document, node: NodeId, pos: gfx::Vec2) -> O
 /// Pointer moved to `pos` while selecting in field `node` from `origin`, a
 /// range of the captured value. A value changed since (typing, an
 /// app setting it, undo) ends the drag: `origin` indexes text that is gone.
-pub(super) fn drag(doc: &mut Document, unit: Unit, origin: FieldSpan, pos: gfx::Vec2) {
+pub(super) fn drag(
+	doc: &mut Document,
+	unit: Unit,
+	origin: FieldSpan,
+	pos: gfx::Vec2,
+) -> Option<NodeId> {
 	let node = origin.node;
 	let Some(Range { start, end }) = origin.range(doc, node) else {
 		doc.input.drag = None;
-		return;
+		return None;
 	};
 	let origin = (start, end);
-	let Some(offset) = offset_at(doc, node, pos) else {
-		return;
-	};
+	let offset = offset_at(doc, node, pos)?;
 	let (caret, anchor) = match unit {
 		Unit::Char => (offset, origin.0),
 		// An input's paragraph is its whole value: nothing to extend.
-		Unit::Paragraph if !is_textarea(doc, node) => return,
+		Unit::Paragraph if !is_textarea(doc, node) => return None,
 		Unit::Word | Unit::Paragraph => {
 			let (a, b) = unit_at(doc, node, unit, offset);
 			if a < origin.0 {
@@ -1030,6 +1033,7 @@ pub(super) fn drag(doc: &mut Document, unit: Unit, origin: FieldSpan, pos: gfx::
 		},
 	};
 	select(doc, node, caret, anchor);
+	Some(node)
 }
 
 /// Field `node` gained focus (it is spell-checked from now on).

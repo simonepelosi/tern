@@ -375,6 +375,20 @@ pub(super) fn page_vars(app: &Tern, s: InlineStyle, bx: gfx::Rect, p: &Placed) -
 		.with_var("--pip-edge", Length::Px(EDGE))
 }
 
+/// Marks card `root`'s resize grips as holes in its own native page, or
+/// unmarks them.
+fn cut_grips(ui: &mut Document, root: NodeId, cut: bool) {
+	let grips: Vec<NodeId> = ui
+		.children(root)
+		.iter()
+		.copied()
+		.filter(|&n| ui.has_class(n, "tn-pip-grip"))
+		.collect();
+	for grip in grips {
+		ui.set_native_hole(grip, cut);
+	}
+}
+
 /// Toggles `PiP` `p`'s classes and names it for assistive technology.
 pub(super) fn classes(app: &mut Tern, root: NodeId, p: &Placed) {
 	let ui = &mut app.ui;
@@ -399,6 +413,10 @@ pub(super) fn classes(app: &mut Tern, root: NodeId, p: &Placed) {
 	// is not cut). Faded to see through (⌥ or typing), it leaves the page
 	// under it whole.
 	app.ui.set_native_hole(root, !see && !dodge);
+	// A focused page takes presses, so its grips must be cut out of it; a
+	// glancing page lets presses through, and a cut would only show a bare
+	// strip.
+	cut_grips(&mut app.ui, root, p.mode != Mode::Glance);
 	let name = app.session.pane(p.pane).map_or_default(|x| x.label());
 	let owner = app
 		.session
@@ -446,6 +464,7 @@ pub fn unfloat(app: &mut Tern, root: NodeId, id: u64) {
 	ui.remove_attr(root, "role");
 	ui.remove_attr(root, "aria-roledescription");
 	ui.set_native_hole(root, false);
+	cut_grips(ui, root, false);
 }
 
 /// Where card `b` shows now: its box plus whatever flight moves it.

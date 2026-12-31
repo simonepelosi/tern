@@ -552,6 +552,63 @@ fn a_program_surface_opening_aborts_the_capture() {
 }
 
 #[test]
+fn a_shell_timer_writing_back_above_the_prompt_keeps_the_block() {
+	for (rows, hooks) in [(3, 0), (8, 0), (8, 1), (3, 2)] {
+		let (mut s, _) = lensed(20, rows, 100);
+		s.feed(b"\x1b]133;A\x07$ ls\r\n");
+		s.feed(run("ls").as_bytes());
+		s.feed(b"a.txt\r\nb.txt\r\n\x1b]133;D;0\x07");
+		// Earlier hooks can write and clear the row below the block.
+		for _ in 0..hooks {
+			s.feed(b"X\r\x1b[K");
+		}
+		// Oh My Zsh's timer runs after the command end, before PS1.
+		s.feed(b"\x1b[A\x1b[14C");
+		s.feed(b" /0.0s\r\n\x1b]133;A\x07$ ");
+		assert_eq!(native(&s), ["a.txt", "b.txt"]);
+		assert_eq!(block(&s).and_then(Surface::block_raw), Some("a.txt\r\nb.txt\r\n"));
+		assert_eq!(s.scrollback_text(), "$ ls\na.txt\nb.txt\n               /0.0s\n$\n");
+	}
+}
+
+#[test]
+fn restoring_the_cursor_reclaims_the_saved_output_row() {
+	for (save, restore) in [("\x1b7", "\x1b8"), ("\x1b[s", "\x1b[u"), ("\x1b[?1048h", "\x1b[?1048l")]
+	{
+		let (mut s, _) = lensed(20, 6, 100);
+		s.feed(b"$ ls\r\n");
+		s.feed(save.as_bytes());
+		s.feed(run("ls").as_bytes());
+		s.feed(b"a.txt\r\n\x1b]133;D;0\x07");
+		assert_eq!(native(&s), ["a.txt"]);
+		s.feed(restore.as_bytes());
+		s.feed(b"replacement");
+		assert!(block(&s).is_none());
+		assert_eq!(s.scrollback_text(), "$ ls\nreplacement\n");
+	}
+}
+
+#[test]
+fn a_write_back_does_not_overwrite_text_below_the_block() {
+	let (mut s, _) = lensed(20, 6, 100);
+	s.feed(run("ls").as_bytes());
+	s.feed(b"a.txt\r\n\x1b]133;D;0\x07kept\r\x1b[Anew");
+	assert_eq!(s.scrollback_text(), "new\nkept\n");
+}
+
+#[test]
+fn a_cursor_move_alone_does_not_add_a_row_after_a_lens() {
+	let (mut s, _) = lensed(20, 6, 100);
+	s.feed(run("ls").as_bytes());
+	s.feed(b"a\r\n\x1b]133;D;0\x07\x1b[A\r\n\x1b]133;A\x07$ ");
+	assert_eq!(s.scrollback_text(), "a\n$\n");
+	// Once the prompt starts, a relative redraw can reclaim the row too.
+	s.feed(b"\x1b[A\rnew");
+	assert!(block(&s).is_none());
+	assert_eq!(s.scrollback_text(), "new\n$\n");
+}
+
+#[test]
 fn blocks_go_with_their_anchor_row() {
 	let (mut s, _) = lensed(20, 3, 3);
 	s.feed(run("ls").as_bytes());

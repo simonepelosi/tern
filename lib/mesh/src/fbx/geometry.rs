@@ -242,9 +242,6 @@ pub fn uv_names<'a>(node: Node<'_, 'a>) -> Vec<&'a [u8]> {
 	sets.into_iter().map(|s| s.1).collect()
 }
 
-/// Smoothing class of a corner whose polygon is shaded flat.
-const FLAT: u32 = u32::MAX;
-
 /// The polygons of a mesh.
 struct Polygons {
 	/// Control point of each corner.
@@ -696,31 +693,36 @@ fn computed_normals(
 			Mapping::Corner | Mapping::Vertex => {},
 		}
 	}
-	let classes: Vec<u32> = match stale {
-		Some(stale) => {
-			let mut ids: HashMap<(u32, [u32; 3]), u32> = HashMap::default();
-			(0..corners)
-				.map(|c| {
-					let n = stale
-						.get(at(c))
-						.map_or_default(|v| [v[0], v[1], v[2]].map(|f| (f as f32).to_bits()));
-					let next = ids.len() as u32;
-					*ids.entry((polygons.cp[c], n)).or_insert(next)
-				})
-				.collect()
-		},
-		None => polygons.cp.clone(),
+	let Some(stale) = stale else {
+		// Rejected faces still have corners, but cannot introduce control points.
+		let count = polygons
+			.cp
+			.iter()
+			.zip(&polygons.poly)
+			.filter_map(|(&cp, &poly)| valid[poly as usize].then_some(cp))
+			.max()
+			.map_or(0, |cp| cp as usize + 1);
+		return class_normals(&polygons.cp, count, polygons, &faces);
 	};
-	let count = classes.iter().map(|&c| c as usize + 1).max().unwrap_or(0);
-	class_normals(&classes, count, polygons, &faces)
+	let mut ids: HashMap<(u32, [u32; 3]), u32> = HashMap::default();
+	let classes: Vec<_> = (0..corners)
+		.map(|c| {
+			let n = stale
+				.get(at(c))
+				.map_or_default(|v| [v[0], v[1], v[2]].map(|f| (f as f32).to_bits()));
+			let next = ids.len() as u32;
+			*ids.entry((polygons.cp[c], n)).or_insert(next)
+		})
+		.collect();
+	class_normals(&classes, ids.len(), polygons, &faces)
 }
 
 /// Normals summing the face normals of the corners sharing a class.
 fn class_normals(classes: &[u32], count: usize, polygons: &Polygons, faces: &[DVec3]) -> Vec<Vec3> {
 	let mut acc = vec![DVec3::ZERO; count];
 	for (c, &k) in classes.iter().enumerate() {
-		if k != FLAT {
-			acc[k as usize] += faces[polygons.poly[c] as usize];
+		if let Some(sum) = acc.get_mut(k as usize) {
+			*sum += faces[polygons.poly[c] as usize];
 		}
 	}
 	classes
@@ -728,7 +730,7 @@ fn class_normals(classes: &[u32], count: usize, polygons: &Polygons, faces: &[DV
 		.enumerate()
 		.map(|(c, &k)| {
 			let face = faces[polygons.poly[c] as usize];
-			let sum = if k == FLAT { face } else { acc[k as usize] };
+			let sum = acc.get(k as usize).copied().unwrap_or(face);
 			let n = sum.as_vec3().normalize_or_zero();
 			if n == Vec3::ZERO {
 				face.as_vec3().normalize_or_zero()

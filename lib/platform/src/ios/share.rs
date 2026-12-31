@@ -8,11 +8,13 @@ use objc2::{
 };
 use objc2_foundation::{NSArray, NSString, NSURL};
 
-use super::{app::StencilViewController, menu, text::ns, view::StencilView};
-use crate::{DRect, Event, HostError, ShareData};
+use super::{app::StencilViewController, menu, share_end, text::ns, view::StencilView};
+use crate::{DRect, HostError, ShareData};
 
 /// Shows the share sheet for `data` from `controller`, pointing at `anchor`
-/// in `view` (iPad popovers); [`Event::ShareFinished`] follows.
+/// in `view` (iPad popovers); [`Event::ShareFinished`](crate::Event::ShareFinished)
+/// follows once an activity completes or the sheet is dismissed, but not when
+/// a canceled or failed activity closes it ([`share_end`]).
 pub fn share(
 	view: &StencilView,
 	controller: &StencilViewController,
@@ -47,10 +49,12 @@ pub fn share(
 		      _error: *mut AnyObject| {
 			// SAFETY: UIKit passes the chosen activity type or null.
 			let activity = unsafe { activity.as_ref() }.map(NSString::to_string);
-			tracing::debug!(completed = completed.as_bool(), "share sheet finished");
-			let service = completed.as_bool().then_some(activity).flatten();
-			if let Some(view) = target.load() {
-				view.dispatch(Event::ShareFinished(service));
+			let completed = completed.as_bool();
+			tracing::debug!(completed, picked = activity.is_some(), "share sheet answered");
+			if let Some(event) = share_end::event(activity, completed)
+				&& let Some(view) = target.load()
+			{
+				view.dispatch(event);
 			}
 		},
 	);

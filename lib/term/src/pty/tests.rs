@@ -641,6 +641,34 @@ fn a_program_whose_directory_is_gone_starts_at_home() {
 	assert!(wait_for_text(&mut term, &expected, Duration::from_secs(10)), "{}", screen_text(&term));
 }
 
+#[test]
+fn a_program_whose_directory_cannot_be_entered_starts_at_home() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	if stencil_os::user::is_elevated() {
+		return; // Root enters any directory.
+	}
+	let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
+	let home = home.canonicalize().unwrap_or(home);
+	let locked = std::env::temp_dir().join(format!("stencil-pty-locked-{}", std::process::id()));
+	let _ = std::fs::remove_dir(&locked);
+	std::fs::create_dir(&locked).expect("a fixture directory");
+	std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+	let script = "printf 'PWD[%s]\\n' \"$(pwd -P)\"";
+	let started = Terminal::spawn_command(
+		"/bin/sh",
+		&["-c", script],
+		&locked,
+		200,
+		5,
+		stencil_thread::Wake::Noop,
+	);
+	std::fs::remove_dir(&locked).expect("the fixture removed");
+	let mut term = started.expect("spawn");
+	let expected = format!("PWD[{}]", home.display());
+	assert!(wait_for_text(&mut term, &expected, Duration::from_secs(10)), "{}", screen_text(&term));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_program_inherits_no_descriptor_when_linux_close_range_is_limited() {
@@ -2732,6 +2760,50 @@ fn shell_integration_executes_resume_file_verbatim_and_removes_it() {
 	}
 	assert_eq!(got, "|$(echo PWNED)|a; echo PWNED\n", "the resume command ran");
 	assert!(!resume_file.exists(), "one-time resume file must be removed after reading");
+	let _ = std::fs::remove_dir_all(&fixture);
+}
+
+/// A dropped ssh connection leaves the remote full-screen program's
+/// alternate screen on; the shell's native prompt, blank columns on its own,
+/// must still show.
+#[test]
+fn the_native_prompt_returns_after_a_program_dies_on_the_alternate_screen() {
+	if !Path::new("/bin/bash").exists() {
+		return;
+	}
+	let fixture = std::env::temp_dir().join(format!("stencil-npp-alt-{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&fixture);
+	std::fs::create_dir_all(&fixture).expect("fixture");
+	let base = [
+		("HOME".to_owned(), fixture.to_string_lossy().into_owned()),
+		("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+		("BASH_SILENCE_DEPRECATION_WARNING".to_owned(), "1".to_owned()),
+	];
+	let mut term = Terminal::spawn_with(
+		SpawnOptions {
+			program:           "/bin/bash",
+			args:              &[],
+			launcher:          &[],
+			cwd:               &fixture,
+			cols:              100,
+			rows:              24,
+			config:            Config::default(),
+			shell_integration: ShellIntegration::NativePrompt(crate::PromptStyle::Lean),
+			base_env:          Some(&base),
+			env:               &[],
+			resume:            false,
+		},
+		stencil_thread::Wake::Noop,
+	)
+	.expect("spawn bash");
+	settle(&mut term, |_| true).unwrap();
+	term.write(
+		b"sh -c 'printf \"\\033[?1049h\\033[Hremote\\r\\nclient_loop: send disconnect: Broken pipe\\r\\n\"; exit 255'\n",
+	);
+	let ended = |term: &Terminal| term.screen().last_exit_status() == 255;
+	settle(&mut term, ended).unwrap();
+	term.write(b"echo still''here\n");
+	settle(&mut term, |term| screen_text(term).contains("stillhere")).unwrap();
 	let _ = std::fs::remove_dir_all(&fixture);
 }
 

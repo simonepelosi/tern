@@ -680,7 +680,7 @@ fn draw_doc(ui: &mut UiDoc, pf: &mut Pf, p: Props<'_>, query: &str, fresh: bool)
 	// them back.
 	for slot in pf.previews.values().copied() {
 		for child in ui.children(slot).to_vec() {
-			ui.detach(child);
+			ui.lift(child);
 		}
 	}
 	let sections = p.arr("sections");
@@ -1169,9 +1169,7 @@ fn choice(ui: &mut UiDoc, slot: NodeId, c: Props<'_>, editing: Option<&Value>, l
 	);
 }
 
-/// The values a stepper steps through: the numeric keys of `labels`
-/// (sorted) when given, else `min..=max` by `step` (when both bounds are
-/// there and the range is small); empty when free.
+/// The numeric keys of `labels`, sorted; empty for arithmetic steps.
 fn steps(c: Props<'_>) -> Vec<f64> {
 	if let Some(labels) = c.obj("labels") {
 		let mut v: Vec<f64> = labels
@@ -1204,7 +1202,13 @@ fn step_value(
 			steps.iter().rev().copied().find(|&s| s < value)
 		};
 	}
-	let next = (value + dir * step).clamp(min.unwrap_or(f64::MIN), max.unwrap_or(f64::MAX));
+	let min = min.unwrap_or(f64::MIN);
+	let max = max.unwrap_or(f64::MAX);
+	// Contradictory limits leave neither button a valid destination.
+	if min > max {
+		return None;
+	}
+	let next = (value + dir * step).clamp(min, max);
 	((next - value).abs() > f64::EPSILON).then_some(next)
 }
 
@@ -1735,39 +1739,56 @@ fn terms(query: &str) -> Vec<String> {
 
 /// `n settings` / `1 setting`.
 fn count(n: usize) -> String {
-	if n == 1 {
-		String::from("1 setting")
-	} else {
-		format!("{n} settings")
-	}
+	tr!("prefs.settings_count", count = n)
 }
 
 /// The byte ranges of `text` that match any of `terms` (case-insensitive,
 /// merged, in order).
 fn matches(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
-	let lower = text.to_lowercase();
-	// Lowercasing can change byte lengths; mark only when it did not.
-	if lower.len() != text.len() {
+	if terms.is_empty() {
 		return Vec::new();
 	}
-	let mut hits: Vec<(usize, usize)> = Vec::new();
+	let lower = text.to_lowercase();
+	let mut hits = Vec::new();
 	for t in terms.iter().filter(|t| !t.is_empty()) {
-		let mut from = 0;
-		while let Some(at) = lower[from..].find(t.as_str()) {
-			let start = from + at;
-			hits.push((start, start + t.len()));
-			from = start + t.len();
-		}
+		hits.extend(
+			lower
+				.match_indices(t.as_str())
+				.map(|(at, word)| (at, at + word.len())),
+		);
 	}
 	hits.sort_unstable();
-	let mut merged: Vec<(usize, usize)> = Vec::new();
-	for (s, e) in hits {
-		match merged.last_mut() {
-			Some(last) if s <= last.1 => last.1 = last.1.max(e),
-			_ => merged.push((s, e)),
+	hits.dedup_by(|next, prev| {
+		if next.0 > prev.1 {
+			return false;
 		}
+		prev.1 = prev.1.max(next.1);
+		true
+	});
+	if hits.is_empty() || text.is_ascii() {
+		return hits;
 	}
-	merged
+
+	// Lowercasing can shift boundaries even when the total byte length
+	// stays the same. Walk the sorted hits once, marking a whole source
+	// character even when only part of its lowercase form matched.
+	let mut chars = text.char_indices();
+	let mut lower_end = 0;
+	let mut start = 0;
+	let mut original = |byte| {
+		while lower_end <= byte
+			&& let Some((at, c)) = chars.next()
+		{
+			start = at;
+			lower_end += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+		}
+		start..chars.offset()
+	};
+	for (s, e) in &mut hits {
+		*s = original(*s).start;
+		*e = original(*e - 1).end;
+	}
+	hits
 }
 
 /// Appends `text` to `parent` with the words of `terms` in `<mark>`.

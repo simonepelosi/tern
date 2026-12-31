@@ -649,6 +649,9 @@ message Request {
     // `tern_plugins::replica::UiEvent` (postcard): key, name, value,
     // target, modifiers, button, clicks, coordinates, field selection.
     bytes event = 4;
+    // Level 106: stable across reconnects. Sequence zero asks for no receipt.
+    uint64 writer = 5;
+    uint64 sequence = 6;
   }
   message PluginUiSync {
     uint64 pane = 1;
@@ -1692,6 +1695,11 @@ message Reply {
     string catalog = 2;
     string plugin = 3;
   }
+  // Level 106: a tracked input reached its live service or was refused.
+  message PluginUiAck {
+    uint64 sequence = 1;
+    bool accepted = 2;
+  }
   // Restricted plugin UI model and binary keyed operations; base 0 is a checkpoint.
   message UiFrame {
     uint64 pane = 1;
@@ -2181,6 +2189,8 @@ message Reply {
     PluginAnswer plugin_answer = 75;
     // Level 96.
     Viewers viewers = 76;
+    // Level 106.
+    PluginUiAck plugin_ui_ack = 77;
   }
   // 59: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 17, 21, 59;
@@ -2296,6 +2306,23 @@ message State {
   // restored panes' environment. Unset: no window said.
   SurfaceEnv surfaces = 4;
   repeated PaneState panes = 5;
+  // What each device's window showing every window showed last.
+  repeated Showing showing = 6;
+}
+
+// What a device's window showing every window (a phone's) showed last.
+message Showing {
+  // Whose device: `Hop.principal`, `Hop.method` and `Hop.user` of the hop
+  // acting here.
+  string principal = 1;
+  Method method = 2;
+  string user = 3;
+  // The session.
+  uint64 space = 4;
+  // Its tab.
+  optional uint64 active = 5;
+  // The tab each session showed last, by session.
+  map<uint64, uint64> recent = 6;
 }
 
 // `len` bytes at `at` in the daemon's state file.

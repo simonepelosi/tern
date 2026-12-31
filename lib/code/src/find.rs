@@ -1162,7 +1162,7 @@ pub(crate) fn on_action(doc: &mut Document, root: NodeId, action: &FindAction) -
 				let touch = view.touch();
 				let n = tx.changes.edits().len();
 				out.push(CodeAction::Edited(tx));
-				out.push(CodeAction::SelectionChanged);
+				out.push(CodeAction::SelectionSynced);
 				// A finger's Replace All: an outcome, undoable from a toast.
 				if all && touch {
 					out.push(CodeAction::Feel(crate::Feel::Success));

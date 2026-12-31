@@ -242,9 +242,10 @@ do --env {
 	}
 
 	# With `TERN_LENSES=1`, the variables that keep command line `line` from
-	# paging or redrawing its progress, as name/value records, so Tern can
-	# show its output natively. Lines with pipes, lists or redirections get
-	# none.
+	# paging or redrawing its progress, as name/value records with the lens
+	# that reads the output, so Tern can show it natively. Lines with pipes,
+	# lists or redirections get none, nor do commands whose lens is off
+	# (`TERN_LENSES_OFF`).
 	let hints = {|line|
 		if ($env.TERN_LENSES? | default "") != "1" or ($line =~ '[|;&<>]') {
 			return []
@@ -261,7 +262,7 @@ do --env {
 		if ($w | is-empty) { return [] }
 		let prog = ($w.0 | split row "/" | last)
 		$w = ($w | skip 1)
-		match $prog {
+		let found = match $prog {
 			"git" => {
 				while ($w | is-not-empty) and ($w.0 starts-with "-") {
 					# `git -p log` asks for the pager: leave it be.
@@ -279,9 +280,13 @@ do --env {
 						let external = (try { ^git config --get diff.external | complete | get stdout } catch { "" })
 						if ($external | str trim | is-not-empty) { return [] }
 					}
-					[{name: GIT_PAGER, value: cat}]
-				} else if $verb in [log show branch tag stash reflog blame shortlog grep ls-files ls-tree] {
-					[{name: GIT_PAGER, value: cat}]
+					[{lens: git.diff, name: GIT_PAGER, value: cat}]
+				} else if $verb in [log show branch tag stash reflog blame shortlog] {
+					[{lens: $"git.($verb)", name: GIT_PAGER, value: cat}]
+				} else if $verb == "grep" {
+					[{lens: search.grep, name: GIT_PAGER, value: cat}]
+				} else if $verb in [ls-files ls-tree] {
+					[{lens: git.files, name: GIT_PAGER, value: cat}]
 				} else {
 					[]
 				}
@@ -297,26 +302,41 @@ do --env {
 					$w = ($w | skip 1)
 				}
 				let verb = ($w | get 0? | default "")
-				if $verb in [st status log diff] { [{name: JJ_PAGER, value: cat}] } else { [] }
+				if $verb in [st status] {
+					[{lens: jj.status, name: JJ_PAGER, value: cat}]
+				} else if $verb in [log diff] {
+					[{lens: $"jj.($verb)", name: JJ_PAGER, value: cat}]
+				} else {
+					[]
+				}
 			}
 			"docker" => {
 				let first = ($w | get 0? | default "")
 				let second = ($w | get 1? | default "")
 				if $first == "build" or ($first in [compose buildx] and $second == "build") {
-					[{name: BUILDKIT_PROGRESS, value: plain}]
+					[{lens: docker.build, name: BUILDKIT_PROGRESS, value: plain}]
 				} else {
 					[]
 				}
 			}
-			"gh" => [{name: GH_PAGER, value: cat}]
-			"man" => [{name: MANPAGER, value: cat}]
-			"systemctl" | "journalctl" => [{name: SYSTEMD_PAGER, value: cat}]
-			"aws" => [{name: AWS_PAGER, value: ""}]
-			"bat" => [{name: BAT_PAGING, value: never}]
-			"psql" => [{name: PSQL_PAGER, value: cat}]
-			"ls" => [{name: CLICOLOR, value: "1"}]
+			"gh" => {
+				let lens = match ($w | first 2 | str join " ") {
+					"pr list" | "issue list" | "run list" | "repo list" | "release list" => "gh.list"
+					"pr view" | "issue view" | "run view" | "pr checks" => "gh.view"
+					_ => ""
+				}
+				[{lens: $lens, name: GH_PAGER, value: cat}]
+			}
+			"man" => [{lens: docs.man, name: MANPAGER, value: cat}]
+			"systemctl" | "journalctl" => [{lens: docs.systemd, name: SYSTEMD_PAGER, value: cat}]
+			"aws" => [{lens: cloud.json, name: AWS_PAGER, value: ""}]
+			"bat" => [{lens: view.file, name: BAT_PAGING, value: never}]
+			"psql" => [{lens: view.sql, name: PSQL_PAGER, value: cat}]
+			"ls" => [{lens: files.ls, name: CLICOLOR, value: "1"}]
 			_ => []
 		}
+		let off = ($env.TERN_LENSES_OFF? | default "" | split row " " | where $it != "")
+		$found | where $it.lens not-in $off
 	}
 
 	# Puts back what the pager hints replaced.
@@ -425,7 +445,7 @@ do --env {
 						if $marks {
 							do $emit $"\e]133;C;cmdline_url=($line | url encode --all)\a"
 						}
-						do $set_title $line
+						# Keep the restored title until the resumed program sets its own.
 						if $cursor { do $emit "\e[2 q" }
 						try { ^($prog) ...($rest) }
 						let code = ($env.LAST_EXIT_CODE? | default 0)

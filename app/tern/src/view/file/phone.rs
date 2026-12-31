@@ -26,7 +26,9 @@ use crate::{
 	session::{Body, Pane, file::FileRef},
 	settings::{AUTO_SAVE_MS, AutoSave, FileSettings},
 	view::{
-		Tern, phone,
+		Tern,
+		guard::{self, Closing, Target},
+		phone,
 		phone_nav::{self, Crumb},
 		touch::{self, Haptic},
 	},
@@ -527,8 +529,14 @@ pub fn phone_pop(app: &mut Tern, pane: u64, levels: usize) {
 /// Closes file page `id`, its caller back as it stood ([`Return`], once it
 /// went: [`sweep`]): at once when nothing would be lost; with unsaved text,
 /// once it saved when auto-save is on, else after asking
-/// ([`super::sheets::ask_leave`]). False unless it went at once.
+/// ([`super::sheets::ask_leave`]). A block of another kind (a notebook, an
+/// HTML file's browser block) closes as anywhere else ([`guard::close`]): a
+/// changed notebook asks, and the answer finishes the close, which uncovers
+/// the pane under it. False unless it went at once.
 fn leave(app: &mut Tern, id: u64) -> bool {
+	if app.session.pane(id).is_some_and(|p| p.file().is_none()) {
+		return guard::close(app, Target::Pane(id)) == Closing::Closed;
+	}
 	if super::loses_text(app, id) {
 		if matches!(app.session.settings.files.auto_save, AutoSave::Off) {
 			super::sheets::ask_leave(app, id);

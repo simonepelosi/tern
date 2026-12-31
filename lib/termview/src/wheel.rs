@@ -48,6 +48,13 @@ fn spring_back(ui: &mut Document, grid: &Grid) {
 		.set(P::Transform, Transform::translate_y(0.0));
 }
 
+/// Whether a flick coasts on over the grid at `root`: a finger landing now
+/// catches it rather than tapping what is under it.
+pub fn coasting(doc: &Document, root: NodeId) -> bool {
+	doc.state::<GridNode>(root)
+		.is_some_and(|node| node.grid.fingers.coast.is_some())
+}
+
 /// A frame's step of a flick's [`Coast`]: the travel its decaying speed
 /// covers since the last one, scrolled as the finger would; it goes on while
 /// faster than the document's fling stop speed and short of an end.

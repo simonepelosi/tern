@@ -137,7 +137,8 @@ pub enum Event {
 	},
 	/// Trackpad pinch; `delta` is the `NSEvent.magnification` increment (on
 	/// the web and Windows, derived from Ctrl+wheel, which browsers and
-	/// precision touchpads report pinches as, without phases).
+	/// precision touchpads report pinches as; without phases on the web and
+	/// before Windows 11 24H2).
 	Magnify {
 		/// Pointer position.
 		pos:   Vec2,
@@ -246,6 +247,14 @@ pub enum Event {
 	},
 	/// Committed text (typing or IME commit) for the focused text field.
 	Text(String),
+	/// Replace a committed suffix immediately before the caret. Return
+	/// false for clients that take Backspace keys and ordinary text.
+	ReplaceText {
+		/// Expected text before the caret.
+		suffix: String,
+		/// New committed text.
+		text:   String,
+	},
 	/// IME composition (marked) text; empty `text` ends the composition.
 	/// `cursor` is the IME's selected range as UTF-8 byte offsets into `text`.
 	Preedit {
@@ -273,6 +282,14 @@ pub enum Event {
 	FindTextFields {
 		/// Where the pencil is.
 		rect: Rect,
+	},
+	/// The system's text interaction is about to take a touch at `at` (view
+	/// points), inside the focused text field's box: consume the event when
+	/// the touch lands on the field. Unconsumed, something lies over the field
+	/// there (a menu), and the touch stays a pointer.
+	TouchTextField {
+		/// Where the touch is.
+		at: Vec2,
 	},
 	/// The user started writing in text field `id` (from the last answer to
 	/// [`Event::FindTextFields`]): focus it, its caret nearest `at` unless it
@@ -497,7 +514,9 @@ pub enum Event {
 	/// A share started by [`Host::share`](crate::Host::share) or a
 	/// [`MenuItem::Share`](crate::MenuItem::Share) row ended: the service
 	/// that shared (`com.apple.share.Mail.compose`, `Messages`, …; the web
-	/// and Windows report `share`), `None` when canceled or failed.
+	/// and Windows report `share`), `None` when canceled or failed. On iOS a
+	/// canceled or failed activity sends nothing, and if the sheet closed with
+	/// it, this event never arrives.
 	#[cfg(feature = "share")]
 	ShareFinished(Option<String>),
 	/// A web view of this window

@@ -82,8 +82,8 @@
 //! the console gets its prompt back and closing it leaves the window open;
 //! typed anywhere else, `tern.com` waits for nothing and the `tern.exe` it
 //! starts opens the window itself. With
-//! no console to print to, a panic goes to `crash.log` in
-//! `%LOCALAPPDATA%\Tern` (`tern::crashlog`), and a window launch
+//! no console to print to, a panic goes to `crash.log` in Tern's state
+//! directory (`tern::crashlog`), and a window launch
 //! that cannot start says why in a message box.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -210,6 +210,10 @@ fn main() -> ExitCode {
 		stencil_login::env::shell_path,
 		stencil_login::env::fallback_path,
 	);
+	// Video playback and thumbnails look up optional `ffmpeg`/`ffprobe` on the
+	// login shell's `PATH` too.
+	#[cfg(all(unix, hosts))]
+	stencil_av::set_login_path(stencil_login::env::shell_path, stencil_login::env::fallback_path);
 	// Plugins' and Carly's programs (`tern.process`) start on the login
 	// shell's `PATH` too.
 	#[cfg(all(unix, hosts))]
@@ -337,18 +341,6 @@ fn main() -> ExitCode {
 			{
 				tern::launch_guard::start();
 			}
-			// Warm the provider-backed CoreText path Tern's bundled UI face uses.
-			#[cfg(target_os = "macos")]
-			if command
-				.as_deref()
-				.is_none_or(|cmd| !is_command_line(cmd) || matches!(cmd, "shot" | "film" | "serve"))
-				&& let Some(face) = stencil_theme_geist::GEIST
-					.fonts
-					.iter()
-					.find(|face| face.family == "Geist")
-			{
-				stencil_ui::text::prefetch_rasterization(face.data);
-			}
 			#[cfg(unix)]
 			stencil_os::open_files::raise();
 			// The window's plugins and Carly start programs on the login
@@ -381,12 +373,26 @@ fn main() -> ExitCode {
 fn trace(command: Option<&str>) {
 	use stencil_trace::init;
 	let config = |role: &'static str| tern::trace(stencil_trace::Config::new("Tern", role));
+	let remote = |role: &'static str, subcommand: &str| {
+		let cfg = config(role);
+		#[cfg(not(target_os = "macos"))]
+		let _ = subcommand;
+		#[cfg(target_os = "macos")]
+		if uses_system_remote_log(
+			subcommand,
+			&std::env::args().skip(3).collect::<Vec<_>>(),
+			stencil_os::user::is_root(),
+		) {
+			return cfg.with_log_dir(std::path::Path::new(tern::daemon::remote::MACOS_SYSTEM_LOG_DIR));
+		}
+		cfg
+	};
 	match command {
 		Some("daemon") => init(config("tern-daemon")),
 		// The servers print their operator's lines themselves.
 		Some("remote") => match std::env::args().nth(2).as_deref() {
-			Some("serve") => init(config("tern-remote")),
-			Some("login") => init(config("tern-login")),
+			Some("serve") => init(remote("tern-remote", "serve")),
+			Some("login") => init(remote("tern-login", "login")),
 			_ => init(config("tern-remote").without_file()),
 		},
 		Some("web") => init(config("tern-web")),
@@ -415,6 +421,22 @@ fn trace(command: Option<&str>) {
 		},
 		_ => {},
 	}
+}
+
+/// Whether `tern remote <subcommand> <args…>` uses the macOS system log
+/// directory ([`tern::daemon::remote::MACOS_SYSTEM_LOG_DIR`]) instead of
+/// `$HOME/Library/Logs/Tern`: launchd starts system daemons as root without
+/// `HOME`, and `sudo` may keep the invoking user's `HOME`. Crash reports from
+/// the root service stay local under `/Library/Logs/Tern/crashes` (capped at
+/// 10), since `tern crash-report send` does not use this directory.
+#[cfg(target_os = "macos")]
+fn uses_system_remote_log(subcommand: &str, args: &[String], root: bool) -> bool {
+	root
+		&& match subcommand {
+			"serve" => !args.iter().any(|arg| arg == "--user"),
+			"login" => true,
+			_ => false,
+		}
 }
 
 /// Set by `tern.com` (`app/tern-console`, which names it and its values
@@ -555,9 +577,22 @@ fn is_command_line(command: &str) -> bool {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
 	use super::detaches;
+	#[cfg(target_os = "macos")]
+	use super::uses_system_remote_log;
 
 	fn args(words: &[&str]) -> Vec<String> {
 		words.iter().map(|word| (*word).to_owned()).collect()
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn system_remote_commands_use_system_log_dir_only_as_root_without_user_flag() {
+		assert!(uses_system_remote_log("serve", &args(&[]), true));
+		assert!(uses_system_remote_log("serve", &args(&["--state-dir", "/etc/tern"]), true));
+		assert!(!uses_system_remote_log("serve", &args(&["--user"]), true));
+		assert!(!uses_system_remote_log("serve", &args(&[]), false));
+		assert!(uses_system_remote_log("login", &args(&["--user", "alice"]), true));
+		assert!(!uses_system_remote_log("login", &args(&["--user", "alice"]), false));
 	}
 
 	#[test]

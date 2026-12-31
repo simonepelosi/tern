@@ -58,9 +58,9 @@
 //!
 //! ```text
 //! div.sf.sf-doc[.editing][.margin] > [div.sf-doc-scroll >
-//!   [div.sf-doc-text.sf-md(role=document) > div.md (the editor),
+//!   [div.sf-doc-flow > [div.sf-doc-text.sf-md(role=document) > div.md (the editor),
 //!    div.sf-doc-hls > div.sf-doc-hl[.active]…,
-//!    div.sf-doc-over > [div.sf-doc-sel…, div.sf-doc-caret, span.sf-doc-preedit?],
+//!    div.sf-doc-over > [div.sf-doc-sel…, div.sf-doc-caret, span.sf-doc-preedit?]],
 //!    div.sf-doc-margin > div.sf-doc-card[data-id][.active][.orphan][.draft][.saved]
 //!      > [div.sf-doc-note | textarea.sf-doc-field, button.sf-doc-del]],
 //!  div.sf-doc-bubble[.on] > button.sf-doc-bubble-comment]
@@ -111,8 +111,8 @@ pub const PAUSE_MS: f64 = 300.0;
 pub const STILL_MS: f64 = 300.0;
 /// The gap between margin cards (px).
 const GAP: f32 = 8.0;
-/// Below this width (CSS px) the doc is narrow (a phone): no margin column,
-/// the active comment's card opens full width under its quote instead.
+/// Below this width (CSS px), the active comment opens in a full-width strip
+/// instead of a margin column.
 const NARROW: f32 = 560.0;
 /// The gap between the bubble and the line it is over (px).
 const BUBBLE_GAP: f32 = 6.0;
@@ -422,8 +422,10 @@ struct Live {
 	id:       String,
 	/// The editor drawing the text.
 	editor:   Editor,
-	/// `div.sf-doc-scroll`.
+	/// Scrolls the text and cards together at wide widths.
 	scroll:   NodeId,
+	/// Scrolls just the text in a height-bound narrow doc.
+	flow:     NodeId,
 	/// `div.sf-doc-text`.
 	text:     NodeId,
 	/// `div.sf-doc-hls`, also the origin of content px.
@@ -688,12 +690,13 @@ fn build(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	// It scrolls its own bound (a `max.h` cuts nothing, surface.css).
 	ui.add_class(el, "scroll");
 	let scroll = div(ui, el, "sf-doc-scroll");
-	let text = div(ui, scroll, "sf-doc-text");
+	let flow = div(ui, scroll, "sf-doc-flow");
+	let text = div(ui, flow, "sf-doc-text");
 	ui.add_class(text, "sf-md");
 	ui.set_attr(text, "role", "document");
-	let hls = div(ui, scroll, "sf-doc-hls");
+	let hls = div(ui, flow, "sf-doc-hls");
 	ui.set_attr(hls, "aria-hidden", "true");
-	let over = div(ui, scroll, "sf-doc-over");
+	let over = div(ui, flow, "sf-doc-over");
 	ui.set_attr(over, "aria-hidden", "true");
 	let caret = div(ui, over, "sf-doc-caret");
 	let margin = div(ui, scroll, "sf-doc-margin");
@@ -729,6 +732,7 @@ fn build(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 		id: node.id().to_owned(),
 		editor,
 		scroll,
+		flow,
 		text,
 		hls,
 		over,
@@ -787,6 +791,8 @@ fn build(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	on!(root, EventKind::BeforeInput, before_input);
 	on!(root, EventKind::Blur, blur);
 	on!(scroll, EventKind::Scroll, scrolled);
+	// A narrow doc scrolls its text alone, and Scroll does not bubble.
+	on!(flow, EventKind::Scroll, scrolled);
 }
 
 /// The comments of a `comments` prop.
@@ -1751,6 +1757,15 @@ fn fill(ui: &mut Document, card: NodeId, key: &str, face: &Face) {
 // ---------------------------------------------------------------------------
 // Geometry
 
+/// The box that clips the text when the doc is height-bound.
+fn text_scroll(ui: &Document, live: &Live, el: NodeId) -> NodeId {
+	if ui.has_class(el, "narrow") {
+		live.flow
+	} else {
+		live.scroll
+	}
+}
+
 /// Viewport px per CSS px at `el`: its `zoom` times the scale of any
 /// transform over it (the sheet's pop-in). Rects are viewport px, styles
 /// CSS px; dividing by `zoom` alone puts what is placed while a transform
@@ -1803,7 +1818,7 @@ fn relayout(ui: &mut Document, live: &mut Live, el: NodeId) {
 fn place(ui: &mut Document, live: &mut Live, el: NodeId) {
 	live.placing = false;
 	if let Some(heading) = live.jump_due.take() {
-		jump(ui, live, heading);
+		jump(ui, live, el, heading);
 	}
 	let z = px_scale(ui, live.scroll);
 	let o = ui.rect_now(live.hls).raw();
@@ -1957,7 +1972,7 @@ fn place_bubble(ui: &mut Document, live: &mut Live, el: NodeId) {
 	};
 	let mut rects = Vec::new();
 	range_rects(ui, live, &range, &mut rects);
-	let view = ui.rect_now(live.scroll).raw();
+	let view = ui.rect_now(text_scroll(ui, live, el)).raw();
 	let line = rects
 		.iter()
 		.copied()
@@ -1996,7 +2011,7 @@ fn hide_bubble(ui: &mut Document, live: &mut Live) {
 /// Scrolls heading `n` (document order, every level) to the top of the
 /// doc's scroller, or of the scrollers around it when the doc does not
 /// scroll itself.
-fn jump(ui: &mut Document, live: &Live, n: usize) {
+fn jump(ui: &mut Document, live: &Live, el: NodeId, n: usize) {
 	let mut found = None;
 	let mut seen = 0;
 	live.editor.state().doc.descendants(&mut |node, pos, _, _| {
@@ -2015,14 +2030,15 @@ fn jump(ui: &mut Document, live: &Live, n: usize) {
 	let Some(dom) = found.and_then(|pos| live.editor.view().node_dom(pos)) else {
 		return;
 	};
-	if ui.max_scroll(live.scroll)[1] <= 0.0 {
+	let scroll = text_scroll(ui, live, el);
+	if ui.max_scroll(scroll)[1] <= 0.0 {
 		ui.scroll_into_view(dom, ScrollBlock::Start);
 		return;
 	}
-	let z = px_scale(ui, live.scroll);
-	let (h, s) = (ui.rect_now(dom).raw(), ui.rect_now(live.scroll).raw());
-	let top = ui.node(live.scroll).scroll[1] + (h.y - s.y) / z;
-	ui.scroll_to(live.scroll, 0.0, top.max(0.0), ScrollBehavior::Instant);
+	let z = px_scale(ui, scroll);
+	let (h, s) = (ui.rect_now(dom).raw(), ui.rect_now(scroll).raw());
+	let top = ui.node(scroll).scroll[1] + (h.y - s.y) / z;
+	ui.scroll_to(scroll, 0.0, top.max(0.0), ScrollBehavior::Instant);
 }
 
 #[cfg(test)]

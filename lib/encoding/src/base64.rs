@@ -126,11 +126,27 @@ pub fn decode_lenient(text: &[u8]) -> Vec<u8> {
 /// quanta is ignored and trailing bits are too. `None` where Python raises
 /// `Incorrect padding`.
 pub fn decode_python(text: &[u8]) -> Option<Vec<u8>> {
+	decode_python_bounded(text, usize::MAX)
+}
+
+/// Like [`decode_python`], rejecting output over `limit` bytes. Ignored
+/// characters do not consume the allowance or grow the temporary buffer.
+pub fn decode_python_bounded(text: &[u8], limit: usize) -> Option<Vec<u8>> {
 	let kept = |b: u8| is_symbol(b) || b == b'=';
 	let clean: Cow<'_, [u8]> = if text.iter().all(|&b| kept(b)) {
 		Cow::Borrowed(text)
 	} else {
-		Cow::Owned(text.iter().copied().filter(|&b| kept(b)).collect())
+		let cap = limit.div_ceil(3).saturating_mul(4).saturating_add(3);
+		let clean: Vec<_> = text
+			.iter()
+			.copied()
+			.filter(|&b| kept(b))
+			.take(cap)
+			.collect();
+		if clean.len() == cap {
+			return None;
+		}
+		Cow::Owned(clean)
 	};
 	let (body, padding) = match clean.iter().position(|&b| b == b'=') {
 		None => (&*clean, 0),
@@ -151,6 +167,10 @@ pub fn decode_python(text: &[u8]) -> Option<Vec<u8>> {
 		2 if padding >= 2 => (),
 		3 if padding >= 1 => (),
 		_ => return None,
+	}
+	let bytes = body.len() / 4 * 3 + (body.len() % 4).saturating_sub(1);
+	if bytes > limit {
+		return None;
 	}
 	LENIENT.decode(body).ok()
 }

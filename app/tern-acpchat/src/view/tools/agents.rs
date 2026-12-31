@@ -117,7 +117,7 @@ fn subagent<'a>(tool: &'a Tool, cx: &Cx<'a>, card: &mut Card) {
 			body.push(output(&tool.said, false));
 		}
 	} else {
-		body.extend(cx.children(tool).map(|child| super::node(child, cx)));
+		body.extend(cx.nested(tool));
 		match tool.status {
 			ToolStatus::Done => {
 				if let Some(report) = report(tool, prompt) {
@@ -210,8 +210,7 @@ fn collab<'a>(tool: &'a Tool, cx: &Cx<'a>, card: &mut Card) {
 	if let Some(op) = op {
 		card.meta.push(op.into());
 	}
-	let mut nested = Vec::new();
-	nested.extend(cx.children(tool).map(|child| super::node(child, cx)));
+	let mut nested = cx.nested(tool);
 	if !tool.thought.trim().is_empty() && tool.said.trim().is_empty() && !tool.status.settled() {
 		nested.push(thought(&tool.thought));
 	}

@@ -59,7 +59,8 @@ use windows_sys::{
 				Ime::ISC_SHOWUICOMPOSITIONWINDOW,
 				KeyboardAndMouse::{
 					GetActiveWindow, GetFocus, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT,
-					TRACKMOUSEEVENT, TrackMouseEvent, VK_F11, VK_MENU, VK_PACKET, VK_PROCESSKEY,
+					TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_F11, VK_MENU, VK_PACKET,
+					VK_PROCESSKEY,
 				},
 				Pointer::POINTER_FLAG_CANCELED,
 			},
@@ -122,6 +123,7 @@ use super::{
 	ime,
 	input::{self, KeyMessage},
 	menu::{Chosen, MenuBar, NativeMenu, colorref, wide},
+	pinch::{self, Pinch},
 	shortcuts::Shortcuts,
 	system::{self, SystemState},
 	taskbar::{self, Taskbar},
@@ -165,6 +167,8 @@ pub const WM_WEBVIEW: u32 = WM_APP + 7;
 pub const WM_GLOBAL_INPUT: u32 = WM_APP + 8;
 /// Timer id of [`Host::request_frame_after`].
 const FRAME_TIMER: usize = 1;
+/// Timer id of [`pinch::PAUSE_MS`], set while a touchpad pinch is under way.
+const PINCH_TIMER: usize = 2;
 /// The window class.
 const CLASS: PCWSTR = w!("StencilWindow");
 /// Points per inch at scale 1.
@@ -341,6 +345,9 @@ struct Restore {
 	style:     isize,
 	/// Position, size and show state before full screen.
 	placement: WINDOWPLACEMENT,
+	/// The client size and frame [`Shared::windowed_place`] gives in full
+	/// screen.
+	place:     (DSize, [i32; 4]),
 }
 
 /// Everything the window procedure and the [`Host`] share.
@@ -409,6 +416,8 @@ pub struct Shared {
 	contacts:                RefCell<Vec<u32>>,
 	/// Previous primary pen or touch press, for tap counting.
 	last_tap:                Cell<Option<Press>>,
+	/// The touchpad pinch under way over the window.
+	pinch:                   Cell<Pinch>,
 	/// A left-button press is being dispatched (window drags allowed).
 	pub pressing:            Cell<bool>,
 	/// Caret rect of the focused text field; `Some` enables text input.
@@ -802,6 +811,16 @@ unsafe extern "system" fn window_proc(
 	handled.unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
+#[cfg(feature = "testing")]
+impl Host {
+	/// A host before window creation: native requests receive their normal
+	/// IDs, but no modal loop can run without an attached window.
+	#[must_use]
+	pub fn for_test() -> Self {
+		Self::new(Rc::new(Shared::new(&WindowOptions::default())))
+	}
+}
+
 impl Shared {
 	/// Host state before the window exists.
 	fn new(options: &WindowOptions) -> Self {
@@ -846,6 +865,7 @@ impl Shared {
 			last_press: Cell::new(None),
 			contacts: RefCell::new(Vec::new()),
 			last_tap: Cell::new(None),
+			pinch: Cell::default(),
 			pressing: Cell::new(false),
 			caret: Cell::new(None),
 			ime: Cell::new(true),
@@ -1131,6 +1151,9 @@ impl Shared {
 				self.timer_deadline.set(None);
 				self.request_frame();
 			},
+			WM_TIMER if wparam == PINCH_TIMER => {
+				self.end_pinch_if(|pinch| pinch.paused(input::ctrl_down()));
+			},
 			WM_PAINT => self.paint(),
 			WM_ERASEBKGND => return Some(1),
 			WM_SIZE if wparam != SIZE_MINIMIZED as usize => {
@@ -1251,6 +1274,9 @@ impl Shared {
 			WM_POINTERLEAVE => return self.contact_left(input::pointer_id(wparam)),
 			WM_MOUSEWHEEL | WM_MOUSEHWHEEL => self.wheel(msg == WM_MOUSEHWHEEL, wparam, lparam),
 			WM_KEYUP | WM_SYSKEYUP => {
+				if wparam == usize::from(VK_CONTROL) {
+					self.end_pinch();
+				}
 				if !self.key_up(KeyMessage::new(wparam, lparam)) {
 					return None;
 				}
@@ -1324,6 +1350,7 @@ impl Shared {
 				if self.set_pointer_lock(false) {
 					self.dispatch(Event::PointerUnlocked);
 				}
+				self.end_pinch();
 				self.a11y.window_focus(false);
 				self.dispatch(Event::WindowFocus(false));
 			},
@@ -1972,6 +1999,23 @@ impl Shared {
 		consumed
 	}
 
+	/// Delivers `events` to the app in one callback, so that the host actions
+	/// and events that handling one of them causes come after the last; queues
+	/// them like [`dispatch`](Self::dispatch) when a callback is running.
+	fn dispatch_together(&self, mut events: impl Iterator<Item = Event>) {
+		if !self.attached.get() {
+			return;
+		}
+		let delivered = self.with_client(|app, host| {
+			for event in events.by_ref() {
+				app.event(host, event);
+			}
+		});
+		if delivered.is_none() {
+			self.queued.borrow_mut().extend(events.map(Queued::Event));
+		}
+	}
+
 	/// Key-down, before `TranslateMessage` (Alt codes aside, see
 	/// [`alt_code`](Self::alt_code)): [`Event::Key`] first, then
 	/// (unconsumed) the installed menu's accelerators, the Edit-menu and
@@ -2264,6 +2308,7 @@ impl Shared {
 			let press =
 				Press::next(self.last_press.get(), clock::now(), pos, button, self.multi_click());
 			self.last_press.set(Some(press));
+			self.end_pinch();
 			self.pressing.set(button == PointerButton::Primary);
 			self.dispatch(Event::PointerDown {
 				pos: pos.as_vec2(),
@@ -2328,6 +2373,7 @@ impl Shared {
 				} else {
 					1
 				};
+				self.end_pinch();
 				self.dispatch(Event::PointerDown {
 					pos: pos.as_vec2(),
 					button: PointerButton::Primary,
@@ -2388,9 +2434,39 @@ impl Shared {
 		}
 	}
 
+	/// A step of a touchpad pinch at `pos`: its phased [`Event::Magnify`]s.
+	fn pinch_step(&self, pos: Vec2, notches: f64) {
+		let mut pinch = self.pinch.get();
+		let events = pinch.step(pos, notches);
+		self.pinch.set(pinch);
+		// SAFETY: (re)arms this window's own timer.
+		unsafe { SetTimer(self.hwnd(), PINCH_TIMER, pinch::PAUSE_MS, None) };
+		// Were the app to open a dialog as the pinch begins, losing the focus
+		// would end it ahead of its first step.
+		self.dispatch_together(events);
+	}
+
+	/// Ends the touchpad pinch under way, if there is one.
+	fn end_pinch(&self) {
+		self.end_pinch_if(Pinch::end);
+	}
+
+	/// Ends the touchpad pinch if `over` does, delivering the event it gives.
+	fn end_pinch_if(&self, over: impl FnOnce(&mut Pinch) -> Option<Event>) {
+		let mut pinch = self.pinch.get();
+		let ended = over(&mut pinch);
+		self.pinch.set(pinch);
+		if let Some(ended) = ended {
+			// SAFETY: kills this window's own timer.
+			unsafe { KillTimer(self.hwnd(), PINCH_TIMER) };
+			self.dispatch(ended);
+		}
+	}
+
 	/// Wheel: [`Event::Scroll`] in DOM sign and points (Shift turns a
-	/// vertical wheel horizontal), or [`Event::Magnify`] for Ctrl+wheel
-	/// (touchpad pinches arrive that way).
+	/// vertical wheel horizontal), or [`Event::Magnify`] for Ctrl+wheel: one
+	/// phased gesture for a touchpad pinch, which arrives that way, phaseless
+	/// steps otherwise.
 	fn wheel(&self, horizontal: bool, wparam: WPARAM, lparam: LPARAM) {
 		let (x, y) = input::lparam_point(lparam);
 		let mut client = POINT { x, y };
@@ -2399,6 +2475,13 @@ impl Shared {
 		let pos: crate::Vec2 = self.point((client.x, client.y)).as_vec2();
 		let notches = input::wheel_notches(wparam);
 		let held = input::held();
+		if !horizontal && !held.shift && input::is_pinch_step(wparam, self.pinch.get().under_way()) {
+			self.pinch_step(pos, notches);
+			return;
+		}
+		// Fingers scrolling under a held Ctrl may turn the wheel by exactly a
+		// notch once: the zoom steps that follow are not that pinch's.
+		self.end_pinch();
 		if held.ctrl && !horizontal && !held.shift {
 			self.dispatch(Event::Magnify {
 				pos,
@@ -2605,7 +2688,10 @@ impl Shared {
 			GetWindowLongPtrW(hwnd, GWL_STYLE)
 		};
 		let monitor = monitor_rect(hwnd, false);
-		self.fullscreen.replace(Some(Restore { style, placement }));
+		let (size, frame, _) = self.windowed_place();
+		self
+			.fullscreen
+			.replace(Some(Restore { style, placement, place: (size, frame) }));
 		self.apply_backdrop();
 		self.dispatch(Event::Fullscreen(true));
 		let windowed = WS_OVERLAPPEDWINDOW as isize;
@@ -2649,11 +2735,16 @@ impl Shared {
 	}
 
 	/// The client size in points and outer frame in pixels; for a maximized
-	/// window, the normal bounds and a flag to maximize after reopening.
+	/// window, the normal bounds and a flag to maximize after reopening; in
+	/// full screen, the bounds it had before.
 	pub fn windowed_place(&self) -> (DSize, [i32; 4], bool) {
+		if let Some(restore) = &*self.fullscreen.borrow() {
+			let (size, frame) = restore.place;
+			return (size, frame, false);
+		}
 		let hwnd = self.hwnd();
 		// SAFETY: plain query of this window.
-		if self.is_fullscreen() || unsafe { IsZoomed(hwnd) } == 0 {
+		if unsafe { IsZoomed(hwnd) } == 0 {
 			return (self.size.get(), system::window_pixels(hwnd), false);
 		}
 		// SAFETY: `WINDOWPLACEMENT` is plain data; all-zero is valid.

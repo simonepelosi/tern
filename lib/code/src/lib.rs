@@ -1075,7 +1075,7 @@ fn language_name(grammar: &Grammar) -> Option<String> {
 /// Applies `changes` to the document of the code view at `root` as one undo
 /// group (e.g. hunk revert, formatting): the view's selections map through it,
 /// the view follows, and [`CodeAction::Edited`] /
-/// [`CodeAction::SelectionChanged`] emit from `root`.
+/// [`CodeAction::SelectionSynced`] emit from `root`.
 pub fn apply_changes(
 	doc: &mut stencil_ui::Document,
 	root: NodeId,
@@ -1089,6 +1089,6 @@ pub fn apply_changes(
 		let tx = Transaction { changes, before, after, kind, at_ms: now };
 		view.apply(ui, data, &tx);
 		out.push(CodeAction::Edited(tx));
-		out.push(CodeAction::SelectionChanged);
+		out.push(CodeAction::SelectionSynced);
 	});
 }

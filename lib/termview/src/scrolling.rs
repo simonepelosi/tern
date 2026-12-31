@@ -10,6 +10,30 @@ impl Grid {
 		self.view.pos.follow
 	}
 
+	/// A chat is replacing its frozen document with a live one or vice
+	/// versa. Ordinary document switches do not transfer the reading position.
+	pub fn chat_transition(&self, screen: &stencil_term::Screen) -> bool {
+		self.view.asleep.is_some_and(|asleep| {
+			screen
+				.surfaces()
+				.active_inline()
+				.is_some_and(|s| s.chat() && s.is_hibernated() != asleep)
+		})
+	}
+
+	/// On wake, hold the same line in a matching virtual item of the new
+	/// owner instead of keeping the distance from the end.
+	pub const fn resume_item(
+		&mut self,
+		main: NodeId,
+		index: usize,
+		offset: f32,
+		within: Option<ItemAnchor>,
+	) {
+		self.view.spot = None;
+		self.view.resume = Some(Resume::Item { main, index, offset, within });
+	}
+
 	/// Scrolls the view to content y `s` (clamped) as the user asked,
 	/// ending any glide: tail-locked when it reaches the end.
 	pub(super) fn scroll_to(&mut self, ui: &mut Document, term: &mut Terminal, s: f64) {
@@ -57,6 +81,7 @@ impl Grid {
 	/// on whatever slid under that place, and the draw would keep the
 	/// content's move instead of holding the view through it.
 	fn place(&mut self, ui: &mut Document, term: &mut Terminal, s: f64) {
+		self.view.resume = None;
 		let tail = self.tail();
 		let s = s.clamp(0.0, tail);
 		// A clamped view's line holds content below the view, not at it.

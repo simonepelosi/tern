@@ -141,11 +141,19 @@ end
 
 # With `TERN_LENSES=1`, the variables that keep command line `$argv[1]` from
 # paging or redrawing its progress, as name/value pairs, so Tern can show its
-# output natively. Lines with pipes, lists or redirections get none.
+# output natively. Lines with pipes, lists or redirections get none, nor do
+# commands whose lens is off (`TERN_LENSES_OFF`).
 function __ksi_hints --description "Pager hints for a command line"
 	test "$TERN_LENSES" = 1; or return
-	string match -qr '[|;&<>]' -- $argv[1]; and return
-	set --local w (string split --no-empty ' ' -- $argv[1])
+	set --local line "$argv[1]"
+	if string match -qr '\n' -- "$line"
+		# A backslash in a comment does not continue the command.
+		string match -qr '(^|[ \t\n])#' -- "$line"; and return
+		# Remove backslash-newline continuations, but keep escaped backslash pairs.
+		set line (string replace -ra '(?<!\x5c)((?:\x5c\x5c)*)\x5c\n' '$1' -- "$line" | string collect)
+	end
+	string match -qr '[\n|;&<>]' -- "$line"; and return
+	set --local w (string split --no-empty ' ' -- "$line")
 	while set -q w[1]
 		switch $w[1]
 			case sudo env time command nice nohup
@@ -163,6 +171,8 @@ function __ksi_hints --description "Pager hints for a command line"
 	set -q w[1]; or return
 	set --local prog (string replace -r '.*/' '' -- $w[1])
 	set -e w[1]
+	set --local hint
+	set --local lens
 	switch $prog
 		case git
 			while string match -q -- '-*' $w[1]
@@ -179,9 +189,17 @@ function __ksi_hints --description "Pager hints for a command line"
 					set --local external (command git config --get diff.external 2>/dev/null)
 					test -n "$external"; and return
 				end
-				echo GIT_PAGER cat
-			else if contains -- "$w[1]" log show branch tag stash reflog blame shortlog grep ls-files ls-tree
-				echo GIT_PAGER cat
+				set hint GIT_PAGER cat
+				set lens git.diff
+			else if contains -- "$w[1]" log show branch tag stash reflog blame shortlog
+				set hint GIT_PAGER cat
+				set lens git.$w[1]
+			else if test "$w[1]" = grep
+				set hint GIT_PAGER cat
+				set lens search.grep
+			else if contains -- "$w[1]" ls-files ls-tree
+				set hint GIT_PAGER cat
+				set lens git.files
 			end
 		case jj
 			while set -q w[1]; and string match -q -- '-*' $w[1]
@@ -194,28 +212,48 @@ function __ksi_hints --description "Pager hints for a command line"
 				end
 				set -e w[1]
 			end
-			if set -q w[1]; and contains -- "$w[1]" st status log diff
-				echo JJ_PAGER cat
+			if contains -- "$w[1]" st status
+				set hint JJ_PAGER cat
+				set lens jj.status
+			else if contains -- "$w[1]" log diff
+				set hint JJ_PAGER cat
+				set lens jj.$w[1]
 			end
 		case gh
-			echo GH_PAGER cat
+			set hint GH_PAGER cat
+			switch "$w[1] $w[2]"
+				case 'pr list' 'issue list' 'run list' 'repo list' 'release list'
+					set lens gh.list
+				case 'pr view' 'issue view' 'run view' 'pr checks'
+					set lens gh.view
+			end
 		case man
-			echo MANPAGER cat
+			set hint MANPAGER cat
+			set lens docs.man
 		case systemctl journalctl
-			echo SYSTEMD_PAGER cat
+			set hint SYSTEMD_PAGER cat
+			set lens docs.systemd
 		case aws
-			echo AWS_PAGER ''
+			set hint AWS_PAGER ''
+			set lens cloud.json
 		case bat
-			echo BAT_PAGING never
+			set hint BAT_PAGING never
+			set lens view.file
 		case psql
-			echo PSQL_PAGER cat
+			set hint PSQL_PAGER cat
+			set lens view.sql
 		case ls
-			echo CLICOLOR 1
+			set hint CLICOLOR 1
+			set lens files.ls
 		case docker
 			if test "$w[1]" = build; or begin; contains -- "$w[1]" compose buildx; and test "$w[2]" = build; end
-				echo BUILDKIT_PROGRESS plain
+				set hint BUILDKIT_PROGRESS plain
+				set lens docker.build
 			end
 	end
+	set -q hint[1]; or return
+	contains -- "$lens" (string split --no-empty ' ' -- "$TERN_LENSES_OFF"); and return
+	echo $hint
 end
 
 # Pager and progress variables exported for the command that is running, each
@@ -359,7 +397,7 @@ function __ksi_resume --description "Runs the command the terminal resumes in th
 	set --local cmdline (string join ' ' -- (string escape -- $args))
 	test "$__ksi_marks_on" = 1; and __ksi_printf '\e]133;C;cmdline_url=%s\a' (string escape --style=url -- "$cmdline")
 	__ksi_hint "$cmdline"
-	__ksi_title "$cmdline"
+	# Keep the restored title until the resumed program sets its own.
 	test "$__ksi_cursor_on" = 1; and __ksi_printf '\e[2 q'
 	# Before the first prompt only `full` gives a command its own group.
 	set --local mode interactive

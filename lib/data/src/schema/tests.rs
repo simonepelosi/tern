@@ -512,6 +512,66 @@ fn schema_suite_unevaluated() {
 }
 
 #[test]
+fn schema_discarded_failures_do_not_spend_the_issue_budget() {
+	let required: Vec<_> = (0..4097).map(|i| format!("p{i}")).collect();
+	for keyword in ["anyOf", "oneOf"] {
+		let schema = Schema::new(json!({(keyword): [{"required": required}, {"properties":{"ok":true}}], "unevaluatedProperties":false}), "mem://root").unwrap();
+		assert!(schema.validate(&json!({"ok":true})).is_empty());
+	}
+}
+
+#[test]
+fn schema_counts_each_invalid_property_name_once() {
+	let schema = Schema::new(json!({"propertyNames":{"pattern":"^valid$"}}), "mem://root").unwrap();
+	let value = Json::Object((0..4096).map(|i| (format!("k{i}"), Json::Null)).collect());
+	let problems = schema.validate(&value);
+	assert_eq!(problems.len(), 4096);
+	assert!(
+		problems
+			.iter()
+			.all(|p| p.key && p.message.contains("Invalid property name"))
+	);
+}
+
+#[test]
+fn schema_rename_follows_the_shorter_path_to_a_shared_definition() {
+	let short = json!({"$ref":"#/$defs/common"});
+	let mut long = short.clone();
+	for _ in 0..30 {
+		long = json!({"allOf":[long]});
+	}
+	let schema = Schema::new(json!({"$defs":{"common":{"allOf":[{"properties":{"port":true}}]}},"allOf":[long, short], "additionalProperties":false}),"mem://root").unwrap();
+	let problems = schema.validate(&json!({"portt":1}));
+	assert_eq!(problems[0].fix, Some(Fix::Rename("port".to_owned())));
+}
+
+#[test]
+fn schema_shared_branches_report_incomplete_validation_once() {
+	let mut defs = json!({"leaf": {"type": "string"}});
+	let mut branch = json!({"$ref": "#/$defs/leaf"});
+	for i in 0..16 {
+		let name = format!("level{i}");
+		defs[&name] = json!({"allOf": [branch, branch]});
+		branch = json!({"$ref": format!("#/$defs/{name}")});
+	}
+	let schema = Schema::new(json!({"$defs": defs, "not": branch}), "mem://root").unwrap();
+	// A failed inner check must not turn into success through `not`.
+	let value = json!("text");
+	assert!(!schema.store.is_valid(schema.root, &value));
+	let problems = schema.validate(&value);
+	assert_eq!(problems.len(), 1);
+	assert!(problems[0].message.contains("validation stopped"));
+	let failing = Schema::new(json!({"$defs": defs, "allOf": [branch]}), "mem://root").unwrap();
+	let problems = failing.validate(&json!(1));
+	assert!(
+		problems
+			.iter()
+			.any(|p| p.message.contains("validation stopped"))
+	);
+	assert!(problems.iter().any(|p| p.message.contains("string")));
+}
+
+#[test]
 fn schema_references_across_documents() {
 	let root = json!({
 		"type": "object",

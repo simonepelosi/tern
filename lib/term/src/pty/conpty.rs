@@ -660,6 +660,147 @@ mod tests {
 		vec![(OsString::from("PATH"), joined), (OsString::from("PATHEXT"), OsString::from(pathext))]
 	}
 
+	// Git for Windows normally puts only Git/cmd on PATH. Locate its
+	// usr/bin (bash and grep), avoiding the WSL launcher in System32.
+	fn git_bash_bin(path: &OsStr) -> Option<PathBuf> {
+		let git = stencil_os::path::which("git.exe", path, None)?;
+		git.parent()?
+			.ancestors()
+			.take(3)
+			.map(|dir| dir.join("usr/bin"))
+			.find(|dir| dir.join("bash.exe").is_file())
+	}
+
+	/// Git Bash can leave part of a completion reply in Readline when each
+	/// character is read from a fresh `/dev/tty`. A single match never asks.
+	#[test]
+	fn git_bash_completion_replies_stay_out_of_the_command_line() {
+		use std::time::{Duration, Instant};
+
+		use crate::{Event, ShellIntegration, SpawnOptions, Terminal, completion};
+
+		if !uses_shipped_conpty() {
+			return;
+		}
+		let path = std::env::var_os("PATH").unwrap_or_default();
+		let Some(bin) = git_bash_bin(&path) else {
+			return;
+		};
+		let bash = bin.join("bash.exe");
+		let env = [
+			("TERN_COMPLETE".into(), "1".into()),
+			("PATH".into(), format!("{};{}", bin.display(), path.to_string_lossy())),
+			("INPUTRC".into(), "/dev/null".into()),
+			("HISTFILE".into(), "/dev/null".into()),
+			("CDPATH".into(), String::new()),
+			("PS1".into(), "test> ".into()),
+		];
+		let dir = TempDir::new("git-bash-completion");
+		// Use a private copy with a slash-separated path so kitty.bash
+		// finds its sibling scripts regardless of the user's shell setup.
+		crate::shell::install(dir.path()).unwrap();
+		std::fs::write(
+			dir.path().join("rc"),
+			"KITTY_SHELL_INTEGRATION=enabled KITTY_BASH_INJECT=no-rc source ./bash/kitty.bash\n",
+		)
+		.unwrap();
+		for name in ["alpha", "alpine"] {
+			std::fs::create_dir(dir.path().join(name)).unwrap();
+		}
+		#[derive(Clone, Copy, Debug)]
+		enum Answer {
+			Pick,
+			Dismiss,
+			Timeout,
+			TypeAhead,
+		}
+		for (answer, duplicate, expected) in [
+			(Answer::Pick, false, "cd alpha/"),
+			(Answer::Dismiss, false, "cd alpine"),
+			(Answer::Pick, true, "cd alpha/"),
+			(Answer::Dismiss, true, "cd alpine"),
+			(Answer::Timeout, false, "cd alpha"),
+			(Answer::TypeAhead, false, "cd alpha"),
+		] {
+			let mut options = SpawnOptions::new(
+				bash.to_str().unwrap(),
+				&["--noprofile", "--rcfile", "./rc", "-i"],
+				dir.path(),
+				80,
+				24,
+			);
+			options.env = &env;
+			options.shell_integration = ShellIntegration::Disabled;
+			let mut term = Terminal::spawn_with(options, stencil_thread::Wake::Noop).unwrap();
+			let deadline = Instant::now() + Duration::from_secs(15);
+			while !term.screen().at_shell_prompt() {
+				assert!(
+					Instant::now() < deadline,
+					"Git Bash never reported its prompt: {}",
+					term
+						.screen()
+						.capture(crate::CaptureFormat::Text, crate::Capture::default())
+				);
+				term.pump();
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			term.write(b"cd al\t");
+			let mut asked = None;
+			let mut ended = None;
+			let mut commands = Vec::new();
+			let mut status = None;
+			while status.is_none() || !term.screen().at_shell_prompt() {
+				term.pump();
+				for event in term.events() {
+					match event {
+						Event::Completion(request) => {
+							assert_eq!(request.items.len(), 2);
+							let id = request.id;
+							asked = Some(id);
+							let reply = match answer {
+								Answer::Pick => completion::pick(id, "alpha", "alp"),
+								Answer::Dismiss => completion::dismiss(id, "alpine"),
+								Answer::Timeout => continue,
+								Answer::TypeAhead => b"h".to_vec(),
+							};
+							// Two focused viewers can both acknowledge the same
+							// request.
+							let mut bytes = completion::ack(id);
+							if duplicate {
+								bytes.extend(completion::ack(id));
+							}
+							bytes.extend(reply);
+							term.write(&bytes);
+						},
+						Event::CompletionEnded(id) => {
+							ended = Some(id);
+							// Continue from the common prefix after timeout or
+							// from the key that interrupted the widget.
+							term.write(match answer {
+								Answer::Timeout => b"ha\r",
+								Answer::TypeAhead => b"a\r",
+								_ => b"\r",
+							});
+						},
+						Event::CommandStarted { cmdline, .. } => commands.push(cmdline),
+						Event::CommandFinished { exit_status } => status = Some(exit_status),
+						_ => {},
+					}
+				}
+				assert!(
+					Instant::now() < deadline,
+					"{answer:?} timed out: duplicate={duplicate}, {asked:?}, {ended:?}, {commands:?}, \
+					 {status:?}"
+				);
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			assert!(asked.is_some());
+			assert_eq!(ended, asked);
+			assert_eq!(commands, [expected]);
+			assert_eq!(status, Some(0));
+		}
+	}
+
 	#[test]
 	fn resolve_skips_empty_pathext_entries() {
 		let dir = TempDir::new("pathext");

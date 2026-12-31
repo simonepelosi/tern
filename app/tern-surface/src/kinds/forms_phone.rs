@@ -17,8 +17,11 @@
 //!   selection haptic per step, a rigid one at its ends.
 //! - **Hook prompt** (`omp.overlay.hook-input`, [`fit`]): docked on the
 //!   keyboard, the dock's status strip hidden under it ([`sync`]: `.ph-hook` on
-//!   the dock); a clear button in its field (`.ph-clear`), an error haptic and
-//!   one shake as omp refuses a submit.
+//!   the dock), and omp's rows around it while it is typed in or the pane is
+//!   short ([`sync_prompt`]: `.ph-prompt`, `.ph-prompt-typed`), compact and
+//!   then smaller where the pane has no room for it ([`fit_prompt`]); a clear
+//!   button in its field (`.ph-clear`), an error haptic and one shake as omp
+//!   refuses a submit.
 //! - **Hook editor** (`omp.overlay.hook-editor`): full height, Cancel and
 //!   Submit in its head; the detail's file list as a collapsible bar
 //!   (`.ph-staged`), a subject counter for a commit message (`.ph-subject`,
@@ -51,6 +54,17 @@ pub const SUBJECT: usize = 72;
 /// Most options an unordered multi row shows inline on a phone; more open
 /// the program's editor for it from a summary row.
 const MULTI_INLINE: usize = 6;
+/// Pane height (design px) under which the hook prompt needs the room of
+/// omp's rows around it and of the clear band over it.
+const PROMPT_SHORT: f32 = 410.0;
+/// What the hook prompt takes with each part as short as it gets
+/// (`omp-phone-forms.css`): two lines of title, the timer, a line each of the
+/// hint and the reason, the field, Submit, and a chat style's insets.
+const PROMPT_ROOMY: f32 = 320.0;
+/// The same of the compact prompt.
+const PROMPT_COMPACT: f32 = 179.0;
+/// The narrowest pane the hook prompt's head and buttons fit side by side.
+const PROMPT_WIDTH: f32 = 260.0;
 /// Down speed (px/ms) past which a released drag closes the sheet.
 const FLING: f32 = 0.8;
 
@@ -432,9 +446,115 @@ fn deco(ui: &UiDoc, el: NodeId, class: &str) -> Option<NodeId> {
 		.find(|&c| ui.has_class(c, class))
 }
 
-/// The hook prompt: its field's clear button, and the shake and error
+/// Marks the dock for the hook prompt it holds on a phone, whose rows give it
+/// their room over the keyboard: `.ph-prompt`, and `.ph-prompt-in` on the
+/// dock's child it is in (after the dock's sync).
+pub fn sync_prompt(cx: &mut Cx<'_>) {
+	let dock = cx.st.regions[1];
+	let ui = &*cx.ui;
+	let prompt_in = if cx.env.phone {
+		cx.st
+			.nodes
+			.values()
+			.filter(|m| {
+				m.kind == Kind::Col && ui.contains(m.el) && hook_role(ui, m.el) == Some(HOOK_INPUT)
+			})
+			.find_map(|m| {
+				std::iter::once(m.el)
+					.chain(ui.ancestors(m.el))
+					.find(|&el| ui.parent(el) == Some(dock))
+			})
+	} else {
+		None
+	};
+	if prompt_in.is_some() || ui.has_class(dock, "ph-prompt") {
+		for kid in ui.children(dock).to_vec() {
+			cx.ui
+				.toggle_class(kid, "ph-prompt-in", prompt_in == Some(kid));
+		}
+		cx.ui.toggle_class(dock, "ph-prompt", prompt_in.is_some());
+		if prompt_in.is_none() {
+			for class in ["ph-prompt-short", "ph-prompt-tight"] {
+				cx.ui.toggle_class(dock, class, false);
+			}
+		}
+	}
+	sync_typed(cx);
+}
+
+/// Marks the dock `.ph-prompt-typed` while the focus is in the hook prompt it
+/// holds (after [`sync_prompt`], and as the focus moves).
+pub fn sync_typed(cx: &mut Cx<'_>) {
+	let dock = cx.st.regions[1];
+	let ui = &*cx.ui;
+	let typed = ui.has_class(dock, "ph-prompt")
+		&& cx
+			.doc()
+			.focus()
+			.and_then(|id| cx.st.nodes.get(id))
+			.is_some_and(|m| {
+				ui.ancestors(m.el)
+					.any(|el| hook_role(ui, el) == Some(HOOK_INPUT))
+			});
+	if ui.has_class(dock, "ph-prompt-typed") != typed {
+		cx.ui.toggle_class(dock, "ph-prompt-typed", typed);
+	}
+}
+
+/// Fits hook prompt `el` to the pane over the keyboard and the key row:
+/// `.ph-prompt-short` and `.ph-prompt-tight` (the compact prompt) on the dock,
+/// and `--hi-zoom` on the prompt, under 1 where even the compact one does not
+/// fit at the interface's font size. Only from what these do not change.
+fn fit_prompt(cx: &mut Cx<'_>, el: NodeId) {
+	let dock = cx.st.regions[1];
+	let zoom = cx.st.zoom;
+	let ui = &mut *cx.ui;
+	if !ui.has_class(dock, "ph-prompt") {
+		return;
+	}
+	let Some(pane) = ui.closest(dock, ".tv") else {
+		return;
+	};
+	// The dock keeps the pane's padding clear at both ends (termview.css).
+	let Some(Length::Px(pad)) = ui.node(pane).style().computed.var_length("--tv-py") else {
+		return;
+	};
+	let own = ui.node(el);
+	let home = own.layout().padding.bottom / own.style().computed.zoom();
+	let size = ui.client_size(pane) / zoom;
+	let narrow = (size.w / PROMPT_WIDTH).min(1.0);
+	let room = (size.h - 2.0 * pad / zoom) / narrow - home;
+	let tight = room < PROMPT_ROOMY;
+	for (class, on) in [("ph-prompt-short", room < PROMPT_SHORT), ("ph-prompt-tight", tight)] {
+		if ui.has_class(dock, class) != on {
+			ui.toggle_class(dock, class, on);
+		}
+	}
+	let fit = if tight {
+		narrow * (room / PROMPT_COMPACT).clamp(0.1, 1.0)
+	} else {
+		narrow
+	};
+	ui.style(el).var("--hi-zoom", fit);
+}
+
+/// The hook prompt: whether its title takes several lines (`.ph-long`), its
+/// field's clear button, and the shake and error
 /// haptic as omp refuses a submit (the field's `tone` turns `error`).
 fn fit_input(cx: &mut Cx<'_>, node: &Node, el: NodeId) {
+	fit_prompt(cx, el);
+	if let Some(title) = by_role(cx.ui, el, "omp.hook-input.title") {
+		let long = cx
+			.ui
+			.node(title)
+			.layout()
+			.inline
+			.as_ref()
+			.is_some_and(|text| text.paragraph.lines.len() > 1);
+		if cx.ui.has_class(el, "ph-long") != long {
+			cx.ui.toggle_class(el, "ph-long", long);
+		}
+	}
 	let doc = cx.doc();
 	let Some(input) = find(doc, node, &|n| matches!(n.kind(), Kind::Input | Kind::Editor)) else {
 		return;

@@ -12,8 +12,9 @@
 //! `#Lstart-Lend` or `#Lstart-end`, `(line)` / `(line,col)` (`MSBuild`,
 //! `tsc`) or Python's `", line N"`. Numbers (`12:30:45`), flags (`-v`) and
 //! URLs are not paths.
-//! Quotes and code spans can enclose paths with spaces. Unquoted, a path
-//! prefix extends across spaces to a file name only in a terminal.
+//! Quotes and code spans can enclose paths with spaces. Prose also accepts
+//! shell-escaped spaces in POSIX paths; only a terminal tries to extend a
+//! path across unescaped, unquoted spaces.
 //!
 //! What a path names is the caller's to check: a terminal asks the disk;
 //! text drawn without asking it ([`files`], [`whole`] with [`names_file`])
@@ -22,6 +23,109 @@
 //! prompts name files to an agent) is not part of the path.
 
 use std::ops::Range;
+
+use stencil_term::Screen;
+
+/// The maximum rows read from a single wrapped terminal line for path
+/// detection.
+pub const MAX_ROWS: u16 = 8;
+
+/// A terminal line's text and its mapping back to cells, across soft wraps.
+#[derive(Default)]
+pub struct Row {
+	/// The characters of the joined line.
+	pub chars: Vec<char>,
+	/// The first cell of each character, then the end of the last one.
+	pub cells: Vec<u32>,
+}
+
+impl Row {
+	/// Reads `rows` visible rows from `first`, joining their text.
+	pub fn read(&mut self, screen: &Screen, first: u16, rows: u16) {
+		let offset = i64::try_from(screen.display_offset()).unwrap_or(i64::MAX);
+		self.read_at_range(screen, i64::from(first) - offset, rows);
+	}
+
+	pub(crate) fn read_at_range(&mut self, screen: &Screen, first: i64, rows: u16) {
+		self.chars.clear();
+		self.cells.clear();
+		let mut next = 0u32;
+		for r in 0..rows {
+			// A row's unreported tail (the blank a wide character left when it
+			// wrapped) is not text: the next row's text follows on directly.
+			let base = u32::from(r) * u32::from(screen.cols());
+			next = next.max(base);
+			for run in screen.runs_at_range(first + i64::from(r)) {
+				let col = base + u32::from(run.col);
+				// Cells no run reports (a wide block's others) read as blanks.
+				while next < col {
+					self.chars.push(' ');
+					self.cells.push(next);
+					next += 1;
+				}
+				next = col + u32::from(run.cols);
+				if run.multicell.is_some() {
+					self.chars.push(' ');
+					self.cells.push(col);
+					continue;
+				}
+				let count = run.text.chars().count();
+				let mut wide = usize::from(run.cols).saturating_sub(count);
+				let mut at = col;
+				for c in run.text.chars() {
+					self.chars.push(c);
+					self.cells.push(at);
+					at += if zero_width(c) {
+						0
+					} else if wide > 0 && !c.is_ascii() {
+						wide -= 1;
+						2
+					} else {
+						1
+					};
+				}
+			}
+		}
+		self.cells.push(next);
+	}
+
+	/// The character at `cell`, relative to the beginning of the line.
+	pub fn index(&self, cell: u32) -> Option<usize> {
+		let starts = &self.cells[..self.chars.len()];
+		let i = starts.partition_point(|&c| c <= cell).checked_sub(1)?;
+		(cell < self.cells[i + 1].max(starts[i] + 1)).then_some(i)
+	}
+
+	/// A single token under `i`. Plain clicks require an explicit or quoted
+	/// path.
+	pub fn token(&self, i: usize, plain: bool) -> Option<Found> {
+		let found = at(&self.chars, i)?;
+		if plain && !explicit(&self.chars, &found) {
+			let open = found.span.start.checked_sub(1)?;
+			let quote = self.chars[open];
+			if !matches!(quote, '"' | '\'')
+				|| self.chars.get(found.span.end) != Some(&quote)
+				|| (open > 0 && !breaks(self.chars[open - 1]))
+			{
+				return None;
+			}
+		}
+		Some(found)
+	}
+}
+
+/// Whether a path reads as one without quotes: it has a separator or a
+/// position.
+pub fn explicit(chars: &[char], found: &Found) -> bool {
+	let path = &chars[found.path.clone()];
+	(found.line.is_some() || path.iter().any(|&c| matches!(c, '/' | '\\')))
+		&& !path.iter().all(|&c| matches!(c, '/' | '\\' | '.' | '~'))
+}
+
+/// Whether `c` takes no column of its own.
+const fn zero_width(c: char) -> bool {
+	matches!(c, '\u{0300}'..='\u{036F}' | '\u{200B}'..='\u{200F}' | '\u{20D0}'..='\u{20FF}' | '\u{FE00}'..='\u{FE0F}' | '\u{FE20}'..='\u{FE2F}')
+}
 
 /// A path found in text: character ranges into it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +140,16 @@ pub struct Found {
 	pub col:  Option<u32>,
 	/// A range's last line (1-based, not before [`Found::line`]).
 	pub end:  Option<u32>,
+}
+
+impl Found {
+	/// The target of an auto-linked path, without POSIX shell escapes for
+	/// spaces. Use [`Self::span`] for the original text.
+	pub fn path_chars<'a>(&self, text: &'a [char]) -> impl Iterator<Item = char> + 'a {
+		let path = &text[self.path.clone()];
+		let escaped = shell_spaces(path);
+		path.iter().copied().filter(move |&c| !escaped || c != '\\')
+	}
 }
 
 /// Where a position written after a path puts the path's end and the
@@ -163,6 +277,7 @@ fn scan(text: &[char], context: Context) -> impl Iterator<Item = Found> + '_ {
 			let start = i;
 			i = token_end(text, i);
 			let range = if context == Context::Prose {
+				i = escaped_end(text, start, i);
 				mentioned(text, start..i)
 			} else {
 				start..i
@@ -178,6 +293,45 @@ fn scan(text: &[char], context: Context) -> impl Iterator<Item = Found> + '_ {
 		}
 		None
 	})
+}
+
+/// Continues a prose token across escaped spaces only if it is a POSIX path.
+fn escaped_end(text: &[char], start: usize, first: usize) -> usize {
+	let limit = text.len().min(start + MAX_PATH + 1);
+	let mut end = first;
+	while end < limit && text[end - 1..=end] == ['\\', ' '] {
+		end = token_end(&text[..limit], end + 1);
+	}
+	if end > first && (end < limit || end == text.len()) && shell_spaces(&text[start..end]) {
+		end
+	} else {
+		first
+	}
+}
+
+/// Recognizes one POSIX path word whose only escapes are for spaces.
+/// A forward slash distinguishes it from a Windows relative path; drive
+/// and UNC paths can themselves mix both kinds of separator. A leading
+/// backslash is a line continuation or a Windows root, not an escaped name.
+fn shell_spaces(path: &[char]) -> bool {
+	if !path.contains(&'\\')
+		|| matches!(path, ['/', '/', ..] | ['\\', ..])
+		|| matches!(path, [drive, ':', ..] | ['/', drive, ':', ..] if drive.is_ascii_alphabetic())
+	{
+		return false;
+	}
+	let mut slash = false;
+	let mut escaped = false;
+	let mut chars = path.iter().copied();
+	while let Some(c) = chars.next() {
+		match c {
+			'/' => slash = true,
+			'\\' if chars.next() == Some(' ') => escaped = true,
+			'\\' | ' ' => return false,
+			_ => {},
+		}
+	}
+	slash && escaped
 }
 
 /// Extend an unfinished path prefix to the first complete file reference.
@@ -252,7 +406,7 @@ pub fn whole(text: &[char]) -> Option<Found> {
 /// or a command (`bun run src/main.rs`) would read as a path, and cannot
 /// contain separate path references (a quoted diagnostic, a code-span list).
 fn bounded_path(path: &[char]) -> bool {
-	if !path.contains(&' ') {
+	if !path.contains(&' ') || shell_spaces(path) {
 		return true;
 	}
 	if !explicit_start(path) {
@@ -687,6 +841,10 @@ mod tests {
 		assert_eq!(prose("see /tmp/a.rs /tmp/b.rs"), [
 			"/tmp/a.rs | /tmp/a.rs | -:-",
 			"/tmp/b.rs | /tmp/b.rs | -:-",
+		]);
+		assert_eq!(prose(r"cat src/a.rs \ src/b.rs"), [
+			"src/a.rs | src/a.rs | -:-",
+			"src/b.rs | src/b.rs | -:-",
 		]);
 	}
 

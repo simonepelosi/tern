@@ -186,6 +186,17 @@ pub fn revert_document(app: &mut Tern, h: DocHandle) {
 	}
 }
 
+/// [`revert_document`], reading the file in `encoding` (an `encoding_rs`
+/// label) rather than the one the document had.
+pub fn reopen_document(app: &mut Tern, h: DocHandle, encoding: &str) {
+	if let Some(b) = app.files.bound_mut(h) {
+		b.text = None;
+	}
+	if let Some(doc) = app.files.doc_of_handle(h).map(|d| d.id) {
+		app.files.client.reopen(doc, encoding);
+	}
+}
+
 /// Closes handle `h` once the text and save it gave before the document
 /// loaded are sent; the document closes when no file block shows it and
 /// no other handle binds it.

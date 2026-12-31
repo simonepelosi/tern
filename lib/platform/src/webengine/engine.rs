@@ -197,9 +197,20 @@ pub enum WheelStep {
 	/// A precise step of a gesture (fingers on a trackpad, or their momentum).
 	Gesture,
 	/// The gesture ended (fingers lifted or momentum ran out); no travel.
+	/// WPE WebKit gets two, to suppress its own fling ([`second_end`]): only
+	/// for a system that sends momentum itself, as macOS does.
 	End,
 	/// A scroll outside any gesture (a mouse wheel notch).
 	Notch,
+}
+
+/// The modifiers of the second end a gesture closes with.
+///
+/// WPE WebKit flings a page on at a gesture's end, on top of the system's
+/// momentum. A second end right behind it stops that fling and has no travel
+/// left to start one. A modifier apart, the engine does not merge the two.
+pub const fn second_end(held: Held) -> Held {
+	Held { alt: !held.alt, ..held }
 }
 
 /// Input for a page, positions in device px of its frames.

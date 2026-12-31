@@ -11,7 +11,9 @@
 //!   relative to its layout parent's border-box origin (pre-transform,
 //!   pre-scroll), in CSS px; the layout parent is [`layout_parent`] (the DOM
 //!   parent, except `position: fixed` boxes, which are relative to the root at
-//!   viewport coordinates, and nodes inside inline formatting contexts);
+//!   viewport coordinates, and nodes inside inline formatting contexts); an
+//!   absolute box whose containing block is an inline element, which has no
+//!   box, has the IFC holder for its layout parent;
 //! - an inline element (`display: inline`) has no box of its own: its content
 //!   is part of the nearest block ancestor's [`InlineLayout`] (the IFC root)
 //!   and its fragments come from [`InlineLayout::span_rects`]; atomic inline

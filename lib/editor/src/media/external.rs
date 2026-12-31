@@ -50,7 +50,7 @@ impl ExternalHandle {
 			let Some(event) = WebEvent::of(ev) else {
 				return;
 			};
-			let focus = matches!(event, WebEvent::Focus(true));
+			let focus = matches!(event, WebEvent::Focus(true) | WebEvent::PointerFocus);
 			with_state::<ExternalView, _>(doc, root, |doc, v| v.report(doc, event));
 			if focus {
 				doc.emit(root, EditorAction::Activate);

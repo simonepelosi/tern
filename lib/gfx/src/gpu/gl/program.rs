@@ -29,7 +29,10 @@ use naga::{ResourceBinding, ShaderStage, back::glsl::BindingMap};
 use stencil_hash::StableHasher;
 
 use super::translate::{Dialect, Stage};
-use crate::gpu::cache::Key;
+use crate::gpu::{
+	cache::Key,
+	kept::{SourceId, effective, stage_number},
+};
 
 /// The extension of program binary entries.
 pub const KIND: &str = "glpb";
@@ -68,61 +71,6 @@ pub fn decode(mut entry: Vec<u8>) -> Option<(u32, Vec<u8>)> {
 	(!entry.is_empty()).then_some((format, entry))
 }
 
-/// A 128-bit stable digest of WGSL source bytes for cache keys, avoiding
-/// re-hashing full shader source on every pipeline stage lookup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SourceId([u64; 2]);
-
-impl SourceId {
-	/// Computes the stable identity of `source`.
-	#[must_use]
-	pub fn of(source: &str) -> Self {
-		let bytes = source.as_bytes();
-		let digest = |seed: u64| {
-			let mut hasher = StableHasher::with_seed(seed);
-			hasher.update(&(bytes.len() as u64).to_le_bytes());
-			hasher.update(bytes);
-			hasher.digest()
-		};
-		Self([digest(0), digest(1)])
-	}
-}
-
-/// Canonicalizes pipeline override `constants` to match
-/// [`crate::gpu::shader::Wgsl::stage`]'s
-/// semantics: later entries for the same override name win, and order among
-/// distinct names does not affect the resolved constants.
-///
-/// Values are keyed by exact IEEE-754 bit patterns (`f64::to_bits`), so
-/// `-0.0`, `+0.0`, and distinct NaN payloads stay separated if ever passed.
-fn canonical_constants<'a>(constants: &'a [(&'a str, f64)]) -> Vec<(&'a str, u64)> {
-	let mut effective: Vec<(&'a str, u64)> = constants
-		.iter()
-		.enumerate()
-		.filter_map(|(i, &(name, value))| {
-			(!constants[i + 1..].iter().any(|&(later, _)| later == name))
-				.then_some((name, value.to_bits()))
-		})
-		.collect();
-	effective.sort_unstable_by_key(|&(name, _)| name);
-	effective
-}
-
-/// Stable tag for a shader stage.
-const fn stage_tag(stage: ShaderStage) -> u8 {
-	match stage {
-		ShaderStage::Vertex => 0,
-		ShaderStage::Fragment => 1,
-		ShaderStage::Compute => 2,
-		ShaderStage::Task => 3,
-		ShaderStage::Mesh => 4,
-		ShaderStage::RayGeneration => 5,
-		ShaderStage::AnyHit => 6,
-		ShaderStage::ClosestHit => 7,
-		ShaderStage::Miss => 8,
-	}
-}
-
 /// The cache key for one translated GLSL stage: the WGSL source identity,
 /// stage and entry point, canonical override constants, target GLSL dialect,
 /// layout binding assignments, and writer/format revision.
@@ -138,7 +86,7 @@ pub fn translation_key(
 	dialect: Dialect,
 	bindings: &BindingMap,
 ) -> Key {
-	let constants = canonical_constants(constants);
+	let constants = effective(constants);
 	// Wrap the sorted `(ResourceBinding, u8)` stream in a slice-like `Hash`
 	// wrapper so every group, binding, and GL slot participates in order.
 	struct BindingsHash<'a>(&'a BindingMap);
@@ -158,7 +106,7 @@ pub fn translation_key(
 			TRANSLATION_FORMAT,
 			WRITER_REVISION,
 			source,
-			stage_tag(stage),
+			stage_number(stage),
 			entry,
 			constants,
 			dialect,
@@ -287,10 +235,11 @@ pub fn store_stage(key: Key, dir: &Path, stage: Arc<Stage>) {
 mod tests {
 	use naga::{ResourceBinding, ShaderStage, back::glsl::BindingMap};
 
-	use super::{
-		SourceId, decode, decode_stage, encode, encode_stage, key, load_stage, translation_key,
+	use super::{decode, decode_stage, encode, encode_stage, key, load_stage, translation_key};
+	use crate::gpu::{
+		gl::translate::{Class, Dialect, Slots, Stage},
+		kept::SourceId,
 	};
-	use crate::gpu::gl::translate::{Class, Dialect, Slots, Stage};
 
 	fn driver(version: &str) -> [String; 3] {
 		["Mesa".to_owned(), "llvmpipe (LLVM 19.1.7, 256 bits)".to_owned(), version.to_owned()]

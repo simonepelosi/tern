@@ -268,7 +268,13 @@ mod native {
 			Some(range) => {
 				let start = range.start.min(text.len());
 				let end = range.end.min(text.len()).max(start);
-				&text[start..end]
+				let Some(slice) = text.get(start..end) else {
+					return Err(FormatError::Failed {
+						formatter: spec.name,
+						message:   "selection is not on UTF-8 character boundaries".to_owned(),
+					});
+				};
+				slice
 			},
 			None => text,
 		};
@@ -468,6 +474,7 @@ mod native {
 		{
 			cmd.current_dir(dir);
 		}
+		stencil_os::console::windowless(&mut cmd);
 		let mut child = cmd.spawn().map_err(|err| {
 			if err.kind() == std::io::ErrorKind::NotFound {
 				FormatError::NotFound(spec.program.clone())
@@ -730,5 +737,19 @@ mod tests {
 			.expect("fallback");
 		assert_eq!(res2.text, "ABC\n");
 		assert_eq!(res2.backend, FormatterBackend::External);
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn format_text_rejects_non_char_boundary_selection() {
+		for range in [1..2, 0..1] {
+			let err =
+				format_text(Path::new("a.rs"), "é", Some(range), Some("custom-fmt"), DEFAULT_TIMEOUT)
+					.expect_err("mid-UTF-8 selection must be rejected");
+			assert!(
+				matches!(err, FormatError::Failed { ref message, .. } if message.contains("UTF-8")),
+				"unexpected error: {err:?}"
+			);
+		}
 	}
 }

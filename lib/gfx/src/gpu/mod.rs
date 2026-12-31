@@ -71,6 +71,14 @@ pub mod cache;
 #[cfg(any(target_os = "linux", target_os = "android", windows, test))]
 mod either;
 mod faults;
+#[cfg(any(
+	target_os = "linux",
+	target_os = "android",
+	windows,
+	target_os = "macos",
+	target_os = "ios"
+))]
+mod kept;
 #[cfg(any(target_os = "linux", test))]
 mod present_watch;
 #[cfg(target_os = "linux")]
@@ -321,9 +329,47 @@ impl Device<Native> {
 	}
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl Texture {
+	/// Lets the system take its memory whenever it runs short (`volatile`),
+	/// or keeps it from then on; no GPU work uses it meanwhile. Whether its
+	/// texels are still there.
+	pub(crate) fn set_volatile(&self, volatile: bool) -> bool {
+		self
+			.raw
+			.as_ref()
+			.is_none_or(|raw| metal::Device::set_volatile(raw, volatile))
+	}
+
+	/// Takes its memory as the system does from a volatile one.
+	#[cfg(test)]
+	pub(crate) fn purge(&self) {
+		if let Some(raw) = &self.raw {
+			metal::Device::purge(raw);
+		}
+	}
+}
+
 #[cfg(native)]
 const fn readback_len<B: Backend>(texture: &Texture<B>, rect: [u32; 4]) -> usize {
 	rect[2] as usize * rect[3] as usize * texture.format.texel_bytes() as usize
+}
+#[cfg(windows)]
+impl Device<Native> {
+	/// Wakes an idle window when Direct3D reports device removal. `wake`
+	/// must only post to the host. Dropping it unsubscribes the window.
+	pub fn on_d3d11_loss(&self, wake: &Arc<dyn Fn() + Send + Sync>) {
+		if let Some(device) = self.0.raw.a() {
+			device.on_loss(wake);
+		}
+	}
+
+	/// Whether Direct3D stopped accepting work, without calling the driver.
+	/// Its removal report is complete only once [`Self::lost_reason`] is set.
+	#[must_use]
+	pub fn d3d11_stopped(&self) -> bool {
+		self.0.raw.a().is_some_and(d3d11::Device::gone)
+	}
 }
 
 impl<B: Backend> Device<B> {
@@ -626,12 +672,21 @@ impl<B: Backend> Device<B> {
 	/// where building at once would only make them wait for each other.
 	#[must_use]
 	pub fn pipelines<const N: usize>(&self, descs: [PipelineDesc<'_, B>; N]) -> [Pipeline<B>; N] {
+		let mut built = [const { None }; N];
+		self.pipelines_into(&descs, &mut built);
+		built.map(|built| built.expect("a pipeline per description"))
+	}
+
+	/// [`Self::pipelines`] of a number known only at run time, each into its
+	/// slot of `built`.
+	pub fn pipelines_into(&self, descs: &[PipelineDesc<'_, B>], built: &mut [Option<Pipeline<B>>]) {
+		debug_assert_eq!(descs.len(), built.len());
 		#[cfg(native)]
 		{
 			use stencil_thread::Qos;
 
-			let parallel = self.0.caps.parallel_pipelines && N > 1;
-			if <B::Device as backend::Device<B>>::PREFETCHES && N > 1 {
+			let parallel = self.0.caps.parallel_pipelines && descs.len() > 1;
+			if <B::Device as backend::Device<B>>::PREFETCHES && descs.len() > 1 {
 				let prefetch = |desc: &PipelineDesc<'_, B>| {
 					if desc.buffers.len() <= MAX_VERTEX_BUFFERS
 						&& let Some(raw) = Self::raw_pipeline(desc)
@@ -640,24 +695,25 @@ impl<B: Backend> Device<B> {
 					}
 				};
 				if parallel {
-					stencil_thread::fan_out(Qos::Interactive, &descs, prefetch);
+					stencil_thread::fan_out(Qos::Interactive, descs, prefetch);
 				} else {
 					descs.iter().for_each(prefetch);
 				}
 			}
 			if parallel {
-				let mut built: [Option<Pipeline<B>>; N] = [const { None }; N];
 				stencil_thread::fan_out(
 					Qos::Interactive,
-					built.iter_mut().zip(&descs),
+					built.iter_mut().zip(descs),
 					|(slot, desc)| {
 						*slot = Some(self.pipeline(desc));
 					},
 				);
-				return built.map(|built| built.expect("fan_out builds every pipeline"));
+				return;
 			}
 		}
-		descs.map(|desc| self.pipeline(&desc))
+		for (slot, desc) in built.iter_mut().zip(descs) {
+			*slot = Some(self.pipeline(desc));
+		}
 	}
 
 	/// The resources of `layout`'s group `group`: one of `binds` per entry,

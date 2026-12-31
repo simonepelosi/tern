@@ -523,7 +523,7 @@ impl WebViews {
 	/// Gives web view `id` the keyboard (`on`) or hands it back to the app.
 	pub fn focus(&self, win: &Win, id: WebViewId, on: bool) {
 		if on {
-			self.focus_page(win, id);
+			self.focus_page(win, id, false);
 		} else if self.focused.get() == Some(id) {
 			self.blur();
 		}
@@ -534,7 +534,7 @@ impl WebViews {
 	/// after each report, and a loss alone (no page focused yet) would have
 	/// it focus the old page again, whose own pair of reports would then
 	/// trade focus between the two forever.
-	fn focus_page(&self, win: &Win, id: WebViewId) {
+	fn focus_page(&self, win: &Win, id: WebViewId, pointer: bool) {
 		if self.focused.get() == Some(id) || self.find(id).is_none() {
 			return;
 		}
@@ -547,7 +547,14 @@ impl WebViews {
 		if let Some(web) = self.find(id) {
 			web.set_focused(active);
 		}
-		self.report(id, WebViewEvent::Focus(true));
+		self.report(
+			id,
+			if pointer {
+				WebViewEvent::PointerFocus
+			} else {
+				WebViewEvent::Focus(true)
+			},
+		);
 		if let Some(old) = previous {
 			self.report(old, WebViewEvent::Focus(false));
 		}
@@ -846,7 +853,7 @@ impl WebViews {
 			return;
 		};
 		if phase == TouchPhase::Down {
-			self.focus_page(win, view);
+			self.focus_page(win, view, true);
 		}
 		let at = web.to_page(pos);
 		web.with_page(|page| page.input(&Input::Touch { id, phase, x: at.x, y: at.y }));
@@ -961,7 +968,7 @@ impl WebViews {
 			let press = Press::next(self.last_press.get(), now(), over.pos, button, MULTI_CLICK);
 			self.last_press.set(Some(press));
 			clicks = press.clicks;
-			self.focus_page(win, over.view);
+			self.focus_page(win, over.view, true);
 		} else {
 			self.buttons.update(|held| held & !bit);
 		}
@@ -972,8 +979,9 @@ impl WebViews {
 	}
 
 	/// A pointer frame's scroll over a page (`dx`, `dy` in points, positive
-	/// towards the bottom right). Wheel-only views take it too.
-	pub fn scroll(&self, win: &Win, dx: f64, dy: f64) -> bool {
+	/// towards the bottom right), as one `step`. Wheel-only views take it
+	/// too.
+	pub fn scroll(&self, win: &Win, dx: f64, dy: f64, step: WheelStep) -> bool {
 		let Some(over) = self.over.get() else {
 			return false;
 		};
@@ -987,14 +995,7 @@ impl WebViews {
 		let d = web.density();
 		let held = win.shared.seat.held.get();
 		web.with_page(|page| {
-			page.input(&Input::Scroll {
-				x: at.x,
-				y: at.y,
-				dx: dx * d.x,
-				dy: dy * d.y,
-				held,
-				step: WheelStep::Gesture,
-			});
+			page.input(&Input::Scroll { x: at.x, y: at.y, dx: dx * d.x, dy: dy * d.y, held, step });
 		});
 		true
 	}
@@ -1018,7 +1019,7 @@ impl WebViews {
 		};
 		let pos = origin + local;
 		if phase == TouchPhase::Down {
-			self.focus_page(win, view);
+			self.focus_page(win, view, true);
 		}
 		let at = web.to_page(pos);
 		web.with_page(|page| page.input(&Input::Touch { id, phase, x: at.x, y: at.y }));

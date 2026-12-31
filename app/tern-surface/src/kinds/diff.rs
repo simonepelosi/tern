@@ -179,7 +179,18 @@ pub fn parse(text: &str) -> Patch {
 	let mut hunks: Vec<Hunk> = files
 		.iter()
 		.flat_map(|file| &file.hunks)
-		.map(recorded_hunk)
+		.map(|parsed| {
+			// A zero-length unified range names the line *before* the gap.
+			// Direct hunks already use the first line on both sides.
+			let mut h = recorded_hunk(parsed);
+			if parsed.old_lines == 0 {
+				h.old_start = h.old_start.saturating_add(1);
+			}
+			if parsed.new_lines == 0 {
+				h.new_start = h.new_start.saturating_add(1);
+			}
+			h
+		})
 		.collect();
 	if hunks.is_empty() {
 		let lines: Vec<_> = text
@@ -959,7 +970,7 @@ fn sep(ui: &mut stencil_ui::Document, gap: usize, head: &str) -> NodeId {
 fn gap_label(gap: usize) -> String {
 	match gap {
 		0 => String::from("⋯"),
-		1 => String::from("⋯ 1 unchanged line"),
+		1 => tr!("page.diff_gap", count = 1),
 		n => tr!("diff.unchanged_lines", count = n),
 	}
 }
@@ -1831,6 +1842,16 @@ mod tests {
 
 	#[test]
 	fn hunks_prop_reads_marked_lines() {
+		let direct = from_hunks(
+			json!([
+			{"oldStart":1,"newStart":1,"lines":["-old"]},
+			{"oldStart":5,"newStart":4,"lines":["+insert"]}
+			])
+			.as_array()
+			.unwrap(),
+		);
+		assert_eq!((direct[0].new_start, direct[1].old_start), (1, 5));
+		assert_eq!(Model::of(&direct).gaps, [0, 3]);
 		let hunks = from_hunks(
 			json!([{"oldStart": 4, "newStart": 5, "lines": [" a", "-b", "+c"]}])
 				.as_array()
@@ -1880,8 +1901,15 @@ mod tests {
 
 	#[test]
 	fn successive_recorded_edits_keep_their_own_numbers_and_headers() {
-		let p = parse("@@ -10240 +10240 @@ first\n-old\n+middle\n@@ -3,0 +4 @@ earlier\n+new\n");
-		let m = Model::build(&p.hunks, true);
+		let files = stencil_diff::patch::parse_patch(
+			"@@ -10240 +10240 @@ first\n-old\n+middle\n@@ -3,0 +4 @@ earlier\n+new\n",
+		);
+		let hunks: Vec<_> = files
+			.iter()
+			.flat_map(|file| &file.hunks)
+			.map(recorded_hunk)
+			.collect();
+		let m = Model::build(&hunks, true);
 		assert_eq!(m.max_num(), 10240);
 		assert_eq!(m.headers, ["@@ -10240,1 +10240,1 @@", "@@ -3,0 +4,1 @@"]);
 		assert_eq!(m.gaps, [10239, 0]);
@@ -1909,6 +1937,9 @@ mod tests {
 		assert_eq!(m.rows.iter().filter(|r| matches!(r, Row::Sep(_))).count(), 1);
 		assert!(matches!(m.rows[2], Row::Sep(1)));
 		assert_eq!(m.gaps[1], 5);
+
+		let patch = parse("@@ -1 +0,0 @@\n-old\n@@ -4,0 +4 @@\n+insert\n@@ -7 +7 @@\n-a\n+b\n");
+		assert_eq!(Model::of(&patch.hunks).gaps, [0, 3, 2]);
 	}
 
 	#[test]

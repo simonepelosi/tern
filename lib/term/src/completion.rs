@@ -2,8 +2,8 @@
 //!
 //! The shell's Tab widget sends a [`Request`] with its candidates, the
 //! terminal shows them and answers with [`ack`], then [`pick`] or
-//! [`dismiss`] on the pty's input. A widget that stops waiting on its own
-//! says so (`cmp;end;<id>`, [`crate::Event::CompletionEnded`]).
+//! [`dismiss`] on the pty's input. A widget that stops waiting says so
+//! (`cmp;end;<id>`, [`crate::Event::CompletionEnded`]).
 //!
 //! A request carries at most 2000 candidates ([`Request::more`] when the
 //! shell had more). Typing into the filter then asks a widget that can
@@ -266,6 +266,39 @@ fn candidates(root: &Map<String, Value>) -> (Vec<Group>, Vec<Item>, bool) {
 	(groups, items, more)
 }
 
+/// One complete reply written by a viewer for a shell's completion widget.
+/// Parse only the framing and id. The shell consumes the original JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+	/// The viewer opened its list.
+	Ack(u64),
+	/// The list needs more candidates.
+	Find(u64),
+	/// The viewer accepted or dismissed the list.
+	Finish(u64),
+}
+
+impl Reply {
+	/// Recognizes the single APC written by [`ack`], [`find`], [`pick`] or
+	/// [`dismiss`]. A paste or other input containing an APC is not a reply.
+	#[must_use]
+	pub fn parse(bytes: &[u8]) -> Option<Self> {
+		let body = bytes
+			.strip_prefix(b"\x1b_")?
+			.strip_prefix(PREFIX)?
+			.strip_suffix(b"\x1b\\")?;
+		let mut fields = body.splitn(3, |&b| b == b';');
+		let verb = fields.next()?;
+		let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+		match (verb, fields.next()) {
+			(b"ok", None) => Some(Self::Ack(id)),
+			(b"find", Some(json)) if !json.contains(&0x1b) => Some(Self::Find(id)),
+			(b"pick" | b"none", Some(json)) if !json.contains(&0x1b) => Some(Self::Finish(id)),
+			_ => None,
+		}
+	}
+}
+
 fn apc(body: &str) -> Vec<u8> {
 	let mut out = Vec::with_capacity(body.len() + 8);
 	out.extend_from_slice(b"\x1b_cmp;");
@@ -382,6 +415,18 @@ mod tests {
 			.map(|i| (i.word.as_str(), i.group, i.kind))
 			.collect();
 		assert_eq!(words, [("zq-target", Some(0), ItemKind::File), ("Zeq", None, ItemKind::Dir)]);
+	}
+
+	#[test]
+	fn recognizes_only_standalone_replies() {
+		assert_eq!(Reply::parse(&ack(21)), Some(Reply::Ack(21)));
+		assert_eq!(Reply::parse(&find(4, "a;b")), Some(Reply::Find(4)));
+		assert_eq!(Reply::parse(&pick(2, "a", "")), Some(Reply::Finish(2)));
+		assert_eq!(Reply::parse(&dismiss(3, "")), Some(Reply::Finish(3)));
+		assert_eq!(Reply::parse(b"cmp;ok;1"), None);
+		assert_eq!(Reply::parse(&apc("end;1")), None);
+		assert_eq!(Reply::parse(&apc("ok;two")), None);
+		assert_eq!(Reply::parse(&[pick(1, "x", ""), ack(2)].concat()), None);
 	}
 
 	#[test]

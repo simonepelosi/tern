@@ -793,6 +793,7 @@ impl Document {
 			reselect = false;
 			if self.layout.dirty {
 				let mut repeated = round > 0;
+				let mut flips = style::QueryFlips::default();
 				loop {
 					let start = Instant::now();
 					let span =
@@ -805,10 +806,11 @@ impl Document {
 					self.flush_times.layout_ms += ms_since(start);
 					self.flush_times.rounds += u64::from(repeated);
 					repeated = true;
-					// Size containment makes these dependencies run down the
-					// tree, so nested queries can settle before any consumer
-					// observes the new geometry.
-					if !self.invalidate_container_sizes() {
+					// Size containment makes most of these dependencies run
+					// down the tree, so nested queries can settle before any
+					// consumer observes the new geometry. `flips` ends the
+					// rest, whose answers change their container's own size.
+					if !self.invalidate_container_sizes(&mut flips) {
 						break;
 					}
 					self.flush_styles();

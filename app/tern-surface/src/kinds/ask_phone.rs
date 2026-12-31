@@ -12,6 +12,7 @@
 //! Styles: `omp-phone.css`.
 
 use serde_json::json;
+use stencil_i18n::tr;
 use stencil_term::{Document, Kind, Node};
 use stencil_ui::Tag;
 
@@ -25,8 +26,6 @@ use crate::{
 /// The ask's role, and its parked form's.
 const ASK: &str = "omp.editor.ask";
 const PARKED: &str = "omp.editor.ask.hidden";
-/// The park button's label on the phone (omp's Hide).
-const LATER: &str = "Later";
 
 /// Marks an ask column for [`fit`] on the phone.
 pub fn mark(cx: &Cx<'_>, node: &Node, m: &mut Mounted) {
@@ -67,14 +66,15 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &Mounted) {
 		ui.toggle_class(b, "ph-later", !steps);
 		// omp labels it Hide; the phone's word is Later (its text redraws only
 		// when omp's label changes, and this pass runs after every one).
+		let later = tr!("panels_phone.later");
 		if let Some(t) = ui
 			.children(b)
 			.iter()
 			.copied()
 			.find(|&k| ui.has_class(k, "sf-text"))
-			&& ui.text_content(t) != LATER
+			&& ui.text_content(t) != *later
 		{
-			ui.set_text(t, LATER);
+			ui.set_text(t, &later);
 		}
 	}
 	ui.toggle_class(el, "ph-ask-later", hide.is_some() && !steps);

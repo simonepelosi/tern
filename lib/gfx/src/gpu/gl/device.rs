@@ -16,7 +16,7 @@ use super::{
 	commands::GlCommands,
 	conv::{self, Kind, Texels},
 	platform::{Display, Window},
-	program::{self, SourceId},
+	program,
 	resources::{
 		BindingsInner, Bound, BufferInner, GlBindings, GlBuffer, GlLayout, GlPipeline, GlSampler,
 		GlShader, GlStopwatch, GlStream, GlTexture, GroupSlots, LayoutInner, Name, PipelineInner,
@@ -30,6 +30,7 @@ use super::{
 use crate::gpu::{
 	backend::Device,
 	cache,
+	kept::SourceId,
 	shader::Wgsl,
 	types::{
 		Bind, BufferDesc, BufferUses, Caps, EntryKind, Error, LayoutDesc, MAX_GROUPS, PipelineDesc,
@@ -503,10 +504,11 @@ mod tests {
 	use super::{translate_stage, units};
 	use crate::gpu::{
 		gl::{
-			program::{self, SourceId},
+			program,
 			resources::ShaderInner,
 			translate::{Class, Dialect, Slots},
 		},
+		kept::SourceId,
 		shader::Wgsl,
 	};
 

@@ -561,15 +561,15 @@ fn draw_inline(ui: &mut Document, body: NodeId, q: &mut Q, step: usize) {
 		let mut parts = Vec::new();
 		match k {
 			0 => {},
-			1 => parts.push("1 picks".to_owned()),
-			_ if it.multi => parts.push(format!("1–{k} toggle")),
-			_ => parts.push(format!("1–{k} picks")),
+			1 => parts.push(tr!("questions.hint_pick_one").into_owned()),
+			_ if it.multi => parts.push(tr!("questions.hint_toggle", count = k)),
+			_ => parts.push(tr!("questions.hint_picks", count = k)),
 		}
 		if it.other.is_some() {
-			parts.push("or type an answer".into());
+			parts.push(tr!("questions.hint_type_answer").into_owned());
 		}
 		if !it.required {
-			parts.push("skip to leave it".into());
+			parts.push(tr!("questions.hint_skip").into_owned());
 		}
 		parts.join(" · ")
 	});
@@ -641,7 +641,7 @@ fn draw_list(ui: &mut Document, body: NodeId, q: &mut Q, step: usize) {
 	}
 	let foot = part(ui, body, Tag::Div, "q-foot");
 	let done = items.iter().filter(|it| q.answered(&it.id)).count();
-	text(ui, foot, "q-count", &format!("{done} of {} answered", items.len()));
+	text(ui, foot, "q-count", &tr!("questions.answered_count", done = done, total = items.len()));
 	part(ui, foot, Tag::Span, "q-fill");
 	let label = q
 		.submit

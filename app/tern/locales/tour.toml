@@ -2,126 +2,168 @@
 
 [tour.step_of]
 en = "{number} of {count}"
+vi = "{number} / {count}"
 
 [tour.next]
 en = "Next"
+vi = "Tiếp theo"
 
 [tour.done]
 en = "Done"
+vi = "Xong"
 
 [tour.skip]
 en = "Skip tour"
+vi = "Bỏ qua hướng dẫn"
 
 [tour.hello.title]
 en = "A computer inside your phone"
+vi = "Một máy tính trong điện thoại của bạn"
 
 [tour.hello.text]
 en = "This is a demo computer. It runs inside Tern, needs no network, and is all yours to try. Next shows you around; use anything yourself at any time."
+vi = "Đây là một máy tính demo. Nó chạy trong Tern, không cần mạng, và hoàn toàn là của bạn để thử. Nhấn Tiếp theo để xem quanh; bạn có thể tự dùng bất cứ thứ gì vào bất cứ lúc nào."
 
 [tour.terminal.title]
 en = "Terminals"
+vi = "Terminal"
 
 [tour.terminal.text]
 en = "With Tern, your phone shows your computer's own shells. They keep running when you leave. Next types a command."
+vi = "Với Tern, điện thoại của bạn hiển thị chính các shell của máy tính. Chúng vẫn chạy khi bạn rời đi. Tiếp theo sẽ gõ một lệnh."
 
 [tour.run.title]
 en = "Run anything"
+vi = "Chạy mọi thứ"
 
 [tour.run.text]
 en = "Programs run on the computer, and their output arrives here as it is written."
+vi = "Chương trình chạy trên máy tính, và đầu ra của chúng đến đây ngay khi được ghi."
 
 [tour.new.title]
 en = "New tab"
+vi = "Thẻ mới"
 
 [tour.new.text]
 en = "Everything opens from here: terminals, agents, Git, files, notes, databases and more."
+vi = "Mọi thứ đều mở từ đây: terminal, tác nhân, Git, tệp, ghi chú, cơ sở dữ liệu và nhiều hơn nữa."
 
 [tour.agent.title]
 en = "Coding agents"
+vi = "Tác nhân lập trình"
 
 [tour.agent.text]
 en = "Agents run on the computer and chat with you here. This one is scripted for the demo; on your computer it is the real thing."
+vi = "Tác nhân chạy trên máy tính và trò chuyện với bạn ở đây. Tác nhân này được viết sẵn cho bản demo; trên máy tính của bạn, đó là hàng thật."
 
 [tour.ask.title]
 en = "Ask for a change"
+vi = "Yêu cầu một thay đổi"
 
 [tour.ask.text]
 en = "Say what you want in your own words. Next sends a request."
+vi = "Nói điều bạn muốn bằng lời của chính bạn. Tiếp theo sẽ gửi một yêu cầu."
 
 [tour.approve.title]
 en = "You decide"
+vi = "Bạn quyết định"
 
 [tour.approve.text]
 en = "An agent waits for your approval before it runs a command. Approve or deny it here, or from a notification when Tern is closed."
+vi = "Tác nhân chờ bạn phê duyệt trước khi chạy một lệnh. Phê duyệt hoặc từ chối tại đây, hoặc từ một thông báo khi Tern đã đóng."
 
 [tour.bell.title]
 en = "Needs you"
+vi = "Cần bạn xử lý"
 
 [tour.bell.text]
 en = "Whatever waits for you, on any computer, collects under the bell."
+vi = "Bất cứ thứ gì đang chờ bạn, trên bất kỳ máy tính nào, đều tập trung dưới biểu tượng chuông."
 
 [tour.git.title]
 en = "Git"
+vi = "Git"
 
 [tour.git.text]
 en = "Read the history, review and stage changes, commit, branch and push."
+vi = "Đọc lịch sử, xem xét và stage các thay đổi, commit, tạo nhánh và push."
 
 [tour.files.title]
 en = "Files"
+vi = "Tệp"
 
 [tour.files.text]
 en = "Browse the computer's folders and open code, images, PDFs and tables in place."
+vi = "Duyệt các thư mục của máy tính và mở mã, hình ảnh, PDF và bảng ngay tại chỗ."
 
 [tour.notes.title]
 en = "Notes and documents"
+vi = "Ghi chú và tài liệu"
 
 [tour.notes.text]
 en = "Markdown shows formatted, with tables and diagrams, and is edited where you read it."
+vi = "Markdown hiển thị đã định dạng, kèm bảng và sơ đồ, và được sửa ngay tại nơi bạn đọc."
 
 [tour.database.title]
 en = "Databases"
+vi = "Cơ sở dữ liệu"
 
 [tour.database.text]
 en = "Open SQLite files, browse and edit rows, and run queries."
+vi = "Mở tệp SQLite, duyệt và sửa các hàng, và chạy truy vấn."
 
 [tour.notebook.title]
 en = "Notebooks"
+vi = "Notebook"
 
 [tour.notebook.text]
 en = "Run Jupyter notebooks cell by cell. The code runs on the computer."
+vi = "Chạy notebook Jupyter từng ô một. Mã chạy trên máy tính."
 
 [tour.board.title]
 en = "Task boards"
+vi = "Bảng công việc"
 
 [tour.board.text]
 en = "A plain Markdown file as a board: add cards, drag them, check them off."
+vi = "Một tệp Markdown đơn giản làm bảng: thêm thẻ, kéo chúng, đánh dấu hoàn thành."
 
 [tour.browser.title]
 en = "Browser"
+vi = "Trình duyệt"
 
 [tour.browser.text]
 en = "Preview sites that run on the computer, even on its localhost."
+vi = "Xem trước các trang chạy trên máy tính, ngay cả trên localhost của nó."
 
 [tour.canvas.title]
 en = "Canvas"
+vi = "Canvas"
 
 [tour.canvas.text]
 en = "Sketch with a finger or Apple Pencil. Agents can read and draw on it too."
+vi = "Phác thảo bằng ngón tay hoặc Apple Pencil. Tác nhân cũng có thể đọc và vẽ trên đó."
 
 [tour.processes.title]
 en = "Processes"
+vi = "Tiến trình"
 
 [tour.processes.text]
 en = "See what is running and what it uses, and stop what should not."
+vi = "Xem thứ gì đang chạy và nó dùng gì, và dừng những thứ không nên chạy."
 
 [tour.drawer.title]
 en = "Everything in one place"
+vi = "Mọi thứ ở một nơi"
 
 [tour.drawer.text]
 en = "Sessions, tabs and hosts are in the menu. Swipe in from the left edge to open it."
+vi = "Phiên, thẻ và máy chủ nằm trong menu. Vuốt vào từ rìa trái để mở."
 
 [tour.end.title]
 en = "That's Tern"
+vi = "Đó là Tern"
 
 [tour.end.text]
 en = "Keep exploring as long as you like. To use your own computer, open Hosts and scan its code."
+vi = "Cứ khám phá bao lâu tùy thích. Để dùng máy tính của riêng bạn, mở Máy chủ và quét mã của nó."

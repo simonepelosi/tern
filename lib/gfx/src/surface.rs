@@ -514,6 +514,14 @@ impl Surface {
 		self.inner.buffer_free()
 	}
 
+	/// Lets go of the buffers not on screen, for a window whose renderer is
+	/// [at rest](crate::Renderer::at_rest): a moving one uses up to five,
+	/// each as large as the window. Later frames make them again.
+	#[cfg(target_os = "macos")]
+	pub fn release_spares(&self) {
+		self.inner.release_spares();
+	}
+
 	/// What the display did with this window's frames (macOS: estimated
 	/// from the surfaces the window server released).
 	#[cfg(target_os = "macos")]

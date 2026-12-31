@@ -1701,20 +1701,36 @@ fn draw_marked(ui: &mut Document, parent: NodeId, spans: &[Span], marks: &[Range
 /// (class `logo`), else the initials of `text` on the avatar gradient of
 /// `seed`.
 pub(crate) fn fill_mark(ui: &mut Document, m: NodeId, text: &str, seed: &str, icon: Option<Icon>) {
-	if let Some(icon) = icon {
+	if icon.is_some() {
 		ui.add_class(m, "logo");
 		ui.style(m).clear(P::Background);
-		chips::set_icon(ui, m, Some(icon));
-		return;
+	} else {
+		ui.remove_class(m, "logo");
+		ui.style(m)
+			.set(P::BackgroundImage, stencil_kit::avatar_background(seed));
 	}
-	ui.remove_class(m, "logo");
-	ui.style(m)
-		.set(P::BackgroundImage, stencil_kit::avatar_background(seed));
-	ui.set_text(m, &mark_initials(text));
+	fill_glyph(ui, m, text, icon);
+}
+
+/// Shows `icon`, else the initials of `text`, in mark element `m`. Only that
+/// glyph is replaced: a picture laid over it (an `avatar`'s) stays.
+pub(crate) fn fill_glyph(ui: &mut Document, m: NodeId, text: &str, icon: Option<Icon>) {
+	ui.reconcile_children(
+		m,
+		[(m, icon.is_some(), ())],
+		|ui, _, _, ()| match icon {
+			Some(icon) => chips::append_icon(ui, m, icon),
+			None => ui.create_text(&mark_initials(text)),
+		},
+		|ui, glyph, _, ()| match icon {
+			Some(icon) => chips::patch_icon_node(ui, glyph, icon),
+			None => ui.set_text(glyph, &mark_initials(text)),
+		},
+	);
 }
 
 /// A mark's initials: the first two non-space chars of `text`.
-pub(crate) fn mark_initials(text: &str) -> String {
+fn mark_initials(text: &str) -> String {
 	text
 		.chars()
 		.filter(|c| !c.is_whitespace())

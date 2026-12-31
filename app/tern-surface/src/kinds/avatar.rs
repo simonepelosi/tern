@@ -4,11 +4,12 @@
 //! An `avatar` is a `circle` (the default: initials on the gradient its
 //! `seed` picks, exactly the picker's marks) or a `square` (a squircle tile
 //! tinted from the seed, initials in its ink). It shows its `icon` (any Tern
-//! icon or `provider:<id>` logo) instead of the initials, and a `status` tone
-//! dot ringed in the surface color.
+//! icon or `provider:<id>` logo) instead of the initials, the picture of its
+//! `blob` over them, and a `status` tone dot ringed in the surface color.
 //!
 //! DOM: `span.sf-avatar.<variant>.s-<size>(role=img, aria-label, title) >
-//! [span.av-face(--av-h) > (svg | initials), span.av-dot[data-tone]]`;
+//! [span.av-face(--av-h) > [svg | initials, .sf-thumb],
+//! span.av-dot[data-tone]]`;
 //! `div.sf-avatars.s-<size>(role=group) > [div.av-stack > span.av*,
 //! span.av.more(title), span.av-label]`, each `span.av` built like an avatar.
 
@@ -19,7 +20,7 @@ use tern_icons::Icon;
 
 use crate::{
 	icons,
-	kinds::{chips, media, picker},
+	kinds::{media, picker},
 	props::Props,
 	view::{self, Cx, Mounted, Pass, State},
 };
@@ -142,14 +143,7 @@ fn draw(ui: &mut Document, el: NodeId, p: Props<'_>, size: &str) -> NodeId {
 		ui.remove_class(face, "logo");
 	} else if square {
 		ui.style(face).var("--av-h", stencil_kit::avatar_hue(seed));
-		match icon {
-			Some(icon) => {
-				chips::set_icon(ui, face, Some(icon));
-			},
-			None => {
-				ui.set_text(face, &picker::mark_initials(text));
-			},
-		}
+		picker::fill_glyph(ui, face, text, icon);
 	} else {
 		picker::fill_mark(ui, face, text, seed, icon);
 		ui.remove_class(face, "logo");

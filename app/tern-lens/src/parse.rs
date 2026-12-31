@@ -283,7 +283,7 @@ fn entries<'a>(
 	let mut out = Vec::new();
 	for (i, (key, value)) in items.enumerate() {
 		if *budget == 0 {
-			let more = format!("… {} more (Raw shows everything)", total - i);
+			let more = stencil_i18n::tr!("build.more_raw_shows_everything", hidden = total - i);
 			out.push(TreeNode { label: vec![span(more, "muted")], ..TreeNode::default() });
 			break;
 		}

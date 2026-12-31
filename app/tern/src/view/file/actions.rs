@@ -550,7 +550,7 @@ pub fn insert_snippet(app: &mut Tern, id: u64, body: &str) {
 		.flatten();
 	if let Some(tx) = tx {
 		super::code_host::edited(app, id, &tx);
-		super::code_host::selection_changed(app, id);
+		super::code_host::selection_synced(app, id);
 	}
 	app.render();
 }

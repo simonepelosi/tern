@@ -478,8 +478,9 @@ impl MenuItem {
 		Self { kind: Kind::Submenu(items), ..Self::new(label) }
 	}
 
-	/// A row of controls: `<div class="mi-row" role="group">[lead]Label<span
-	/// class="sub">controls</span></div>`, labeled `label`. The controls
+	/// A row of controls: `<div class="mi-row" role="group">[check][lead]Label
+	/// <span class="sub">controls</span></div>`, labeled `label`; the check's
+	/// column stays empty, there to align the label. The controls
 	/// (swatches, a segmented choice) handle their own clicks; a click on
 	/// one still closes the menu.
 	pub fn row(label: impl Into<String>, controls: impl IntoMenuChild + 'static) -> Self {
@@ -1387,7 +1388,7 @@ mod tests {
 	use stencil_math::Vec2;
 	use stencil_ui::{
 		Document, Event, EventKind, InputEvent, Key, Modifiers, NodeId, Pointer, PointerButton,
-		ScrollPhase, Tag,
+		ScrollPhase, Tag, TextPos,
 	};
 
 	use super::{
@@ -1676,6 +1677,49 @@ mod tests {
 		assert_eq!(attr(rows[2], "aria-checked"), None);
 		assert!(doc.has_class(rows[1], "sel"));
 		assert_eq!(focused(&doc), "Dark");
+	}
+
+	/// Items and control rows start their labels on one edge, whether or not
+	/// the menu has checks, and whichever kind of row has the icons. Icons only
+	/// control rows have take no column beside the checks'.
+	#[test]
+	fn control_row_labels_line_up_with_item_labels() {
+		let lead = |item: MenuItem, on| if on { item.lead(Icon::Folder) } else { item };
+		let label_edge = |checks, item_icons, control_icons| {
+			let mut awake = MenuItem::new("Keep awake");
+			if checks {
+				awake = awake.checked(true);
+			}
+			let menu = Menu::default()
+				.item(lead(MenuItem::new("Paste"), item_icons))
+				.item(lead(MenuItem::row("Split", "controls"), control_icons))
+				.item(MenuItem::row("Plain", "controls"))
+				.item(lead(awake, item_icons));
+			let (doc, _, handle) = open(menu, Rc::default());
+			let edges: Vec<f32> = doc
+				.children(handle.root)
+				.iter()
+				.map(|&row| {
+					let label = doc
+						.children(row)
+						.iter()
+						.copied()
+						.find(|&n| doc.node(n).is_text())
+						.expect("label");
+					let caret = doc.caret_rect(TextPos::new(&doc, label, 0));
+					caret.expect("laid out").x
+				})
+				.collect();
+			assert!(
+				edges.iter().all(|x| (x - edges[0]).abs() < 0.01),
+				"checks {checks}, item icons {item_icons}, control icons {control_icons}: {edges:?}"
+			);
+			edges[0]
+		};
+		for case in 0..8 {
+			label_edge(case & 1 != 0, case & 2 != 0, case & 4 != 0);
+		}
+		assert_eq!(label_edge(true, false, true), label_edge(true, false, false));
 	}
 
 	#[test]

@@ -2098,6 +2098,7 @@ impl Document {
 		};
 		// While it still stands where the `:has()` it leaves are anchored.
 		style::leaving(self, id, index);
+		crate::input::selection_unlinking(self, id);
 		self.set_parent(id, None, repace);
 		if let Some(index) = index {
 			self.nodes[parent].children.remove(index);

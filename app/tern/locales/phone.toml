@@ -7382,6 +7382,7 @@ zh-Hant = "掃描 QR Code"
 
 [phone.shell.try_a_demo]
 en = "Try a demo"
+vi = "Thử bản demo"
 
 [phone.shell.add_a_host_by_address]
 en = "Add a host by address"

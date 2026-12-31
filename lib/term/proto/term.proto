@@ -287,6 +287,22 @@ message Screen {
   // to go on joining: its remaining chunks reach the mirror as output. Left
   // out of every other copy.
   SurfaceChunks surface_chunks = 56;
+  // The colors the program gave the cursor (OSC 12, OSC 21); absent when it
+  // set neither.
+  CursorColors cursor_colors = 57;
+}
+
+// The colors a program gave the cursor, each absent while it is the theme's.
+message CursorColors {
+  CursorColor fill = 1;
+  // The text under the cursor.
+  CursorColor text = 2;
+}
+
+// A color a program gave the cursor.
+message CursorColor {
+  // `0x00RRGGBB`; unset: taken from the cell under the cursor.
+  optional fixed32 rgb = 1;
 }
 
 // A chunked TSP message as far as it came.
@@ -329,6 +345,8 @@ message HeldFrame {
   // Whether the lines are the alternate screen's. Unset by older writers:
   // read as the buffer active when saved.
   optional bool alt_screen = 9;
+  // The colors the program had given the cursor as the update began.
+  CursorColors cursor_colors = 10;
 }
 
 // Which part of a CSI sequence a `ParserState` is accumulating.

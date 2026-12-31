@@ -585,6 +585,7 @@ impl Screen {
 					// before the prompt's row is marked (an unwrapped one
 					// moves the cursor).
 					self.lens_finish(0);
+					self.shell.finished_lens = None;
 					self.lens_clamp_before_prompt();
 					// The previous command's output ended here. Its input
 					// modes go back only when the shell does not report ends.
@@ -622,6 +623,7 @@ impl Screen {
 			},
 			b'C' => {
 				self.shell.prompt_input = None;
+				self.shell.finished_lens = None;
 				self.shell.prompt_redraw = false;
 				// The bar stays live over the command; updates stop.
 				self.prompt_bar_command();

@@ -6,10 +6,10 @@
 //! they were typed in (`attach_parent`, Windows only). Elsewhere a program
 //! has no console window to speak of and [`windowless`] leaves the command
 //! as it is. Nothing reads such a program's standard error when Explorer or
-//! the Start menu started it, so a failure that ends a window launch is
-//! [`alert`]ed. A process that starts console programs may have inherited
-//! an ignored Ctrl+C, which they would inherit in turn (`heed_ctrl_c`,
-//! Windows only, clears it).
+//! the Start menu started it, nor an app's that the macOS Finder or Dock
+//! did, so a failure that ends a window launch is [`alert`]ed. A process that
+//! starts console programs may have inherited an ignored Ctrl+C, which they
+//! would inherit in turn (`heed_ctrl_c`, Windows only, clears it).
 
 use std::process::Command;
 
@@ -37,23 +37,73 @@ pub fn windowless(command: &mut Command) -> &mut Command {
 /// Shows `message` in a message box titled `title` when this program has no
 /// standard error anyone reads.
 ///
-/// That is Windows only: a GUI-subsystem program that Explorer, the Start
-/// menu or a shortcut started, or whose caller sent standard error to
-/// `NUL`. Otherwise does nothing: the caller prints to standard error as it
-/// always did. For a failure that ends a window launch with no window to
-/// show it in; command-line modes and the session daemon must not call it,
-/// since a box waits for someone to close it.
+/// That is a program that Explorer, the Start menu, a shortcut, the Finder
+/// or the Dock started, or whose caller sent standard error to `NUL` or
+/// `/dev/null` (Windows and macOS). Otherwise does nothing: the caller
+/// prints to standard error as it always did. For a failure that ends a
+/// window launch with no window to show it in; command-line modes and the
+/// session daemon must not call it, since a box waits for someone to close
+/// it.
 #[cfg_attr(
-	not(windows),
-	expect(clippy::missing_const_for_fn, reason = "the Windows body calls the system")
+	not(any(windows, target_os = "macos")),
+	expect(clippy::missing_const_for_fn, reason = "the Windows and macOS bodies call the system")
 )]
 pub fn alert(title: &str, message: &str) {
-	#[cfg(windows)]
+	#[cfg(any(windows, target_os = "macos"))]
 	if !stderr_is_read() {
 		message_box(title, message);
 	}
-	#[cfg(not(windows))]
+	#[cfg(not(any(windows, target_os = "macos")))]
 	let _ = (title, message);
+}
+
+/// Whether standard error reaches a terminal, a pipe or a file: something a
+/// person reads or the caller collects. A closed descriptor and `/dev/null`,
+/// which launchd gives apps, do not.
+#[cfg(target_os = "macos")]
+fn stderr_is_read() -> bool {
+	use std::{
+		fs::File,
+		io::{IsTerminal as _, stderr},
+		os::{fd::AsFd as _, unix::fs::FileTypeExt as _},
+	};
+
+	let stderr = stderr();
+	stderr.is_terminal()
+		|| stderr
+			.as_fd()
+			.try_clone_to_owned()
+			.and_then(|fd| File::from(fd).metadata())
+			.is_ok_and(|meta| !meta.file_type().is_char_device())
+}
+
+/// A modal error box without an owner window; returns when it is closed.
+/// The system shows it from a process of its own, so any thread may call
+/// this, whether or not an `NSApplication` runs.
+#[cfg(target_os = "macos")]
+fn message_box(title: &str, message: &str) {
+	use objc2_core_foundation::{CFString, CFUserNotification, kCFUserNotificationStopAlertLevel};
+
+	let (title, message) = (CFString::from_str(title), CFString::from_str(message));
+	let mut response = 0;
+	// SAFETY: every reference is optional or lives for the call, and
+	// `response` is a valid out-parameter. No timeout; the system names the
+	// one button.
+	unsafe {
+		CFUserNotification::display_alert(
+			0.0,
+			kCFUserNotificationStopAlertLevel,
+			None,
+			None,
+			None,
+			Some(&title),
+			Some(&message),
+			None,
+			None,
+			None,
+			&raw mut response,
+		);
+	}
 }
 
 /// Whether standard error reaches a console, a pipe or a file: something a

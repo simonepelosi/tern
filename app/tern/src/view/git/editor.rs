@@ -165,7 +165,7 @@ pub fn show_file(app: &mut Tern, id: u64, file: &Rc<FileDoc>) {
 					crate::view::defer(doc, move |app| menu(app, id, x, y, at));
 					true
 				},
-				EditorAction::SelectionChanged => {
+				EditorAction::SelectionChanged | EditorAction::SelectionSynced => {
 					crate::view::defer(doc, move |app| marks(app, id));
 					true
 				},
@@ -186,7 +186,7 @@ pub fn show_file(app: &mut Tern, id: u64, file: &Rc<FileDoc>) {
 					crate::view::defer(doc, move |app| menu(app, id, x, y, at));
 					true
 				},
-				CodeAction::SelectionChanged => {
+				CodeAction::SelectionChanged | CodeAction::SelectionSynced => {
 					crate::view::defer(doc, move |app| marks(app, id));
 					true
 				},

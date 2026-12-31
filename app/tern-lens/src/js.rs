@@ -1885,12 +1885,15 @@ fn outdated(lines: &[OutputLine], _status: Option<i32>, _ctx: &Ctx) -> Option<No
 			cells
 		})
 		.collect();
-	let chips: Vec<Node> =
-		[(bumps[0], "major", "error"), (bumps[1], "minor", "warning"), (bumps[2], "patch", "muted")]
-			.into_iter()
-			.filter(|(n, ..)| *n > 0)
-			.map(|(n, word, tone)| build::badge(format!("{n} {word}"), tone))
-			.collect();
+	let chips: Vec<Node> = [
+		(bumps[0], "js.major", "error"),
+		(bumps[1], "js.minor", "warning"),
+		(bumps[2], "js.patch", "muted"),
+	]
+	.into_iter()
+	.filter(|(n, ..)| *n > 0)
+	.map(|(n, key, tone)| build::badge(stencil_i18n::tr!(key, count = n), tone))
+	.collect();
 	let mut out = Vec::new();
 	if !chips.is_empty() {
 		out.push(build::row(chips));

@@ -764,7 +764,16 @@ impl ComputedStyle {
 			custom_props:           if options.properties.is_empty() {
 				EMPTY_CUSTOM.with(Rc::clone)
 			} else {
-				Rc::new(options.properties.iter().cloned().collect())
+				let mut remaining = MAX_CUSTOM_BYTES;
+				let mut props = HashMap::<String, String>::default();
+				for (name, value) in &options.properties {
+					let refund = props.get(name).map_or(0, |old| name.len() + old.len());
+					if let Some(left) = (remaining + refund).checked_sub(name.len() + value.len()) {
+						remaining = left;
+						props.insert(name.clone(), value.clone());
+					}
+				}
+				Rc::new(props)
 			},
 			viewport:               Size::default(),
 			media:                  None,
@@ -1297,21 +1306,37 @@ fn presentation_attributes<'a>(
 	inline
 }
 
+/// In addition to CSS's per-substitution limit, bound the values retained
+/// together on one element, including inherited values.
+const MAX_CUSTOM_BYTES: usize = 4 << 20;
+
 fn compute_custom(
 	local: &HashMap<&str, Ranked<&str>>,
 	inherited: &HashMap<String, String>,
 ) -> HashMap<String, String> {
-	let mut out = inherited.clone();
+	let mut out = HashMap::default();
+	let mut remaining = MAX_CUSTOM_BYTES;
 	let mut computed = HashMap::default();
+	for (name, value) in inherited {
+		// Explicit inheritance has the same priority as implicit inheritance,
+		// independent of the order in which local declarations are resolved.
+		if let Some((&key, item)) = local.get_key_value(name.as_str()) {
+			if !matches!(wide(item.value), Some(CssWide::Inherit | CssWide::Unset)) {
+				continue;
+			}
+			computed.insert(key, Some(value.clone()));
+		} else {
+			out.insert(name.clone(), value.clone());
+		}
+		remaining -= name.len() + value.len();
+	}
 	let mut stack = Vec::new();
 	for &name in local.keys() {
-		compute_var(name, local, inherited, &mut computed, &mut stack);
+		compute_var(name, local, inherited, &mut computed, &mut stack, &mut remaining);
 	}
 	for (name, value) in computed {
 		if let Some(value) = value {
 			out.insert(name.to_owned(), value);
-		} else {
-			out.remove(name);
 		}
 	}
 	out
@@ -1323,17 +1348,19 @@ fn compute_var<'a>(
 	inherited: &HashMap<String, String>,
 	computed: &mut HashMap<&'a str, Option<String>>,
 	stack: &mut Vec<&'a str>,
+	remaining: &mut usize,
 ) {
 	if computed.contains_key(name) {
 		return;
 	}
+	if name.len() > *remaining {
+		computed.insert(name, None);
+		return;
+	}
 	let raw = local[name].value;
-	if let Some(wide) = wide(raw) {
-		let value = match wide {
-			CssWide::Initial => None,
-			CssWide::Inherit | CssWide::Unset => inherited.get(name).cloned(),
-		};
-		computed.insert(name, value);
+	if wide(raw).is_some() {
+		// Inherited entries were reserved before resolving local values.
+		computed.insert(name, None);
 		return;
 	}
 	if let Some(cycle) = stack.iter().position(|&n| n == name) {
@@ -1351,7 +1378,7 @@ fn compute_var<'a>(
 	stack.push(name);
 	for_each_var(raw, |dep| {
 		if let Some((&name, _)) = local.get_key_value(dep) {
-			compute_var(name, local, inherited, computed, stack);
+			compute_var(name, local, inherited, computed, stack, remaining);
 		}
 	});
 	if !computed.contains_key(name) {
@@ -1359,7 +1386,13 @@ fn compute_var<'a>(
 			Some(value) => value.as_deref(),
 			None => inherited.get(dep).map(String::as_str),
 		});
-		computed.insert(name, resolved);
+		// A memoized dependency can be large even when this var() call is
+		// shallow. A rejected value must stay invalid for subsequent lookups.
+		let value = resolved.and_then(|value| {
+			*remaining = remaining.checked_sub(name.len() + value.len())?;
+			Some(value)
+		});
+		computed.insert(name, value);
 	}
 	stack.pop();
 }
@@ -1981,6 +2014,29 @@ mod tests {
 			assert_eq!(eval::paint(&style, P::Fill), solid(fill));
 			assert_eq!(eval::opacity(&style, P::Opacity), opacity);
 		}
+	}
+
+	#[test]
+	fn custom_values_share_space_with_inherited_values() {
+		let mut local = HashMap::default();
+		local.insert("--a", Ranked { rank: PRESENTATION, value: "red" });
+		local.insert("--b", Ranked { rank: PRESENTATION, value: "var(--a) var(--a)" });
+		let mut inherited = HashMap::default();
+		inherited.insert("--parent".to_owned(), "x".repeat(MAX_CUSTOM_BYTES - "--parent".len() - 6));
+		let values = compute_custom(&local, &inherited);
+		assert_eq!(values["--a"], "red");
+		assert!(!values.contains_key("--b"));
+		for keyword in ["inherit", "unset"] {
+			local.insert("--parent", Ranked { rank: PRESENTATION, value: keyword });
+			let values = compute_custom(&local, &inherited);
+			assert_eq!(values["--parent"], inherited["--parent"]);
+			assert!(!values.contains_key("--b"));
+		}
+		// Replacing the inherited property frees its share of the budget.
+		local.insert("--parent", Ranked { rank: PRESENTATION, value: "initial" });
+		let values = compute_custom(&local, &inherited);
+		assert_eq!(values["--b"], "red red");
+		assert!(!values.contains_key("--parent"));
 	}
 
 	#[test]

@@ -510,6 +510,9 @@ pub struct TernPrefsModel {
 	/// Agent discovery revision for rebuild key.
 	#[cfg(desktop)]
 	pub(super) agents_rev: u64,
+	/// Local microphone and speaker choices for Live voice.
+	#[cfg(desktop)]
+	voice: agents::VoiceDevices,
 	/// Which of the secrets the pages edit are saved.
 	#[cfg(desktop)]
 	pub(super) secrets: secret::Statuses,
@@ -913,6 +916,9 @@ impl PrefsModel for TernPrefsModel {
 			let plugins = old.plugins != next.plugins
 				|| old.plugins_disabled != next.plugins_disabled
 				|| old.plugin_grants != next.plugin_grants;
+			let predictions = old.files.edit_predictions != next.files.edit_predictions
+				|| old.files.edit_prediction_endpoint != next.files.edit_prediction_endpoint
+				|| old.files.edit_prediction_model != next.files.edit_prediction_model;
 			let delay =
 				|s: &Settings| matches!(s.files.auto_save, crate::settings::AutoSave::AfterDelay(_));
 			#[cfg(desktop)]
@@ -942,6 +948,9 @@ impl PrefsModel for TernPrefsModel {
 			if plugins {
 				app.session.reload_plugins();
 				crate::plugins::reload(app);
+			}
+			if predictions {
+				super::file::predict::settings_changed(app);
 			}
 			// Keyboard rows read the live keymap, not just the edited preset.
 			if rebuild {
@@ -1025,6 +1034,10 @@ impl PrefsModel for TernPrefsModel {
 
 	fn showing(&mut self, doc: &mut Document, page: Page) {
 		self.host = None;
+		#[cfg(desktop)]
+		if page != Page::Agents {
+			self.voice.leave();
+		}
 		if page == Page::Appearance {
 			// Each visit starts on the wanted appearance's looks.
 			self.theme_slot = None;
@@ -1071,6 +1084,8 @@ impl PrefsModel for TernPrefsModel {
 
 	fn closed(&mut self, doc: &mut Document) {
 		self.peek = Peek::default();
+		#[cfg(desktop)]
+		self.voice.leave();
 		sync_look_values(doc, self.prefs(), self.phone, false, false);
 		self.host = None;
 		let was_preview = self.preview.take().is_some();
@@ -1778,6 +1793,11 @@ fn present(app: &mut Tern) {
 	});
 	sync_look(&mut app.ui, kit);
 	kit::sync(&mut app.ui, kit);
+	#[cfg(desktop)]
+	if open && !kit.query(&app.ui).is_empty() {
+		// Search builds every page before filtering, then reuses those rows.
+		app.prefs.model.borrow_mut().voice.search(&mut app.ui, kit);
+	}
 	if let Some((scroll, top)) = rescroll {
 		app.ui.scroll_to(scroll, 0.0, top, ScrollBehavior::Instant);
 		let focused = app

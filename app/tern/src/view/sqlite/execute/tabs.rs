@@ -212,7 +212,7 @@ fn make(app: &mut Tern, id: u64, title: String, text: &str, cursor: usize) -> Op
 				let tx = tx.clone();
 				crate::view::defer(ui_doc, move |app| edited(app, id, key, &tx));
 			},
-			CodeAction::SelectionChanged => {
+			CodeAction::SelectionChanged | CodeAction::SelectionSynced => {
 				crate::view::defer(ui_doc, move |app| caret_moved(app, id, key));
 			},
 			CodeAction::Refused => {

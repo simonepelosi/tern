@@ -480,20 +480,6 @@ body > .pop.closing {
 		&:hover {
 			background: var(--fill-2);
 		}
-		/* one leading slot: a check, an icon or an avatar all center in 20px, so labels share one column */
-		> .mi-ck,
-		> .mi-lead {
-			width: 20px;
-			height: 20px;
-			flex: none;
-			display: grid;
-			place-items: center;
-			margin-left: -4px;
-		}
-		> .mi-lead > :is(.ico, svg) {
-			width: 16px;
-			height: 16px;
-		}
 		> .ico,
 		> svg {
 			width: 16px;
@@ -541,6 +527,23 @@ body > .pop.closing {
 			> .sub .kbd {
 				color: var(--t2);
 			}
+		}
+	}
+	/* one leading slot: a check, an icon or an avatar all center in 20px, so the labels of items and control rows
+	   share one column */
+	:is(.mi, .mi-row) {
+		> .mi-ck,
+		> .mi-lead {
+			width: 20px;
+			height: 20px;
+			flex: none;
+			display: grid;
+			place-items: center;
+			margin-left: -4px;
+		}
+		> .mi-lead > :is(.ico, svg) {
+			width: 16px;
+			height: 16px;
 		}
 	}
 	.mi.rich {

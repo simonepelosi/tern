@@ -11,6 +11,12 @@
 	html.tabs-h .tn-vt-ghosts {
 		display: none;
 	}
+	/* Extend the scrollport into the header gap by the focus ring's spread.
+	   The first host stays in place and its ring clears the top edge. */
+	nav.tn-vt {
+		margin-top: -4px;
+		padding-top: 4px;
+	}
 	.tn-vt {
 		flex: 1 1 auto;
 		min-height: 0;
@@ -735,6 +741,12 @@
 		100% {
 			background-position: -30% 0;
 		}
+	}
+	/* An inactive window rests tab shimmers at their dimmed still state
+	   (same as reduced motion) rather than freezing a highlight mid-title. */
+	html.inactive .tt.working .nm,
+	html.inactive .tn-vt .nav-row.working .lbl {
+		animation: none;
 	}
 
 	/* the tab menu's swatches: the colors, the current one ringed over a gap; a

@@ -79,6 +79,8 @@ pub struct Outbox {
 	/// Hosts whose daemon client was attached afresh, oldest first
 	/// ([`Self::take_reattached`]).
 	pub(super) reattached:     Vec<hosts::HostId>,
+	/// Slots vacated even if another host took them before the next render.
+	pub(super) removed_hosts:  Vec<hosts::HostId>,
 }
 
 /// A toast the view shows next.
@@ -215,6 +217,11 @@ impl Outbox {
 	/// the window hands the new client to every session it keeps there.
 	pub fn take_reattached(&mut self) -> Vec<hosts::HostId> {
 		std::mem::take(&mut self.reattached)
+	}
+
+	/// Hosts removed from the window, not those reconnecting.
+	pub(crate) fn take_removed_hosts(&mut self) -> Vec<hosts::HostId> {
+		std::mem::take(&mut self.removed_hosts)
 	}
 
 	/// Remote hosts that update automatically (their own Update

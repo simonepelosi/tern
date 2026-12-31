@@ -346,6 +346,9 @@ pub struct Adapter {
 	/// [`Caps::parallel_recording`](crate::gpu::Caps::parallel_recording):
 	/// false for [`MALI_G52_RECORDING_FAULT`].
 	pub parallel_recording: bool,
+	/// Reported Vulkan driver ID when Vulkan 1.2 or `VK_KHR_driver_properties`
+	/// is available; `None` on Vulkan 1.1 drivers without it.
+	pub driver_id:          Option<vk::DriverId>,
 	info:                   AdapterInfo,
 }
 
@@ -406,12 +409,14 @@ impl Adapter {
 		// Vulkan 1.1 drivers may not say which they are; Arm's own is then the
 		// only one for its GPUs.
 		let mut arm_driver = properties.vendor_id == ARM;
+		let mut driver_id = None;
 		let driver =
 			if version >= vk::API_VERSION_1_2 || has(&extensions, khr::driver_properties::NAME) {
 				let mut driver = vk::PhysicalDeviceDriverProperties::default();
 				let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
 				// SAFETY: the device offers the driver properties structure.
 				unsafe { raw.get_physical_device_properties2(physical, &mut properties2) };
+				driver_id = Some(driver.driver_id);
 				arm_driver = driver.driver_id == vk::DriverId::ARM_PROPRIETARY;
 				let text = |text: Result<&CStr, std::ffi::FromBytesUntilNulError>| {
 					text.map_or_else(|_| String::new(), |text| text.to_string_lossy().into_owned())
@@ -462,6 +467,7 @@ impl Adapter {
 			family,
 			version,
 			parallel_recording,
+			driver_id,
 			info,
 		})
 	}

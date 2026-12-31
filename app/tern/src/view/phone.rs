@@ -328,10 +328,10 @@ struct Sheet {
 	/// Whether it offers Retry: a remote host whose link is stalled,
 	/// reconnecting or failed.
 	retry:  bool,
-	/// The tabs that need you ([`Mark::needs`]), the current session's first,
-	/// out of their sessions.
+	/// The tabs that need you ([`Mark::needs`]), out of their sessions, in
+	/// the list's order.
 	top:    Vec<TabItem>,
-	/// The host's sessions, the current one first.
+	/// The host's sessions, in switcher order.
 	spaces: Vec<Space>,
 	/// The current session's parked panes.
 	parked: usize,
@@ -1242,8 +1242,6 @@ fn sheet(app: &Tern) -> Sheet {
 				.collect(),
 		})
 		.collect();
-	// The current session first, the rest in switcher order.
-	spaces.sort_by_key(|sp| !sp.on);
 	let mut top = Vec::new();
 	for sp in &mut spaces {
 		for mut tab in sp
@@ -1808,6 +1806,11 @@ pub fn back(app: &mut Tern) -> bool {
 	true
 }
 
+/// Whether the drawer covers the panes.
+pub const fn drawer_open(app: &Tern) -> bool {
+	app.phone_ui.bar.open
+}
+
 /// Slides the drawer in, the keyboard in it; transient menus, the palette
 /// and the inbox close.
 pub fn open(app: &mut Tern) {
@@ -1841,15 +1844,18 @@ pub fn close(app: &mut Tern) {
 	stage::return_focus(app, prev);
 }
 
-/// Switching sessions reorders the list while the drawer is closed. Reveal
-/// the selected tab before the drawer slides in, never on a live refresh.
+/// Reveals the current session's head, then the selected tab, before the
+/// drawer slides in, never on a live refresh: another view can have picked
+/// them while it was closed.
 fn reveal_tab(ui: &mut Document, root: NodeId) {
-	if let Some(&row) = ui
-		.query_all_in(root, ".dw-tab.on, .dw-tcard.on, .dw-space.on.folded .dw-sn")
-		.expect("drawer selection")
-		.first()
-	{
-		ui.scroll_into_view_within(row, root, stencil_ui::ScrollBlock::Nearest);
+	for selector in [".dw-space.on .dw-sh", ".dw-tab.on, .dw-tcard.on"] {
+		if let Some(&row) = ui
+			.query_all_in(root, selector)
+			.expect("drawer selection")
+			.first()
+		{
+			ui.scroll_into_view_within(row, root, stencil_ui::ScrollBlock::Nearest);
+		}
 	}
 }
 

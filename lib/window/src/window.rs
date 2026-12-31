@@ -161,6 +161,10 @@ pub struct DocWindow<D: Doc> {
 	/// The first frame on a new backing must publish on the window thread.
 	#[cfg(target_os = "macos")]
 	sync_backing:           bool,
+	/// A frame ran with the window on screen. Until then what it shows is
+	/// the frame drawn ahead of it ([`Host::opening`]).
+	#[cfg(target_os = "macos")]
+	seen:                   bool,
 	/// The render options and clear color of the last frame rendered.
 	look:                   Option<(RenderOptions, stencil_ui::color::Rgba)>,
 	/// The device's hung command buffers ([`Gpu::hangs`]) as of the last
@@ -184,10 +188,9 @@ pub struct DocWindow<D: Doc> {
 	left_screen:            bool,
 	/// [`Self::trim_unseen`] waits for the courier or the GPU to finish.
 	trim_waits:             bool,
-	/// The device was lost ([`Gpu::lost`]) and the app told
-	/// ([`GpuPolicy::lost`](crate::GpuPolicy::lost)): frames render no more,
-	/// as each would fail.
-	lost:                   bool,
+	/// The app was told of device loss ([`GpuPolicy::lost`](crate::GpuPolicy::lost)).
+	/// The GPU itself stops work even while its report is pending.
+	loss_reported:          bool,
 	/// Where the window's GPU setup stands: an error in it refuses the
 	/// window ([`Self::refuse`]).
 	setup:                  Setup,
@@ -764,13 +767,27 @@ const fn on_screen(_: &Host) -> bool {
 /// it when the system is `short` of memory, and asks for the frame that does
 /// so next. Turns that draw nothing run it too, in idle windows and in
 /// hidden ones whose host still runs frames.
-fn trim(renderer: &mut Renderer, gpu: &Gpu, short: &mut bool, host: &mut Host) {
+fn trim(
+	renderer: &mut Renderer,
+	gpu: &Gpu,
+	surface: Option<&Surface>,
+	short: &mut bool,
+	host: &mut Host,
+) {
 	if std::mem::take(short) {
 		renderer.release_unseen(gpu);
 	}
 	if let Some(due) = renderer.trim_fragments() {
 		host.request_frame_after(due.as_secs_f64());
 	}
+	#[cfg(target_os = "macos")]
+	if renderer.at_rest()
+		&& let Some(surface) = surface
+	{
+		surface.release_spares();
+	}
+	#[cfg(not(target_os = "macos"))]
+	let _ = surface;
 }
 
 /// Skip painting while the drawable pool or swap queue is full.
@@ -814,6 +831,7 @@ const fn interactive(event: &Event) -> bool {
 			| Event::Key { .. }
 			| Event::KeyUnclaimed
 			| Event::Text(_)
+			| Event::ReplaceText { .. }
 			| Event::Preedit { .. }
 			| Event::Command(_)
 			| Event::DragEnter { .. }
@@ -838,6 +856,7 @@ const fn echoed(event: &Event) -> bool {
 			| Event::Key { down: true, .. }
 			| Event::KeyUnclaimed
 			| Event::Text(_)
+			| Event::ReplaceText { .. }
 			| Event::Preedit { .. }
 			| Event::Command(_)
 			| Event::SelectText { .. }
@@ -969,6 +988,8 @@ impl<D: Doc> DocWindow<D> {
 			stale: true,
 			#[cfg(target_os = "macos")]
 			sync_backing: false,
+			#[cfg(target_os = "macos")]
+			seen: false,
 			look: None,
 			hangs,
 			failures,
@@ -976,7 +997,7 @@ impl<D: Doc> DocWindow<D> {
 			short_of_memory: false,
 			left_screen: false,
 			trim_waits: false,
-			lost: false,
+			loss_reported: false,
 			setup,
 			told: None,
 			held: None,
@@ -1073,6 +1094,16 @@ impl<D: Doc> DocWindow<D> {
 	/// Document timeline time (ms) at the current app time.
 	pub(crate) fn doc_now(&self) -> f64 {
 		self.timeline.at(self.now)
+	}
+
+	/// The document keeps this wake alive for its workers and the device.
+	#[cfg(native)]
+	fn set_waker(&mut self, wake: Wake) {
+		#[cfg(windows)]
+		if let Wake::Fn(post) = &wake {
+			self.gpu.device.on_d3d11_loss(post);
+		}
+		crate::Pane::waker(&mut *self.doc, wake);
 	}
 
 	/// An error scope over GPU work of the window's setup while it is under
@@ -1355,6 +1386,17 @@ impl<D: Doc> DocWindow<D> {
 		}
 		self.stale = true;
 		host.request_frame();
+	}
+
+	/// What the document and the surface were last sized for.
+	#[cfg(target_os = "macos")]
+	fn drawn_for(&mut self) -> DrawnFor {
+		let ui = self.doc.ui();
+		DrawnFor {
+			viewport: (ui.viewport.w, ui.viewport.h),
+			scale:    ui.scale,
+			surface:  self.surface.as_ref().map(Surface::size),
+		}
 	}
 
 	/// Pastes the primary selection where the document asked for it
@@ -1703,9 +1745,15 @@ impl<D: Doc> DocWindow<D> {
 	/// and the next frame's request in step with what became of it. `now`:
 	/// its document time (ms).
 	fn present(&mut self, host: &mut Host, web: bool, now: f64, source: FrameSource) {
-		// A device lost since the frame drew (a submit or queue write lost it)
-		// takes no more work.
-		if self.device_lost() {
+		// A device lost since the frame drew takes no more work. The open
+		// setup scope may still refuse this window, and its question would
+		// close with it: `frame` reports once the scope passes.
+		let lost = if cfg!(windows) && matches!(self.setup, Setup::Pending) {
+			self.gpu.lost()
+		} else {
+			self.device_lost()
+		};
+		if lost {
 			return;
 		}
 		let Some(surface) = self.surface.as_mut() else {
@@ -1788,24 +1836,35 @@ impl<D: Doc> DocWindow<D> {
 		}
 	}
 
-	/// Whether the GPU device is lost; the first time it is, logs it and tells
-	/// the app's GPU policy. The window stops drawing on a lost device.
+	/// Whether the GPU device is lost; the first time its report is complete,
+	/// logs it and tells the app's GPU policy. The window stops drawing on a
+	/// lost device.
 	fn device_lost(&mut self) -> bool {
-		if !self.lost && self.gpu.lost() {
-			self.lost = true;
-			#[cfg(target_os = "linux")]
-			crate::gpu_recovery::failed_setup();
-			let reason = self.gpu.lost_reason();
-			tracing::error!(
-				gpu = %self.gpu.info,
-				reason = reason.as_deref().unwrap_or("not given"),
-				"the gpu device is lost; the window stops drawing"
-			);
-			if let Some(gpu) = self.doc.gpu() {
-				gpu.lost(&self.gpu.info, reason.as_deref());
-			}
+		if self.loss_reported {
+			return true;
 		}
-		self.lost
+		if !self.gpu.lost() {
+			return false;
+		}
+		let reason = self.gpu.lost_reason();
+		// A courier stops the device before it asks the driver why. It wakes
+		// us again once the reason is available, even after the last frame.
+		#[cfg(windows)]
+		if reason.is_none() && self.gpu.device.d3d11_stopped() {
+			return true;
+		}
+		self.loss_reported = true;
+		#[cfg(target_os = "linux")]
+		crate::gpu_recovery::failed_setup();
+		tracing::error!(
+			gpu = %self.gpu.info,
+			reason = reason.as_deref().unwrap_or("not given"),
+			"the gpu device is lost; the window stops drawing"
+		);
+		if let Some(gpu) = self.doc.gpu() {
+			gpu.lost(&self.gpu.info, reason.as_deref());
+		}
+		true
 	}
 
 	/// Paints and presents an updated document. Native geometry is staged
@@ -1880,7 +1939,7 @@ impl<D: Doc> DocWindow<D> {
 		};
 		// Hidden canvases age even while idle. Trim before present: trimming
 		// afterward would join the just-scheduled courier submission here.
-		trim(&mut self.renderer, &self.gpu, &mut self.short_of_memory, host);
+		trim(&mut self.renderer, &self.gpu, Some(surface), &mut self.short_of_memory, host);
 		if let Some(Prepared { scale, clear, web, now: painted_at }) = scene {
 			let source = if cfg!(any(target_os = "android", target_os = "ios", target_os = "macos")) {
 				FrameSource::Scene { scale, clear }
@@ -1897,7 +1956,7 @@ impl<D: Doc> DocWindow<D> {
 			self.stale |= redraw;
 			self.drawn_at = Some(now);
 			// The trim above ran before this frame, perhaps the last for long.
-			host.request_frame_after(Renderer::REST.as_secs_f64());
+			host.request_frame_after(Renderer::FIRST_TRIM.as_secs_f64());
 			sample.web = web;
 			sample.gfx = self.renderer.frame_timings();
 		}
@@ -1978,6 +2037,11 @@ impl<D: Doc> DocWindow<D> {
 		)
 	)]
 	fn turn(&mut self, host: &mut Host) {
+		// A window drawn before it shows gets its focus as it comes up.
+		#[cfg(target_os = "macos")]
+		if host.showing() {
+			return;
+		}
 		if matches!(self.setup, Setup::Done) && self.perf.turn() {
 			#[cfg(target_os = "linux")]
 			crate::gpu_recovery::interactive();
@@ -2093,11 +2157,11 @@ impl<D: Doc> DocWindow<D> {
 		if std::mem::take(&mut self.left_screen) {
 			self.renderer.release_spares(&self.gpu);
 		}
-		trim(&mut self.renderer, &self.gpu, &mut self.short_of_memory, host);
+		trim(&mut self.renderer, &self.gpu, self.surface.as_ref(), &mut self.short_of_memory, host);
 		#[cfg(target_os = "macos")]
 		{
 			let proxy = host.proxy();
-			self.trim_waits = self.renderer.when_images_idle(move || proxy.wake());
+			self.trim_waits = self.renderer.when_gpu_idle(move || proxy.wake());
 		}
 	}
 
@@ -2264,6 +2328,7 @@ impl<D: Doc> DocWindow<D> {
 				host.set_text_fields(&fields);
 				!fields.is_empty()
 			},
+			Event::TouchTextField { at } => self.doc.ui().host_takes_touch(at),
 			Event::FocusTextField { id, at } => convert::text_field_node(self.doc.ui(), id)
 				.is_some_and(|node| self.dispatch(InputEvent::FocusField { node, x: at.x, y: at.y })),
 			// A key a handler holds for the menu bar comes back as
@@ -2322,8 +2387,8 @@ pub fn checked_surface(
 		surface.set_opaque(gpu, false);
 	}
 	let (size, scale) = (host.size(), host.scale());
-	let px = |v: f64| (v * scale).round() as u32;
-	surface.try_configure(gpu, px(f64::from(size.w)), px(f64::from(size.h)))?;
+	let (width, height) = device_px(f64::from(size.w), f64::from(size.h), scale);
+	surface.try_configure(gpu, width, height)?;
 	Ok(surface)
 }
 
@@ -2441,7 +2506,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 			// Headless sessions leave this off: their shots wait for the fonts.
 			#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 			self.doc.ui().fonts.defer_fallback(wake.clone());
-			crate::Pane::waker(&mut *self.doc, wake);
+			self.set_waker(wake);
 			self.channel_attach(host);
 		}
 		#[cfg(wasm)]
@@ -2495,6 +2560,15 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 			return;
 		}
 		crate::tap::send(self.tap, || crate::tap::Tapped::Resized { w: size.w, h: size.h, scale });
+		#[cfg(target_os = "macos")]
+		let backing = self.surface.is_some() && host.take_backing_change();
+		// AppKit reports the size again as a window comes up: what is drawn
+		// for it stays good.
+		#[cfg(target_os = "macos")]
+		if !backing && self.drawn_for().fits(size, scale) {
+			self.sync_inset(host);
+			return;
+		}
 		self.stale = true;
 		// Drawn for the old size: the next frame draws for the new one.
 		self.held = None;
@@ -2504,13 +2578,12 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		let scope = self.setup_scope();
 		if let Some(surface) = &mut self.surface {
 			#[cfg(target_os = "macos")]
-			if host.take_backing_change() {
+			if backing {
 				self.sync_backing = true;
 				surface.reset_backing();
 			}
 			#[cfg(not(target_os = "android"))]
 			{
-				let px = |v: f64| (v * scale).round() as u32;
 				// The surface runs on under the right safe-area inset; the
 				// viewport stops before it, so only what overflows the
 				// window's right edge shows there.
@@ -2518,7 +2591,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 				let wide = f64::from(size.w) + host.overscan();
 				#[cfg(not(target_os = "ios"))]
 				let wide = f64::from(size.w);
-				let (width, height) = (px(wide), px(f64::from(size.h)));
+				let (width, height) = device_px(wide, f64::from(size.h), scale);
 				// On Linux the same size would only make the swapchain anew:
 				// the window's state changed, or its launch configured it
 				// ([`checked_surface`]).
@@ -2601,7 +2674,7 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		// wakes nothing), and a frame that comes [`UNPACED_HOLD_SECS`] or
 		// more after the hold began ticks anyway.
 		#[cfg(any(target_os = "macos", target_os = "linux"))]
-		if !self.paced && visible && !self.lost && !self.gpu.lost() {
+		if !self.paced && visible && !self.loss_reported && !self.gpu.lost() {
 			let ready =
 				!behind && drawable_ready(host, self.surface.as_ref()) && !self.renderer.submitting();
 			if unpaced_hold(&mut self.unpaced_hold, time.now, ready) {
@@ -2710,9 +2783,8 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		// color; on macOS, behind it while the window is opaque.
 		#[cfg(any(not(hosts), target_os = "macos"))]
 		host.set_background(clear);
-		let was_lost = self.lost;
+		let was_reported = self.loss_reported;
 		let lost = self.device_lost();
-		let mut sync = work.sync || extension_updated || served || (lost && !was_lost);
 		let scope = self.setup_scope();
 		// Check *after* input and document update: a presented handler
 		// racing this tick often already ran. When still full, last shown
@@ -2728,8 +2800,18 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 			&& self.surface.is_some()
 			&& (!drawable_ready(host, self.surface.as_ref()) || self.renderer.submitting());
 		let waiting = (full && DRAWABLE_RETURNS).then(|| self.doc.ui().generation());
+		#[cfg(target_os = "macos")]
+		if visible && !host.opening() {
+			self.seen = true;
+		}
 		let scene = if !visible {
-			self.stale = true;
+			// A window coming up counts as out of sight for a moment: the
+			// frame drawn ahead of it stays good unless the document changed.
+			#[cfg(target_os = "macos")]
+			let outdated = hidden_outdates(self.seen, self.doc.ui().needs_paint());
+			#[cfg(not(target_os = "macos"))]
+			let outdated = true;
+			self.stale |= outdated;
 			self.trim_unseen(host);
 			None
 		} else if lost {
@@ -2768,10 +2850,18 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		sample.update += ms(start);
 		sample.flushed(self.doc.ui().take_flush_times());
 		let more = more || work.more;
-		sync |= work.sync;
 		if !self.setup_ok(host, scope) {
 			return;
 		}
+		// A queue write can lose the device during draw, or Present itself
+		// can fail. Push the policy's native dialog even on a motion-only
+		// frame: another app update need not follow.
+		#[cfg(windows)]
+		if !lost && self.gpu.device.d3d11_stopped() {
+			self.device_lost();
+		}
+		let mut sync =
+			work.sync || extension_updated || served || (self.loss_reported && !was_reported);
 		// Command buffers that hung since the last frame (the GPU was
 		// reset): the app may move off the device.
 		if drawn {
@@ -2973,6 +3063,12 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 		self.channel_woke();
 		#[cfg(native)]
 		self.pump(host);
+		// The courier may have lost the device after the last frame. A
+		// minimized window still gets wakes, but no display ticks.
+		#[cfg(windows)]
+		if !self.loss_reported && self.gpu.device.d3d11_stopped() {
+			self.device_lost();
+		}
 		self.sync(host);
 		#[cfg(native)]
 		if self.renderer.pipelines_landed() {
@@ -2986,9 +3082,204 @@ impl<D: Doc> PlatformApp for DocWindow<D> {
 	}
 }
 
+/// The device pixels of a surface of `width` × `height` logical px.
+#[cfg(any(not(target_os = "android"), test))]
+fn device_px(width: f64, height: f64, scale: f64) -> (u32, u32) {
+	let px = |v: f64| (v * scale).round() as u32;
+	(px(width), px(height))
+}
+
+/// What a window's document and surface were last sized for.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+struct DrawnFor {
+	/// In logical px.
+	viewport: (f32, f32),
+	scale:    f32,
+	/// In device px; `None` without a surface.
+	surface:  Option<(u32, u32)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl DrawnFor {
+	/// Whether a frame drawn for this is right at `size` and `scale` too.
+	fn fits(self, size: Size, scale: f64) -> bool {
+		self.viewport == (size.w, size.h)
+			&& self.scale == scale as f32
+			&& self.surface == Some(device_px(f64::from(size.w), f64::from(size.h), scale))
+	}
+}
+
+/// Whether a window out of sight must draw again before it shows. A window
+/// not `seen` on screen yet is coming up with the frame drawn ahead of it,
+/// which stays good unless the document `needs_paint`.
+#[cfg(any(target_os = "macos", test))]
+const fn hidden_outdates(seen: bool, needs_paint: bool) -> bool {
+	seen || needs_paint
+}
+
+#[cfg(all(test, windows, feature = "system"))]
+mod loss_tests {
+	use std::cell::Cell;
+
+	use stencil_gfx::GpuInfo;
+
+	use super::*;
+	use crate::{GpuPolicy, Service, system};
+
+	#[derive(Default)]
+	struct Probe {
+		ui:      Document,
+		system:  system::System,
+		asked:   Rc<Cell<bool>>,
+		reports: Vec<Option<String>>,
+		ticks:   usize,
+	}
+
+	impl Doc for Probe {
+		const SERVICES: &'static [Service] = &[system::service::<Self>()];
+
+		fn ui(&mut self) -> &mut Document {
+			&mut self.ui
+		}
+
+		fn tick(&mut self, _: f64) -> bool {
+			self.ticks += 1;
+			false
+		}
+
+		fn gpu(&mut self) -> Option<&mut dyn GpuPolicy> {
+			Some(self)
+		}
+	}
+
+	impl system::HasSystem for Probe {
+		fn system(&mut self) -> &mut system::System {
+			&mut self.system
+		}
+	}
+
+	impl GpuPolicy for Probe {
+		fn lost(&mut self, _: &GpuInfo, reason: Option<&str>) {
+			self.reports.push(reason.map(str::to_owned));
+			if !self.asked.replace(true) {
+				self.system.message_box_then(
+					system::MessageBox { detail: reason.map(str::to_owned), ..Default::default() },
+					|_: &mut Self, _| {},
+				);
+			}
+		}
+	}
+
+	impl Probe {
+		/// Unlike the document queue, this counts only requests for which
+		/// `Host::message_box` already returned a native dialog ID.
+		fn native_dialogs(&self) -> usize {
+			self
+				.system
+				.dialogs()
+				.filter(|&id| self.system.dialog_pending(id))
+				.count()
+		}
+	}
+
+	fn window(gpu: &Rc<Gpu>, asked: &Rc<Cell<bool>>) -> DocWindow<Probe> {
+		DocWindow::new(
+			Rc::clone(gpu),
+			Box::new(Probe { asked: Rc::clone(asked), ..Probe::default() }),
+			Extensions::default().with(system::Integration::default()),
+			&WindowOptions::default(),
+		)
+	}
+
+	#[test]
+	fn final_present_wakes_a_survivor_for_one_native_dialog_without_another_frame() {
+		let gpu = Rc::new(Gpu::d3d11_for_test());
+		let asked = Rc::new(Cell::new(false));
+		let mut pending = window(&gpu, &asked);
+		let mut survivor = window(&gpu, &asked);
+		survivor.setup = Setup::Done;
+		let mut secondary = Host::for_test();
+		let mut primary = Host::for_test();
+		let (first, pending_wake) = flume::bounded(1);
+		let (second, survivor_wake) = flume::bounded(1);
+		pending.set_waker(Wake::new(move || first.try_send(()).unwrap()));
+		survivor.set_waker(Wake::new(move || second.try_send(()).unwrap()));
+		let scope = pending.setup_scope();
+		gpu.device.fail_d3d11_present();
+		pending_wake.try_recv().unwrap();
+		assert!(!pending.setup_ok(&mut secondary, scope));
+		pending.wake(&mut secondary);
+		survivor_wake.try_recv().unwrap();
+		survivor.wake(&mut primary);
+		assert_eq!((pending.doc.native_dialogs(), survivor.doc.native_dialogs()), (0, 1));
+		assert!(pending.doc.reports.is_empty());
+		assert_eq!(survivor.doc.reports, [gpu.lost_reason()]);
+	}
+
+	#[test]
+	fn a_stopped_device_waits_for_its_reason_before_reporting() {
+		let gpu = Rc::new(Gpu::d3d11_for_test());
+		let mut window = window(&gpu, &Rc::default());
+		window.setup = Setup::Done;
+		let mut host = Host::for_test();
+		let reason = "0x887A0005";
+		window.frame_state.check = false;
+		gpu.device.lose_d3d11_during(
+			|| {
+				assert!(window.device_lost());
+				window.wake(&mut host);
+				window.frame(&mut host, FrameTime { now: 0.0, target: 0.016 });
+				assert_eq!(window.doc.native_dialogs(), 0);
+			},
+			reason,
+		);
+		// A motion-only frame beats the loss wake. Its app tier would
+		// normally skip host sync: this report must reach the host anyway.
+		let ticks = window.doc.ticks;
+		window.frame(&mut host, FrameTime { now: 0.016, target: 0.032 });
+		assert_eq!(window.doc.ticks, ticks);
+		assert_eq!(window.doc.native_dialogs(), 1);
+		window.wake(&mut host);
+		assert_eq!(window.doc.reports, [Some(reason.to_owned())]);
+		assert_eq!(window.doc.native_dialogs(), 1);
+	}
+
+	#[test]
+	fn a_loss_before_the_first_present_still_offers_a_restart() {
+		let gpu = Rc::new(Gpu::d3d11_for_test());
+		let mut window = window(&gpu, &Rc::default());
+		gpu.device.fail_d3d11_present();
+		let mut host = Host::for_test();
+		window.frame(&mut host, FrameTime { now: 0.0, target: 0.016 });
+		assert!(window.device_lost());
+		assert_eq!(window.doc.reports.len(), 1);
+		assert_eq!(window.doc.native_dialogs(), 1);
+	}
+}
+
 #[cfg(test)]
 mod pacing_tests {
 	use super::*;
+
+	#[test]
+	fn a_window_coming_up_keeps_its_first_frame_while_it_is_right() {
+		assert!(!hidden_outdates(false, false), "drawn ahead, unchanged: kept");
+		assert!(hidden_outdates(false, true), "the document changed");
+		assert!(hidden_outdates(true, false), "out of sight after it showed");
+	}
+
+	#[test]
+	fn a_frame_fits_only_the_size_and_scale_it_was_drawn_for() {
+		let size = Size { w: 1280.5, h: 800.0 };
+		let drawn =
+			DrawnFor { viewport: (1280.5, 800.0), scale: 2.0, surface: Some((2561, 1600)) };
+		assert!(drawn.fits(size, 2.0));
+		assert!(!drawn.fits(size, 1.0), "another scale");
+		assert!(!drawn.fits(Size { w: 1281.0, h: 800.0 }, 2.0), "another size");
+		assert!(!DrawnFor { surface: Some((1281, 800)), ..drawn }.fits(size, 2.0), "a stale surface");
+		assert!(!DrawnFor { surface: None, ..drawn }.fits(size, 2.0), "no surface");
+	}
 
 	#[test]
 	fn unpaced_frames_hold_their_tick_at_most_a_60_hz_frame() {

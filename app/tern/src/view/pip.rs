@@ -570,6 +570,11 @@ impl Aspect {
 		(h - self.pad.h) * self.ratio + self.pad.w
 	}
 
+	/// Preserves the content aspect when the user sets the card's height.
+	fn by_height(self, h: f32) -> Size {
+		Size::new(self.width(h), h)
+	}
+
 	/// A card for content taller than card `want` holds at its width: the
 	/// same content area at this aspect. Sized by width alone, a tall page
 	/// would take a card far bigger than `want`; fit inside it, a sliver

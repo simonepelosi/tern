@@ -2800,6 +2800,7 @@ pub fn convert_eol(ui: &mut UiDocument, root: NodeId, eol: stencil_textbuf::enco
 		.flatten();
 	if let Some(tx) = tx {
 		ui.emit(root, EditorAction::Edited(tx));
+		ui.emit(root, EditorAction::SelectionSynced);
 	}
 }
 

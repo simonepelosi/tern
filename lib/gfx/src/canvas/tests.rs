@@ -1888,6 +1888,9 @@ fn a_last_frame_shown_ahead_rests_from_when_it_was_handed_over() {
 		.submit_ahead(&gpu.device, rendered, commands);
 	// As `Renderer::present` left it, `SPARE_AGE` ago.
 	renderer.ending = Some(Instant::now().checked_sub(SPARE_AGE).unwrap());
+	// The retained frame waits for the GPU too.
+	renderer.fragments.land();
+	gpu.device.wait();
 	assert!(pooled(&renderer) > 0);
 	assert_eq!(renderer.trim_fragments(), None, "nothing left to wait for");
 	assert_eq!((pooled(&renderer), renderer.memory(0).recycler), (0, 0));
@@ -1926,6 +1929,70 @@ fn trims_let_go_of_spare_multisampled_attachments() {
 	assert!(!render(&mut renderer, 0.7), "the frame's pixels stayed: it redraws in part");
 }
 
+/// The system may take an idle window's retained frame. The next frame
+/// redraws only its damage if it did not, and everything if it did; either
+/// way it shows what a new window would.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[test]
+fn an_idle_frame_the_system_took_is_drawn_again() {
+	let gpu = Gpu::new().unwrap();
+	let scene = |x: f32| {
+		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		fill(&mut scene, Rect::new(4.0, 200.0, 40.0, 40.0), Rgba::WHITE);
+		fill(&mut scene, Rect::new(x, 4.0, 20.0, 20.0), Rgba::WHITE);
+		scene
+	};
+	let draw = |r: &mut Renderer, x: f32| {
+		r.render_offscreen(&gpu, &scene(x), &mut NoGlyphs, 256, 256, 1.0, Rgba::BLACK);
+		(r.frame_timings().full_redraw, r.offscreen_texels(&gpu))
+	};
+	let mut renderer = Renderer::new(&gpu);
+	draw(&mut renderer, 4.0);
+	for (taken, x) in [(false, 30.0), (true, 60.0)] {
+		gpu.device.wait();
+		let due = renderer.doze_due.unwrap();
+		assert!(renderer.doze(due - Renderer::FIRST_TRIM).is_some(), "not right after a frame");
+		assert!(!renderer.root.frame.dozing);
+		assert_eq!(renderer.doze(due), None);
+		assert!(renderer.root.frame.dozing);
+		if taken {
+			renderer.root.frame_texture().unwrap().purge();
+		}
+		let (full, texels) = draw(&mut renderer, x);
+		assert_eq!(full, taken);
+		assert!(!renderer.root.frame.dozing);
+		assert_eq!(texels, draw(&mut Renderer::new(&gpu), x).1);
+	}
+}
+
+/// While the GPU runs the last frame, neither coming to rest nor leaving
+/// the screen loses the retained frame's turn to become purgeable.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[test]
+fn a_frame_the_gpu_still_runs_turns_purgeable_later() {
+	let gpu = Gpu::new().unwrap();
+	for hidden in [false, true] {
+		let mut renderer = Renderer::new(&gpu);
+		frame(&mut renderer, &gpu, &layered(0.5));
+		gpu.device.wait();
+		let ran = std::mem::replace(&mut renderer.frame_work, u64::MAX);
+		let mut now = renderer.doze_due.unwrap() + SPARE_AGE;
+		if hidden {
+			renderer.release_spares(&gpu);
+			assert!(renderer.doze_due.unwrap() < now, "due at once out of sight");
+		}
+		for _ in 0..2 {
+			assert!(renderer.trim_fragments_at(now).is_some(), "looks again");
+			assert!(renderer.ended.is_none(), "the pools went to rest");
+			assert!(!renderer.root.frame.dozing);
+			now += SPARE_AGE;
+		}
+		renderer.frame_work = ran;
+		assert_eq!(renderer.trim_fragments_at(now), None);
+		assert!(renderer.root.frame.dozing);
+	}
+}
+
 /// Free pool targets of what a window shows age by frames, which an idle
 /// one does not draw: they go once it rested, and what it shows stays.
 #[test]
@@ -1962,6 +2029,8 @@ fn a_resting_window_lets_go_of_the_pools_of_what_it_shows() {
 		(0, 0, 0, 0)
 	);
 	assert!(renderer.root.frame.frame_target.is_some(), "what it shows stays");
+	// The retained frame waits for the GPU.
+	gpu.device.wait();
 	assert_eq!(renderer.trim_fragments(), None, "nothing left to wait for");
 
 	frame(&mut renderer, &gpu, &layered(0.5));
@@ -2593,7 +2662,8 @@ fn ensure_frame(canvas: &mut Canvas, sh: &Shared, device: &gpu::Device, px: [u32
 		window: None,
 		drawable: None,
 	};
-	canvas.frame.frame_dims = view.frame_dims(sh);
+	let held = canvas.frame.frame_target.as_ref().map(|t| [t.w, t.h]);
+	canvas.frame.frame_dims = view.frame_dims(sh, held);
 	canvas.ensure_frame(sh, device, view);
 }
 
@@ -2725,6 +2795,29 @@ fn small_resizes_keep_the_frame_target() {
 		assert_eq!(t.created, 0, "{w}x{h} keeps the target");
 	}
 	assert_eq!(draw(65, 64).created, 1, "beyond its bucket it takes another");
+}
+
+/// A window's first frame target leaves less unused than the 1/4-octave
+/// steps of a resize, and goes back to those once it is outgrown.
+#[test]
+fn a_window_opens_with_a_snug_frame_target() {
+	let gpu = Gpu::new().unwrap();
+	let renderer = Renderer::new(&gpu);
+	let sh = &renderer.sh;
+	let mut canvas = Canvas::new(&gpu.device);
+	let mut texels = |px| {
+		ensure_frame(&mut canvas, sh, &gpu.device, px);
+		let target = canvas.frame.frame_target.as_ref().unwrap();
+		u64::from(target.w) * u64::from(target.h)
+	};
+	let area = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+	let opened = [2560, 1600];
+	let first = texels(opened);
+	assert!(first < area(sh.frame_bucket(opened)), "{first} texels");
+	assert_eq!(texels([2540, 1590]), first, "a small resize keeps it");
+	let grown = [2700, 1600];
+	assert_eq!(texels(grown), area(sh.frame_bucket(grown)));
+	assert_eq!(texels(opened), area(sh.frame_bucket(opened)));
 }
 
 /// A window dragged from 1024 to 2048 px wide replaces its frame target only

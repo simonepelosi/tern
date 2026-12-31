@@ -248,6 +248,8 @@ pub struct Pane {
 	/// Local editing and subsequent input in delivery order, shared with the
 	/// frozen terminal.
 	pub(crate) wake_input:    Option<WakeQueue>,
+	/// The last replayed edit, for the first draw of that live editor only.
+	pub(crate) wake_draft:    Option<Box<tern_surface::view::Replay>>,
 	/// Input whose original chat cannot safely be identified, never sent to a
 	/// program.
 	pub(crate) unsent:        Option<String>,
@@ -323,6 +325,8 @@ pub struct WakeQueue(Arc<RwLock<WakeBuffer>>);
 
 #[derive(Default)]
 struct WakeBuffer {
+	/// Display only. The original edit and subsequent keys are sent separately.
+	preview:     Option<(String, usize)>,
 	items:       Vec<WakeInput>,
 	/// The replacement owns input from here on. Until its first screen
 	/// arrives the old program can still survive a failed restart.
@@ -352,6 +356,17 @@ pub enum WakeInput {
 	Paste(String, Vec<(String, Vec<u8>)>),
 }
 
+impl WakeInput {
+	fn typing(&self) -> Option<&str> {
+		let text = match self {
+			Self::Bytes(bytes) => std::str::from_utf8(bytes).ok()?,
+			Self::Paste(text, flavors) if flavors.is_empty() => text,
+			_ => return None,
+		};
+		(!text.contains(char::is_control)).then_some(text)
+	}
+}
+
 impl stencil_term::DeferredInput for WakeQueue {
 	fn write(&mut self, bytes: &[u8]) {
 		self.push(WakeInput::Bytes(bytes.to_vec()));
@@ -363,6 +378,19 @@ impl stencil_term::DeferredInput for WakeQueue {
 }
 
 impl WakeQueue {
+	/// The draft and any plain text typed at its caret while the program starts.
+	pub(crate) fn with_preview(&self, show: impl FnOnce(Option<(&str, usize)>)) {
+		let queue = self.0.read();
+		show(match queue.items.last() {
+			Some(WakeInput::Draft { submit: true, .. }) => Some(("", 0)),
+			Some(WakeInput::Draft { text, cursor, .. }) => Some((text, *cursor)),
+			_ => queue
+				.preview
+				.as_ref()
+				.map(|(text, cursor)| (text.as_str(), *cursor)),
+		});
+	}
+
 	pub(crate) fn pending(&self) -> bool {
 		let queue = self.0.read();
 		queue.restart.is_some() || !queue.items.is_empty()
@@ -387,6 +415,13 @@ impl WakeQueue {
 			&& replaced
 		{
 			queue.items.drain(..boundary);
+			if !queue
+				.items
+				.iter()
+				.any(|i| matches!(i, WakeInput::Draft { .. }))
+			{
+				queue.preview = None;
+			}
 		}
 	}
 
@@ -430,17 +465,35 @@ impl WakeQueue {
 				*boundary = (*boundary).min(at);
 			}
 		}
+		if let Some(typed) = input.typing() {
+			if let Some(WakeInput::Draft { text, cursor, submit, .. }) = queue.items.last() {
+				queue.preview = Some(if *submit {
+					(String::new(), 0)
+				} else {
+					(text.clone(), *cursor)
+				});
+			}
+			if let Some((text, cursor)) = &mut queue.preview {
+				text.insert_str(*cursor, typed);
+				*cursor += typed.len();
+			}
+		} else {
+			queue.preview = None;
+		}
 		queue.items.push(input);
 	}
 
 	pub(crate) fn take(&self) -> Vec<WakeInput> {
-		std::mem::take(&mut self.0.write().items)
+		let mut queue = self.0.write();
+		queue.preview = None;
+		std::mem::take(&mut queue.items)
 	}
 
 	// Recover text in arrival order. If there is no longer a known editor,
 	// return plain text for the detached draft instead of arming a retry.
 	fn recover(&self, detached: bool) -> (Option<String>, bool) {
 		let mut queue = self.0.write();
+		queue.preview = None;
 		let mut draft: Option<(Option<String>, String, usize, Option<serde_json::Value>, bool)> =
 			None;
 		let mut canceled = false;
@@ -728,6 +781,7 @@ impl Pane {
 	/// Joins keys and pastes sent to the new mirror to the same ordered queue
 	/// as input from the frozen one, without holding protocol acknowledgments.
 	pub(crate) fn install_mirror(&mut self, mut term: stencil_term::Terminal) {
+		self.wake_draft = None;
 		if let Some(queue) = self.wake_input.as_ref().filter(|q| q.pending()) {
 			if !queue.direct_input(&term) {
 				term.defer_input(Some(Box::new(queue.clone())));
@@ -742,6 +796,21 @@ impl Pane {
 	/// mirror arrived.
 	pub(crate) fn handing_over(&self) -> bool {
 		!self.hibernated && self.wake_input.as_ref().is_some_and(WakeQueue::pending)
+	}
+
+	/// Only the intended chat can show held input, never a prerequisite
+	/// dialog or a terminal login.
+	pub(crate) fn preview_queue(&self) -> Option<WakeQueue> {
+		let queue = self.wake_input.as_ref()?;
+		if self.hibernated || self.restarting || !self.term.as_ref()?.deferring_input() {
+			return None;
+		}
+		if let Some(target) = &queue.0.read().target
+			&& self.reported_chat().as_ref() != Some(target)
+		{
+			return None;
+		}
+		Some(queue.clone())
 	}
 
 	/// Arm one window timer while a replacement has not shown its first surface.
@@ -867,6 +936,7 @@ impl Pane {
 		let sf = surface.id().to_owned();
 		let send = surfaces.features().send;
 		let id = editor.map(|n| n.id().to_owned());
+		let epoch = editor.map(|n| doc.node_epoch(n));
 		let composer = editor.and_then(|field| {
 			std::iter::successors(Some(field), |node| node.parent().and_then(|id| doc.get(id)))
 				.find(|node| part::composer(node) == Some("composer") && !part::asks(node))
@@ -884,13 +954,19 @@ impl Pane {
 		}
 		let term = self.term.as_mut().expect("live editor");
 		term.defer_input(None);
-		for input in self.wake_input.take().expect("held input").take() {
+		let mut inputs = self
+			.wake_input
+			.take()
+			.expect("held input")
+			.take()
+			.into_iter();
+		while let Some(input) = inputs.next() {
 			match input {
 				WakeInput::Draft { text, cursor, submit, .. } => {
-					let cursor = text[..cursor].encode_utf16().count();
+					let caret = text[..cursor].encode_utf16().count();
 					let edit = json!({
 						"ev":"edit", "sf":sf, "id":id, "len":len, "from":0, "to":len,
-						"text":text, "cursor":cursor
+						"text":text, "cursor":caret
 					});
 					term.respond(|s| s.surface_event(&edit));
 					if submit {
@@ -903,6 +979,21 @@ impl Pane {
 						len = 0;
 					} else {
 						len = text.encode_utf16().count();
+					}
+					if let (Some(epoch), Some(node)) = (epoch, &id)
+						&& let Some(typed) = inputs
+							.as_slice()
+							.iter()
+							.map(|input| input.typing().map(str::to_owned))
+							.collect::<Option<Vec<_>>>()
+					{
+						self.wake_draft = Some(Box::new(tern_surface::view::Replay {
+							epoch,
+							node: node.clone(),
+							text: (!submit).then_some(text),
+							cursor,
+							typed,
+						}));
 					}
 				},
 				WakeInput::Action(mut event) => {
@@ -1246,6 +1337,7 @@ impl Pane {
 			hibernate_meta: None,
 			pending_chunks: stencil_hash::HashSet::default(),
 			wake_input: None,
+			wake_draft: None,
 			unsent: None,
 			show_unsent: false,
 			cold_search: None,
@@ -1877,16 +1969,12 @@ impl Pane {
 		self.exited.is_none() && self.error.is_none()
 	}
 
-	/// Whether the program is settled for tests and scenarios: a shell shows
-	/// its prompt, or a program speaking the surface protocol (omp) listens,
-	/// which draws no prompt on the grid.
+	/// Whether the live terminal shows a prompt or its surface is listening,
+	/// without taking the parser's screen.
 	pub fn at_prompt(&self) -> bool {
-		self.term.as_ref().is_some_and(|t| {
-			let screen = t.screen();
-			screen.surfaces().listening()
-				|| screen
-					.cursor()
-					.is_some_and(|(row, col)| col > 0 && !screen.runs(row).is_empty())
-		})
+		self
+			.term
+			.as_ref()
+			.is_some_and(|term| term.with_screen_summary(|summary| summary.at_prompt))
 	}
 }

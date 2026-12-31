@@ -2,7 +2,10 @@
 //! directory.
 //!
 //! Each adapter gets `agents/<id>/`: its `node_modules`, and `installed.json`
-//! recording what is there.
+//! recording what is there. npm and bun run in a staging directory of their
+//! own beside them, and only a finished install moves into place: npm undoes
+//! an interrupted install when it exits, which can be long after the Tern
+//! that started it is gone and another has installed the adapter.
 
 use std::{
 	collections::VecDeque,
@@ -81,12 +84,16 @@ const TAIL: usize = 40;
 /// script beside it).
 const NPM: &str = if cfg!(windows) { "npm.cmd" } else { "npm" };
 
+/// What the names of the staging directories in `agents/<id>` start with.
+const STAGING: &str = ".staging-";
+
 /// Installs `agent`'s npm adapter at its target version.
 ///
-/// Returns at once when `installed.json` already records that version. `path`
-/// is the `PATH` npm and bun are looked up on and run under. Holds
+/// Returns at once when that version is already [`installed`]. `path` is the
+/// `PATH` npm and bun are looked up on and run under. Holds
 /// `agents/<id>/.lock` for the whole install, so concurrent installs of one
-/// agent wait for each other.
+/// agent wait for each other. A failed install leaves the previous one as it
+/// was.
 ///
 /// # Errors
 ///
@@ -115,7 +122,10 @@ pub fn ensure(
 	{
 		return Ok(previous);
 	}
-	let done = npm(package, version, &dir, path, progress)?;
+	sweep(&dir)?;
+	let staging = tempfile::Builder::new().prefix(STAGING).tempdir_in(&dir)?;
+	let done = npm(package, version, staging.path(), path, progress)?;
+	swap_in(staging.path(), &dir)?;
 	let json = serde_json::to_vec_pretty(&done).map_err(io::Error::other)?;
 	registry::write_atomic(&dir.join("installed.json"), &json)?;
 	tracing::info!("agent installed");
@@ -130,15 +140,55 @@ pub fn remove(id: &str, dirs: &Dirs) -> io::Result<()> {
 	}
 }
 
-/// What `installed.json` records for `id`, when it can be read.
+/// What `installed.json` records for `id`, when it can be read and the bin it
+/// names is there.
 pub fn installed(id: &str, dirs: &Dirs) -> Option<Installed> {
-	let path = dirs.agents.join(id).join("installed.json");
+	let dir = dirs.agents.join(id);
+	let path = dir.join("installed.json");
 	let bytes = fs::read(&path).ok()?;
-	serde_json::from_slice(&bytes)
+	serde_json::from_slice::<Installed>(&bytes)
 		.inspect_err(
 			|e| tracing::warn!(path = %path.display(), error = %e, "malformed installed.json"),
 		)
 		.ok()
+		.filter(|installed| {
+			installed
+				.bin
+				.as_ref()
+				.is_some_and(|bin| dir.join(bin).is_file())
+		})
+}
+
+/// Deletes the staging directories interrupted installs left in `dir`, whose
+/// lock the caller holds. One an orphaned npm still writes to may stay until
+/// the next install.
+fn sweep(dir: &Path) -> io::Result<()> {
+	for entry in fs::read_dir(dir)? {
+		let entry = entry?;
+		if entry
+			.file_name()
+			.as_encoded_bytes()
+			.starts_with(STAGING.as_bytes())
+			&& let Err(error) = fs::remove_dir_all(entry.path())
+		{
+			tracing::warn!(path = %entry.path().display(), %error, "leftover staging directory kept");
+		}
+	}
+	Ok(())
+}
+
+/// Moves the `node_modules` installed in `staging` into `dir`, and the one it
+/// replaces into `staging`, to be deleted with it.
+fn swap_in(staging: &Path, dir: &Path) -> io::Result<()> {
+	let live = dir.join("node_modules");
+	let replaced = staging.join("replaced");
+	match fs::rename(&live, &replaced) {
+		Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+		_ => {},
+	}
+	fs::rename(staging.join("node_modules"), &live).inspect_err(|_| {
+		let _ = fs::rename(&replaced, &live);
+	})
 }
 
 /// Installs `package@version` into `dir` with npm (when node is there too),
@@ -172,18 +222,24 @@ fn npm(
 	} else {
 		return Err(InstallError::NoRunner { package: package.to_owned() });
 	};
+	// Without a package.json here, bun installs into the closest parent
+	// directory that has one.
+	fs::write(dir.join("package.json"), "{}")?;
 	progress(Progress::Step(stencil_i18n::tr!("install.progress", package = spec.as_str())));
 	command.env("PATH", path).current_dir(dir);
 	let (status, output) = run(command, progress)?;
 	if !status.success() {
 		return Err(InstallError::Npm { status, output });
 	}
-	let bin = bin_of(&dir.join("node_modules").join(package), package).ok_or_else(|| {
-		io::Error::new(
-			io::ErrorKind::InvalidData,
-			stencil_i18n::tr!("error.missing_bin", package = package),
-		)
-	})?;
+	let package_dir = dir.join("node_modules").join(package);
+	let bin = bin_of(&package_dir, package)
+		.filter(|bin| package_dir.join(bin).is_file())
+		.ok_or_else(|| {
+			io::Error::new(
+				io::ErrorKind::InvalidData,
+				stencil_i18n::tr!("error.missing_bin", package = package),
+			)
+		})?;
 	Ok(Installed {
 		version: version.to_owned(),
 		runner:  Some(runner.to_owned()),
@@ -285,5 +341,137 @@ mod tests {
 		assert_eq!(bin_of(multi.path(), name).as_deref(), Some("bin/agent.js"));
 		let neither = package(r#"{"a":"a.js","b":"b.js"}"#);
 		assert_eq!(bin_of(neither.path(), name), None);
+	}
+
+	/// An agents directory and a scripted npm that installs into it.
+	#[cfg(unix)]
+	struct Npm {
+		root: tempfile::TempDir,
+		dirs: Dirs,
+		path: std::ffi::OsString,
+	}
+
+	#[cfg(unix)]
+	impl Npm {
+		/// Unpacks the package like npm, logs its `--prefix`, and fails before
+		/// writing the bin while `npm.fail` exists.
+		const SCRIPT: &str = r#"#!/bin/sh
+echo "$3" >> "$0.log"
+for spec; do :; done
+package="$3/node_modules/${spec%@*}"
+mkdir -p "$package/dist"
+echo '{"bin":"dist/index.js"}' > "$package/package.json"
+[ -e "$0.fail" ] && exit 1
+echo "$spec" > "$package/dist/index.js"
+"#;
+
+		fn new() -> Self {
+			use std::os::unix::fs::PermissionsExt as _;
+			let root = tempfile::tempdir().unwrap();
+			for (name, script) in [("npm", Self::SCRIPT), ("node", "#!/bin/sh\n")] {
+				let file = root.path().join(name);
+				fs::write(&file, script).unwrap();
+				fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+			}
+			let dirs = Dirs { agents: root.path().join("agents"), cache: root.path().join("cache") };
+			let mut path = root.path().as_os_str().to_owned();
+			path.push(":/usr/bin:/bin");
+			Self { root, dirs, path }
+		}
+
+		fn agent(version: &str) -> Agent {
+			Agent {
+				id:        "fake".to_owned(),
+				name:      "Fake".to_owned(),
+				cli:       None,
+				cli_path:  None,
+				launch:    Launch::Npm {
+					package: "@scope/fake-acp".to_owned(),
+					version: version.to_owned(),
+					cli_env: "FAKE_CLI",
+				},
+				source:    crate::catalog::Source::BuiltIn,
+				version:   None,
+				icon:      crate::catalog::AgentIcon::None,
+				installed: None,
+				available: true,
+				typed:     true,
+			}
+		}
+
+		fn ensure(&self, version: &str) -> Result<Installed, InstallError> {
+			ensure(&Self::agent(version), &self.dirs, &self.path, &mut |_| {})
+		}
+
+		/// Whether npm fails from now on.
+		fn failing(&self, fails: bool) {
+			let flag = self.root.path().join("npm.fail");
+			if fails {
+				fs::write(flag, "").unwrap();
+			} else {
+				fs::remove_file(flag).unwrap();
+			}
+		}
+
+		/// The `--prefix` of every run so far.
+		fn prefixes(&self) -> Vec<std::path::PathBuf> {
+			let log = fs::read_to_string(self.root.path().join("npm.log")).unwrap();
+			log.lines().map(Into::into).collect()
+		}
+
+		/// What the script the agent launches with holds: the installed spec.
+		fn launched(&self) -> Option<String> {
+			let spec = crate::launch::spec(&Self::agent("1.0.0"), &self.dirs, &self.path).ok()?;
+			Some(fs::read_to_string(&spec.args[0]).unwrap().trim().to_owned())
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn an_interrupted_npm_rolling_back_late_leaves_the_retry_installed() {
+		let npm = Npm::new();
+		npm.failing(true);
+		npm.ensure("1.0.0").unwrap_err();
+		npm.failing(false);
+		npm.ensure("1.0.0").unwrap();
+		// The first npm outlived its Tern and only now undoes its install.
+		let _ = fs::remove_dir_all(npm.prefixes()[0].join("node_modules"));
+		assert_eq!(npm.launched().as_deref(), Some("@scope/fake-acp@1.0.0"));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn an_adapter_missing_its_files_is_installed_again() {
+		let npm = Npm::new();
+		npm.ensure("1.0.0").unwrap();
+		fs::remove_dir_all(npm.dirs.agents.join("fake/node_modules")).unwrap();
+		assert_eq!(installed("fake", &npm.dirs), None);
+		npm.ensure("1.0.0").unwrap();
+		assert_eq!(npm.launched().as_deref(), Some("@scope/fake-acp@1.0.0"));
+		// Once whole, it isn't installed again.
+		npm.ensure("1.0.0").unwrap();
+		assert_eq!(npm.prefixes().len(), 2);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_failed_update_keeps_the_old_adapter_and_the_next_replaces_it() {
+		let npm = Npm::new();
+		npm.ensure("1.0.0").unwrap();
+		npm.failing(true);
+		npm.ensure("2.0.0").unwrap_err();
+		assert_eq!(npm.launched().as_deref(), Some("@scope/fake-acp@1.0.0"));
+		npm.failing(false);
+		// A Tern that died mid-install left its staging directory.
+		let dir = npm.dirs.agents.join("fake");
+		fs::create_dir_all(dir.join(".staging-dead/node_modules")).unwrap();
+		npm.ensure("2.0.0").unwrap();
+		assert_eq!(npm.launched().as_deref(), Some("@scope/fake-acp@2.0.0"));
+		let mut left: Vec<_> = fs::read_dir(&dir)
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name())
+			.collect();
+		left.sort();
+		assert_eq!(left, [".lock", "installed.json", "node_modules"]);
 	}
 }

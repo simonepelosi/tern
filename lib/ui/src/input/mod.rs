@@ -94,7 +94,7 @@ pub(crate) mod dismiss;
 pub(crate) mod dispatch;
 mod drag;
 pub mod edit;
-mod field;
+pub(crate) mod field;
 mod focus;
 mod gesture;
 pub(crate) mod glyphs;
@@ -135,9 +135,9 @@ pub use host_text::{FieldLine, FieldLinesKey, HostText};
 pub use pointer::PressFocus;
 pub use scroll::{ScrollBehavior, ScrollBlock};
 pub(crate) use scroll::{align_axis, programmatic_scroller};
-pub(crate) use select::Bounds;
 #[cfg(test)]
 pub(crate) use select::set_selection;
+pub(crate) use select::{Bounds, selection_unlinking};
 pub use shortcut::{KeyPress, Shortcut, ShortcutError};
 use smallvec::SmallVec;
 use stencil_hash::{HashMap, HashSet};
@@ -316,6 +316,10 @@ pub enum InputEvent {
 	KeyUp { key: Key, mods: Modifiers, physical: Physical },
 	/// Committed text for the focused field.
 	Text(String),
+	/// Replace the committed suffix before the caret in a text field.
+	/// Not handled where the host's Backspace keys and text do it: in a
+	/// terminal, or in an edit context when every character is one scalar.
+	ReplaceText { suffix: String, text: String },
 	/// IME marked text for the focused field (`cursor` = selected range as
 	/// UTF-8 byte offsets into `text`).
 	Preedit { text: String, cursor: Option<(usize, usize)> },
@@ -737,6 +741,9 @@ pub struct NodeInput {
 	/// The host's input method is off while this text input is focused
 	/// ([`Document::set_ime`]).
 	ime_off: bool,
+	/// Held keys repeat while this text input is focused
+	/// ([`Document::set_key_repeat`]).
+	key_repeat: bool,
 	/// This text input takes a secret, as a password input does
 	/// ([`Document::set_secret`]).
 	secret: bool,
@@ -782,6 +789,7 @@ crate::lazy::vacant!(NodeInput, NodeInput {
 	own_bar:             false,
 	overscroll:          gfx::Vec2::ZERO,
 	ime_off:             false,
+	key_repeat:          false,
 	secret:              false,
 	field:               None,
 	edit:                None,
@@ -1213,6 +1221,8 @@ pub struct InputState {
 	swipe: swipe::Track,
 	/// The navigation swipe three fingers on the trackpad are making.
 	fingers: swipe::Fingers,
+	/// A handler claimed the last [`SwipeKind::Fingers`] swipe to end `Ended`.
+	swipe_claimed: bool,
 	/// Two fingers scroll on the trackpad: a phased precise scroll gesture
 	/// moved and has not ended (three touches meanwhile are no swipe).
 	two_fingers: bool,
@@ -1222,7 +1232,7 @@ pub struct InputState {
 	lanes: SmallVec<[touch::arena::Lane; 1]>,
 	/// The press-in of the element a held touch is on.
 	hold: hold::Hold,
-	/// The selection's endpoints in tree order.
+	/// The selection's endpoints in tree order, absent while an end is lifted.
 	ordered: Option<(TextPos, TextPos)>,
 	/// The text caret is not painted (screenshots).
 	caret_hidden: bool,
@@ -1359,6 +1369,14 @@ impl InputState {
 		self.pointer
 	}
 
+	/// Whether a handler claimed the last [`SwipeKind::Fingers`] swipe to end
+	/// `Ended`: its `Began`, or a discrete one's lone `Ended`. For what hears
+	/// that end before the handlers do ([`Document::on_capture`]) and acts
+	/// once the input is handled.
+	pub const fn swipe_claimed(&self) -> bool {
+		self.swipe_claimed
+	}
+
 	/// The scroll container whose overlay scrollbar the pointer is over or
 	/// drags; paint shows it fully meanwhile.
 	pub const fn bar(&self) -> Option<NodeId> {
@@ -1457,6 +1475,19 @@ impl Document {
 	/// ([`Self::set_ime`]).
 	pub fn ime(&self, node: NodeId) -> bool {
 		!self.node(node).input.ime_off
+	}
+
+	/// Makes held keys repeat their text in `node` (a terminal's cells, where
+	/// they are commands), or leaves them to the host's text system (the
+	/// default), which on macOS offers accents instead. Only macOS differs.
+	pub fn set_key_repeat(&mut self, node: NodeId, on: bool) {
+		self.node_mut(node).input.key_repeat = on;
+	}
+
+	/// Whether held keys repeat in text input `node`
+	/// ([`Self::set_key_repeat`]).
+	pub fn key_repeat(&self, node: NodeId) -> bool {
+		self.node(node).input.key_repeat
 	}
 
 	/// Marks text field or edit context `node` as taking a secret, as an
@@ -1563,6 +1594,11 @@ struct Press {
 	target:   NodeId,
 	/// The field or accessory identified before capture handlers run.
 	focus:    PressFocus,
+	/// The host's text interaction handles a finger here
+	/// ([`touch::host_owned`]), judged before the press moves focus: the
+	/// interaction starts with a field's focus, so it never sees the touch
+	/// that focuses the field.
+	hosted:   bool,
 	/// Element receiving moves and the release.
 	capture:  NodeId,
 	/// Capture was set with [`Document::set_pointer_capture`].
@@ -1681,6 +1717,7 @@ pub(crate) fn relinked(doc: &mut Document, root: NodeId) {
 		let active = doc.input.active_chain.first().copied();
 		set_chain(doc, ChainKind::Active, active);
 	}
+	select::relinked(doc, root);
 }
 
 /// The byte range of text node `text` covered by the document selection, if
@@ -2059,15 +2096,13 @@ fn handle(doc: &mut Document, event: InputEvent, hit_test: HitTest<'_>) -> bool 
 		_ => {},
 	}
 	// Only a command right after it can come from a field's edit menu.
-	if matches!(
-		event,
-		InputEvent::PointerDown { .. } | InputEvent::KeyDown { .. } | InputEvent::Text(_)
-	) {
+	let commit = matches!(event, InputEvent::Text(_) | InputEvent::ReplaceText { .. });
+	if commit || matches!(event, InputEvent::PointerDown { .. } | InputEvent::KeyDown { .. }) {
 		doc.input.menu_field = None;
 	}
 	// A key the IME kept waits through the IME's answer to it (preedit,
 	// commit, the key passed back as a command), nothing else.
-	if !matches!(event, InputEvent::Preedit { .. } | InputEvent::Text(_) | InputEvent::Command(_)) {
+	if !commit && !matches!(event, InputEvent::Preedit { .. } | InputEvent::Command(_)) {
 		doc.input.ime_key = None;
 	}
 	if !matches!(event, InputEvent::KeyUnclaimed) {
@@ -2203,6 +2238,7 @@ fn handle(doc: &mut Document, event: InputEvent, hit_test: HitTest<'_>) -> bool 
 		}),
 		InputEvent::KeyUp { key, mods, physical } => keys::up(doc, key, mods, physical),
 		InputEvent::Text(text) => keys::text(doc, text, false),
+		InputEvent::ReplaceText { suffix, text } => keys::replace_text(doc, &suffix, text),
 		InputEvent::Paste(text) => keys::text(doc, text, true),
 		InputEvent::Preedit { text, cursor } => keys::preedit(doc, Preedit { text, cursor }),
 		InputEvent::Command(command) => keys::command(doc, command),

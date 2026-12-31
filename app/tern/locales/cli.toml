@@ -12781,6 +12781,7 @@ zh-Hant = "智慧代理提示詞不能為空"
 
 [cli.plugins_ops_agents.queued_prompt_chat_gone]
 en = "The queued prompt was not sent because its recipient is no longer available."
+vi = "Lời nhắc đang chờ đã không được gửi vì người nhận không còn khả dụng nữa."
 
 [cli.plugins_ops_agents.agent_has_exited]
 en = "agent has exited"
@@ -20164,6 +20165,7 @@ zh-Hant = "{flag} 要求使用不小於 1 的整數，不能是 {value}"
 
 [cli.sandbox_mod.error_joined]
 en = "--joined wants a file descriptor of 3 or higher, not {detail}"
+vi = "--joined cần một mô tả tệp từ 3 trở lên, không phải {detail}"
 
 [cli.sandbox_mod.error_name]
 en = "--name wants letters, digits and -, not {detail}"
@@ -22190,6 +22192,51 @@ vi = "Không thể khởi động lại Tern"
 zh-Hans = "无法重启 Tern"
 zh-Hant = "無法重新啟動 Tern"
 
+[cli.session_attach.input_lost]
+en = "Some input may not have reached the host"
+ar = "ربما لم تصل بعض المدخلات إلى المضيف"
+bg = "Някои въведени данни може да не са достигнали хоста"
+bn = "কিছু ইনপুট হোস্টে না পৌঁছে থাকতে পারে"
+cs = "Část vstupu se možná nedostala k hostiteli"
+da = "Noget input er muligvis ikke nået frem til værten"
+de = "Einige Eingaben haben den Host möglicherweise nicht erreicht"
+el = "Ορισμένα δεδομένα εισόδου ίσως δεν έφτασαν στον κεντρικό υπολογιστή"
+es = "Es posible que parte de lo que escribiste no haya llegado al host"
+et = "Osa sisendist ei pruukinud hostini jõuda"
+fa = "ممکن است بخشی از ورودی به میزبان نرسیده باشد"
+fi = "Osa syötteestä ei ehkä saapunut isäntäkoneelle"
+fil = "Maaaring hindi nakarating sa host ang ilang input"
+fr = "Il se peut qu’une partie de la saisie ne soit pas parvenue à l’hôte"
+he = "ייתכן שחלק מהקלט לא הגיע למארח"
+hi = "हो सकता है कि कुछ इनपुट होस्ट तक न पहुँचा हो"
+hr = "Dio unosa možda nije stigao do glavnog računala"
+hu = "Lehet, hogy a bevitt adatok egy része nem jutott el a gazdagéphez"
+id = "Sebagian input mungkin tidak sampai ke host"
+it = "Parte dell’input potrebbe non essere arrivata all’host"
+ja = "一部の入力がホストに届かなかった可能性があります"
+kk = "Енгізілген деректердің бір бөлігі хостқа жетпеген болуы мүмкін"
+ko = "일부 입력이 호스트에 전달되지 않았을 수 있습니다"
+lt = "Dalis įvesties galėjo nepasiekti pagrindinio kompiuterio"
+ms = "Sebahagian input mungkin tidak sampai kepada hos"
+nb = "Noe av det du skrev, kom kanskje ikke frem til verten"
+nl = "Mogelijk heeft een deel van de invoer de host niet bereikt"
+pl = "Część danych wejściowych mogła nie dotrzeć do hosta"
+pt-BR = "Parte da entrada pode não ter chegado ao host"
+pt-PT = "Parte dos dados introduzidos pode não ter chegado ao anfitrião"
+ro = "Este posibil ca unele date introduse să nu fi ajuns la gazdă"
+ru = "Часть введённых данных могла не дойти до хоста"
+si = "ඇතැම් ආදාන ධාරකයට නොලැබී තිබිය හැක"
+sk = "Časť vstupu sa možno nedostala k hostiteľovi"
+sr = "Део уноса можда није стигао до домаћина"
+sv = "En del inmatningar kanske inte nådde värden"
+th = "ข้อมูลที่ป้อนบางส่วนอาจไปไม่ถึงโฮสต์"
+tr = "Bazı girdiler ana makineye ulaşmamış olabilir"
+uk = "Частина введених даних могла не надійти до хоста"
+ur = "ممکن ہے کچھ ان پٹ میزبان تک نہ پہنچا ہو"
+vi = "Một số dữ liệu nhập có thể chưa đến được máy chủ"
+zh-Hans = "部分输入可能未送达主机"
+zh-Hant = "部分輸入可能未送達主機"
+
 [cli.session_attach.the_session_daemon_stopped]
 en = "The session daemon stopped"
 ar = "توقفت خدمة الجلسات"
@@ -23857,6 +23904,7 @@ zh-Hant = "無法將 {name} 的新金鑰設為受信任"
 
 [cli.session_hosts.demo_computer]
 en = "Demo computer"
+vi = "Máy tính demo"
 
 [cli.session_hosts.could_not_remember_the_host]
 en = "Could not remember the host"

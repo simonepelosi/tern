@@ -778,7 +778,8 @@ impl Change {
 	}
 
 	/// The hunks as a unified patch under `header`, each `@@` head counted
-	/// from its lines.
+	/// from its lines. Starts are one-based, but a unified head names the line
+	/// before an empty range.
 	fn patch(&self, header: String) -> String {
 		let mut out = header;
 		for hunk in &self.hunks {
@@ -789,13 +790,18 @@ impl Change {
 					.filter(|l| l.as_bytes().first() != Some(&other))
 					.count()
 			};
+			let (olds, news) = (side(b'+'), side(b'-'));
 			let _ = write!(
 				out,
-				"\n@@ -{},{} +{},{} @@",
-				hunk.old_start.unwrap_or(1),
-				side(b'+'),
-				hunk.new_start.unwrap_or(1),
-				side(b'-')
+				"\n@@ -{},{olds} +{},{news} @@",
+				hunk
+					.old_start
+					.unwrap_or(1)
+					.saturating_sub(u64::from(olds == 0)),
+				hunk
+					.new_start
+					.unwrap_or(1)
+					.saturating_sub(u64::from(news == 0))
 			);
 			for line in &hunk.lines {
 				out.push('\n');

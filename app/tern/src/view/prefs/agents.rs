@@ -20,6 +20,8 @@ use std::cell::RefCell;
 use std::{collections::BTreeMap, rc::Rc};
 
 #[cfg(desktop)]
+use omp_voice::device::{self, AudioDevice};
+#[cfg(desktop)]
 use stencil_acp::catalog::{Agent, Launch, Source};
 use stencil_kit::{
 	MenuItem,
@@ -244,6 +246,122 @@ fn default(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	);
 }
 
+/// One scan per visit. Core Audio can block indefinitely, so even closing
+/// and reopening Settings must not start another scan while one is pending.
+#[cfg(desktop)]
+#[derive(Default)]
+pub(super) struct VoiceDevices {
+	section: Option<NodeId>,
+	labels:  [NodeId; 2],
+	scan:    Scan,
+	devices: [Vec<AudioDevice>; 2],
+}
+
+#[cfg(desktop)]
+#[derive(Default, PartialEq)]
+enum Scan {
+	#[default]
+	Idle,
+	Pending,
+	Ready,
+}
+
+#[cfg(desktop)]
+impl VoiceDevices {
+	pub(super) fn leave(&mut self) {
+		if self.scan == Scan::Ready {
+			self.scan = Scan::Idle;
+		}
+	}
+
+	fn visible(&self, doc: &Document) -> bool {
+		self
+			.section
+			.is_some_and(|s| doc.contains(s) && doc.attr(s, "hidden").is_none())
+	}
+
+	pub(super) fn search(&mut self, doc: &mut Document, prefs: kit::Prefs) {
+		if self.scan == Scan::Idle && self.visible(doc) {
+			self.start(doc, prefs, discover);
+		}
+	}
+
+	fn label(&self, index: usize, saved: &str) -> String {
+		if saved.is_empty() {
+			return stencil_i18n::tr!("prefs.agents.live_system_default").into_owned();
+		}
+		if let Some(device) = self.devices[index].iter().find(|d| d.id == saved) {
+			return device.name.clone();
+		}
+		if self.scan == Scan::Ready {
+			saved.to_owned()
+		} else {
+			stencil_i18n::tr!("prefs.disasm.checking").into_owned()
+		}
+	}
+
+	fn options(&self, index: usize, saved: &str) -> Vec<(String, String)> {
+		let devices = &self.devices[index];
+		let mut choices = Vec::with_capacity(devices.len() + 1);
+		choices.push((String::new(), self.label(index, "")));
+		choices.extend(devices.iter().map(|d| (d.id.clone(), d.name.clone())));
+		if self.scan == Scan::Ready && !choices.iter().any(|(id, _)| id == saved) {
+			choices.push((saved.to_owned(), saved.to_owned()));
+		}
+		choices
+	}
+
+	fn start(
+		&mut self,
+		doc: &mut Document,
+		prefs: kit::Prefs,
+		list: impl FnOnce() -> [Vec<AudioDevice>; 2] + Send + 'static,
+	) {
+		if self.scan != Scan::Idle {
+			return;
+		}
+		let (tx, rx) = flume::bounded(1);
+		let wake = doc.receive(prefs.root(), rx, move |doc, devices| {
+			let model = Rc::clone(super::model_cell(doc, prefs));
+			let model = &mut *model.borrow_mut();
+			let voice = &mut model.voice;
+			voice.devices = devices;
+			if !prefs.is_open(doc) || !voice.section.is_some_and(|s| doc.contains(s)) {
+				voice.scan = Scan::Idle;
+				return;
+			}
+			voice.scan = Scan::Ready;
+			// Search can reveal hidden rows without rebuilding them.
+			doc.set_text(voice.labels[0], &voice.label(0, &model.settings.live_input));
+			doc.set_text(voice.labels[1], &voice.label(1, &model.settings.live_output));
+		});
+		// Never occupy a shared worker with a potentially stuck audio driver.
+		let worker = stencil_thread::Builder::new("tern-voice-devices", stencil_thread::Qos::User)
+			.spawn(move || {
+				if tx.send(list()).is_ok() {
+					wake.wake();
+				}
+			});
+		self.scan = match worker {
+			Ok(_) => Scan::Pending,
+			Err(error) => {
+				tracing::warn!(%error, "cannot list audio devices");
+				Scan::Ready
+			},
+		};
+	}
+}
+
+#[cfg(desktop)]
+fn discover() -> [Vec<AudioDevice>; 2] {
+	[device::list_inputs(), device::list_outputs()].map(|result| {
+		result.unwrap_or_else(|error| {
+			tracing::debug!(%error, "audio devices unlisted");
+			Vec::new()
+		})
+	})
+}
+
 /// Live voice: the microphone and speaker this window hosts an omp's
 /// `/live` voice with, for an omp on another machine
 /// ([`crate::live_audio`]): this machine's devices, saved by id, the system
@@ -251,46 +369,29 @@ fn default(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 #[cfg(desktop)]
 fn live_voice(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.agents.live_voice"));
-	let options = |devices: omp_voice::VoiceResult<Vec<omp_voice::device::AudioDevice>>,
-	               saved: &str| {
-		let default = stencil_i18n::tr!("prefs.agents.live_system_default").into_owned();
-		let mut options = vec![(String::new(), default)];
-		match devices {
-			Ok(devices) => options.extend(devices.into_iter().map(|d| (d.id, d.name))),
-			Err(error) => tracing::debug!(%error, "audio devices unlisted"),
-		}
-		if !options.iter().any(|(id, _)| id == saved) {
-			options.push((saved.to_owned(), saved.to_owned()));
-		}
-		options
-	};
-	let inputs = options(omp_voice::device::list_inputs(), &model.settings.live_input);
-	let outputs = options(omp_voice::device::list_outputs(), &model.settings.live_output);
-	fn named(options: &[(String, String)]) -> Vec<(String, &str)> {
-		options
-			.iter()
-			.map(|(id, name)| (id.clone(), name.as_str()))
-			.collect()
+	model.voice.section = doc.parent(sec);
+	if prefs.query(doc).is_empty() {
+		model.voice.start(doc, prefs, discover);
 	}
-	super::databases::select(
+	model.voice.labels[0] = super::databases::select_with(
 		doc,
 		prefs,
-		model,
 		sec,
 		&stencil_i18n::tr!("prefs.agents.live_microphone"),
 		&stencil_i18n::tr!("prefs.agents.live_microphone_detail"),
-		&named(&inputs),
+		model.voice.label(0, &model.settings.live_input),
+		|m| m.voice.options(0, &m.settings.live_input),
 		|s| s.live_input.clone(),
 		|s, v| s.live_input = v,
 	);
-	super::databases::select(
+	model.voice.labels[1] = super::databases::select_with(
 		doc,
 		prefs,
-		model,
 		sec,
 		&stencil_i18n::tr!("prefs.agents.live_speaker"),
 		&stencil_i18n::tr!("prefs.agents.live_speaker_detail"),
-		&named(&outputs),
+		model.voice.label(1, &model.settings.live_output),
+		|m| m.voice.options(1, &m.settings.live_output),
 		|s| s.live_output.clone(),
 		|s, v| s.live_output = v,
 	);
@@ -1545,6 +1646,107 @@ fn join_args(args: &[String]) -> String {
 #[cfg(all(test, desktop))]
 mod tests {
 	use super::*;
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_slow_device_scan_survives_reopening_and_keeps_the_saved_choices() {
+		use std::time::{Duration, Instant};
+
+		use crate::{
+			session::Session,
+			settings::Settings,
+			view::{Tern, prefs},
+		};
+
+		let settings = Settings {
+			agent_command: "my-agent --interactive".into(),
+			live_input: "mic-id".into(),
+			live_output: "unplugged".into(),
+			..Settings::default()
+		};
+		let mut app = Tern::new(Session::new(settings, std::env::temp_dir(), true));
+		let kit = app.prefs.kit;
+		let (wake, wakes) = flume::unbounded();
+		app.ui.set_work_wake(stencil_thread::Wake::Channel(wake));
+		let (release, wait) = flume::bounded(1);
+		let discover = move || {
+			wait
+				.recv_timeout(Duration::from_secs(10))
+				.expect("settings stayed responsive");
+			let mic = AudioDevice {
+				id:         "mic-id".into(),
+				name:       "Studio mic".into(),
+				is_default: false,
+			};
+			let other = AudioDevice {
+				id:         "other".into(),
+				name:       "USB mic".into(),
+				is_default: false,
+			};
+			[vec![mic, other], Vec::new()]
+		};
+		app.prefs
+			.model
+			.borrow_mut()
+			.voice
+			.start(&mut app.ui, kit, discover);
+
+		let text = |app: &Tern| app.ui.text_content(kit.target(&app.ui));
+		prefs::open(&mut app, Some(prefs::Page::Agents));
+		assert!(!text(&app).contains("mic-id"));
+		prefs::close(&mut app);
+		prefs::open(&mut app, Some(prefs::Page::Agents));
+		assert!(!text(&app).contains("unplugged"));
+		let field = app
+			.ui
+			.query_all_in(kit.target(&app.ui), "input")
+			.unwrap()
+			.into_iter()
+			.find(|&n| app.ui.input_value(n) == "my-agent --interactive")
+			.expect("custom agent command");
+		app.ui.focus(field);
+		assert_eq!(app.ui.focused(), Some(field));
+		let mic = app
+			.ui
+			.parent(app.prefs.model.borrow().voice.labels[0])
+			.unwrap();
+		release.send(()).unwrap();
+
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !text(&app).contains("Studio mic") {
+			wakes.recv_deadline(deadline).expect("device list arrived");
+			app.ui.drain_work();
+		}
+		assert!(app.ui.contains(field));
+		assert_eq!(app.ui.focused(), Some(field));
+		assert!(text(&app).contains("unplugged"));
+		assert_eq!(app.session.settings.live_input, "mic-id");
+		assert_eq!(app.session.settings.live_output, "unplugged");
+		app.ui.click(mic);
+		app.drain_deferred();
+		assert!(menus::is_open(&app));
+		assert!(app.ui.text_content(app.ui.root()).contains("USB mic"));
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn only_a_search_showing_live_voice_requests_devices() {
+		use crate::{
+			session::Session,
+			settings::Settings,
+			view::{Tern, prefs},
+		};
+
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		prefs::open(&mut app, Some(prefs::Page::General));
+		let kit = app.prefs.kit;
+		kit::set_query(&mut app.ui, kit, "unrelated-query-123");
+		stencil_window::update(&mut app, 0.0);
+		assert!(app.prefs.model.borrow().voice.scan == Scan::Idle);
+		kit::set_query(&mut app.ui, kit, &stencil_i18n::tr!("prefs.agents.live_microphone"));
+		stencil_window::update(&mut app, 0.0);
+		assert!(app.prefs.model.borrow().voice.scan != Scan::Idle);
+	}
 
 	#[test]
 	fn a_browser_can_reenable_wake_on_typing_without_editing_the_host() {

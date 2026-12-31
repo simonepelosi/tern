@@ -83,7 +83,7 @@ pub fn report(ui: &mut stencil_ui::Document, root: NodeId, dids: Vec<Did>) {
 			},
 			Did::Edited(tx) => {
 				ui.emit(root, EditorAction::Edited(tx));
-				ui.emit(root, EditorAction::SelectionChanged);
+				ui.emit(root, EditorAction::SelectionSynced);
 			},
 			Did::Refused => {
 				ui.emit(root, CodeAction::Refused);

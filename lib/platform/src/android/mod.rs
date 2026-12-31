@@ -111,6 +111,11 @@ use crate::{
 	conventions::Press, menu::Entry,
 };
 
+/// Whether Android runs in its emulator, by the name of the Vulkan driver.
+pub fn emulator() -> bool {
+	boot::property(c"ro.hardware.vulkan").as_deref() == Some("ranchu")
+}
+
 /// The activity `android_main` received.
 static ACTIVITY: OnceLock<AndroidApp> = OnceLock::new();
 

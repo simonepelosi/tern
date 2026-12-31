@@ -19,7 +19,7 @@ use objc2_metal::{
 	MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
 	MTLCommandQueue, MTLCompareFunction, MTLCounterSamplingPoint, MTLCounterSet,
 	MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion,
-	MTLOrigin, MTLResourceOptions, MTLSize,
+	MTLOrigin, MTLPurgeableState, MTLResource, MTLResourceOptions, MTLSize,
 };
 use parking_lot::{Condvar, Mutex};
 use stencil_thread::PriorityMutex;
@@ -310,6 +310,23 @@ impl Device {
 		size: [u32; 2],
 	) -> Result<Texture, Error> {
 		autoreleasepool(|_| resources::iosurface_texture(&self.shared, label, surface, size))
+	}
+
+	/// Lets the system take `texture`'s memory whenever it runs short
+	/// (`volatile`: it no longer counts toward the process's footprint), or
+	/// keeps it from then on. Whether its texels are still there.
+	pub(in crate::gpu) fn set_volatile(texture: &Texture, volatile: bool) -> bool {
+		let state = if volatile {
+			MTLPurgeableState::Volatile
+		} else {
+			MTLPurgeableState::NonVolatile
+		};
+		texture.raw().setPurgeableState(state) != MTLPurgeableState::Empty
+	}
+
+	#[cfg(test)]
+	pub(in crate::gpu) fn purge(texture: &Texture) {
+		texture.raw().setPurgeableState(MTLPurgeableState::Empty);
 	}
 
 	fn queue(

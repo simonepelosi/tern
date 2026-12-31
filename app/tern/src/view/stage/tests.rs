@@ -1229,7 +1229,13 @@ fn wakes(app: &mut Tern, client: &Client, id: u64) {
 /// Waking pane `id` of `app` is back: its daemon sends its program's live
 /// screen, the chat it showed asleep.
 fn woke(app: &mut Tern, client: &Client, id: u64) {
-	let live = chat_screen(10);
+	let mut live = surface_screen();
+	live.seed_surfaces(2, &[]);
+	live.feed(&chat_surface(10));
+	woke_with(app, client, id, &live);
+}
+
+fn woke_with(app: &mut Tern, client: &Client, id: u64, live: &stencil_term::Screen) {
 	client.replay(wire::Reply::Snapshot {
 		pane:       crate::session::hosts::native(id),
 		cols:       80,
@@ -1337,6 +1343,274 @@ fn a_woken_pane_keeps_its_transcript_on_screen() {
 		assert!(!filling(&app.ui, root), "frame {n} after the wake hid the transcript");
 		assert!(blocks(&app) > 0, "frame {n} after the wake emptied the transcript");
 	}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakeChat {
+	Adopt,
+	Redraw,
+	Renumber,
+	FirstCopy,
+	SecondCopy,
+	Scrolled,
+	Sleep,
+	Long,
+}
+
+#[test]
+fn wake_distinguishes_the_first_repeated_message() {
+	wake_reading_chat(WakeChat::FirstCopy, false);
+}
+
+#[test]
+fn wake_distinguishes_the_second_repeated_message() {
+	wake_reading_chat(WakeChat::SecondCopy, false);
+}
+
+#[test]
+fn wake_does_not_undo_a_scroll_before_the_reply_is_measured() {
+	wake_reading_chat(WakeChat::Scrolled, false);
+}
+
+/// Unkeyed blocks take their position as id. A transient notice at the
+/// start of the old chat is missing when the program rebuilds it.
+fn numbered_chat(screen: &mut stencil_term::Screen, notice: bool) {
+	screen.feed(&chat_surface(0));
+	let ops = notice
+		.then_some("Notice".to_owned())
+		.into_iter()
+		.chain((0..50).map(|i| format!("Message {}", if i == 17 { 16 } else { i })))
+		.enumerate()
+		.map(|(i, text)| {
+			let id = format!("main/{i}");
+			serde_json::json!(["add",id,"main",null,{"id":id,"k":"col","c":[
+				{"id":format!("{id}/0"),"k":"text","p":{"text":text}}
+			]}])
+		})
+		.collect::<Vec<_>>();
+	let frame = serde_json::json!({"sf":"s1","s":2,"ops":ops});
+	screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+}
+
+fn long_chat(screen: &mut stencil_term::Screen) {
+	screen.feed(&chat_surface(0));
+	let text = (1..=150)
+		.map(|n| format!("Line {n}"))
+		.collect::<Vec<_>>()
+		.join("\n\n");
+	let frame = serde_json::json!({"sf":"s1","s":2,"ops":[
+		["add","reply","main",null,{"id":"reply","k":"col","p":{"role":"omp.assistant"},"c":[
+			{"id":"reply/t","k":"md","p":{"text":text}}
+		]}]
+	]});
+	screen.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+}
+
+fn wake_reading_chat(mode: WakeChat, follow: bool) {
+	use stencil_termview::{Align, Target};
+
+	let Asleep { mut app, pane, client, archive, .. } = asleep();
+	app.ui.set_viewport(900.0, 400.0, 1.0);
+	app.stage.reclaim_terms(&mut app.session);
+	let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+	let (_, cold) = term.screen().owning_anchor().unwrap();
+	let chunks: Vec<_> = archive
+		.header
+		.chunks
+		.iter()
+		.map(|chunk| archive.decode_chunk(chunk.index).unwrap())
+		.collect();
+	// Start with the whole transcript in view's reach, without paging
+	// away the message under test before we scroll to it.
+	*term.screen_mut() = surface_screen();
+	let numbered = matches!(mode, WakeChat::Renumber | WakeChat::FirstCopy | WakeChat::SecondCopy);
+	let long = matches!(mode, WakeChat::Long | WakeChat::Scrolled);
+	if numbered {
+		numbered_chat(term.screen_mut(), true);
+	} else if long {
+		long_chat(term.screen_mut());
+	} else {
+		term.screen_mut().feed(&chat_surface(10));
+	}
+	if mode == WakeChat::Sleep {
+		app.session.pane_mut(pane).unwrap().hibernated = false;
+	} else {
+		assert!(term.screen_mut().hibernate_live_surfaces());
+	}
+	app.render();
+	// The original view can still have estimated paragraphs before the
+	// one we read. The first replacement frame has to match it anyway.
+	for i in 1..=12 {
+		frame_at(&mut app, f64::from(i) * 50.0);
+	}
+	let message = match mode {
+		WakeChat::Renumber => "main/12",
+		WakeChat::FirstCopy => "main/17",
+		WakeChat::SecondCopy => "main/18",
+		WakeChat::Long | WakeChat::Scrolled => "reply",
+		_ if follow => "w9.2",
+		_ => "p4",
+	};
+	if !follow {
+		app.stage.reclaim_terms(&mut app.session);
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		let surface = term.screen().surfaces().active_inline().unwrap();
+		let view = app.stage.surfaces(pane).unwrap().editing(term).unwrap();
+		let (top, h) = view.offset(&mut app.ui, surface, message).unwrap();
+		let top = if long {
+			let p = app.ui.query_all(".sf-md > .md > p").unwrap()[63];
+			app.ui.offset_in(p, view.main_region())[1]
+		} else {
+			top
+		};
+		let handle = app.stage.grid_handle(pane).unwrap();
+		handle.with_grid(&mut app.ui, |grid, ui| {
+			grid.reveal(ui, term, Target::Block { key: cold, top: top + 5.0, h }, Align::Start);
+		});
+	}
+	for i in 13..=18 {
+		frame_at(&mut app, f64::from(i) * 50.0);
+	}
+	let position = |app: &Tern, key, frame: i32| {
+		let grid = app.stage.grid(&app.ui, pane).unwrap();
+		assert_eq!(grid.follows(), follow);
+		let message = match mode {
+			WakeChat::Renumber if key != cold => "main/11",
+			WakeChat::FirstCopy if key != cold => "main/16",
+			WakeChat::SecondCopy if key != cold => "main/17",
+			_ => message,
+		};
+		let selector = format!(".sf-main:not(.sf-hidden) > [data-id='{message}']");
+		let viewport = grid.block_view(key).unwrap();
+		assert!(viewport.0 > 0.0, "frame {frame}: at the top, {viewport:?}");
+		// A redraw also leaves the closed, frozen copy in history.
+		let term = app.session.pane(pane).unwrap().term.as_ref().unwrap();
+		let main = app
+			.stage
+			.surfaces(pane)
+			.unwrap()
+			.editing(term)
+			.unwrap()
+			.main_region();
+		let el = app
+			.ui
+			.query_all(&selector)
+			.unwrap()
+			.into_iter()
+			.find(|&el| app.ui.parent(el) == Some(main))
+			.unwrap_or_else(|| panic!("frame {frame}: {message} missing from {viewport:?}"));
+		if matches!(mode, WakeChat::FirstCopy | WakeChat::SecondCopy) {
+			assert_eq!(app.ui.text_content(el), "Message 16");
+		}
+		let el = if long {
+			app.ui
+				.query_all(".sf-md > .md > p")
+				.unwrap()
+				.into_iter()
+				.filter(|&p| app.ui.ancestors(p).any(|n| n == el))
+				.nth(63)
+				.unwrap()
+		} else {
+			el
+		};
+		app.ui.rect_now(el).raw().y - app.ui.rect_now(grid.root()).raw().y
+	};
+	let before = position(&app, cold, -1);
+	assert!((-30.0..400.0).contains(&before), "asleep, {message} at {before}");
+	if mode != WakeChat::Sleep {
+		wakes(&mut app, &client, pane);
+	}
+	let mut live = surface_screen();
+	if mode != WakeChat::Sleep {
+		live.seed_surfaces(cold.get() + 1, &[]);
+	}
+	live.load_hibernated_surface(&archive.header, &chunks);
+	if long {
+		long_chat(&mut live);
+	} else if numbered {
+		numbered_chat(&mut live, false);
+	} else if mode == WakeChat::Adopt {
+		live.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"adopt\":true,\"chat\":true}\x1b\\");
+		// Adoption keeps main, but the program draws its dock again.
+		live.feed(b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"dock\",\"s1\",null,{\"id\":\"dock\",\"k\":\"col\",\"c\":[{\"id\":\"composer\",\"k\":\"col\",\"p\":{\"composerPart\":\"composer\"},\"c\":[{\"id\":\"ed\",\"k\":\"editor\",\"p\":{\"text\":\"\"}}]}]}],[\"focus\",\"ed\"]]}\x1b\\");
+	} else if mode == WakeChat::Redraw {
+		// New replies below the reader must not move the message they held.
+		live.feed(&chat_surface(if follow { 10 } else { 12 }));
+	}
+	let key = live.owning_anchor().unwrap().1;
+	if mode == WakeChat::Sleep {
+		app.stage.reclaim_terms(&mut app.session);
+		let owner = app.session.pane_mut(pane).unwrap();
+		owner.hibernated = true;
+		*owner.term.as_mut().unwrap().screen_mut() = live;
+		app.render();
+	} else {
+		assert_ne!(key, cold);
+		woke_with(&mut app, &client, pane, &live);
+	}
+	if mode == WakeChat::Scrolled {
+		// The replacement has an estimated height but its reply has not
+		// yet been fitted. A user scroll must beat the pending correction.
+		app.ui.update(925.0);
+		app.stage.reclaim_terms(&mut app.session);
+		let term = app.session.pane_mut(pane).unwrap().term.as_mut().unwrap();
+		let handle = app.stage.grid_handle(pane).unwrap();
+		handle.with_grid(&mut app.ui, |grid, ui| {
+			grid.draw(ui, term);
+			assert!(grid.block_view(key).unwrap().0 > 0.0);
+			grid.scroll_by(ui, term, i32::MAX);
+			assert!(!grid.follows());
+			assert_eq!(grid.block_view(key).unwrap().0, 0.0);
+		});
+	}
+	for i in 0..12 {
+		frame_at(&mut app, 950.0 + f64::from(i) * 16.0);
+		if mode == WakeChat::Scrolled {
+			let grid = app.stage.grid(&app.ui, pane).unwrap();
+			assert_eq!(grid.block_view(key).unwrap().0, 0.0, "frame {i} undid the scroll");
+			continue;
+		}
+		let after = position(&app, key, i);
+		if follow {
+			assert!((200.0..400.0).contains(&after), "frame {i}: last reply at {after}");
+		} else {
+			assert!(
+				(before - after).abs() < 1.0,
+				"frame {i}: {message} moved from {before} to {after}"
+			);
+		}
+	}
+}
+
+#[test]
+fn hibernating_keeps_the_message_read_in_a_live_chat() {
+	wake_reading_chat(WakeChat::Sleep, false);
+}
+
+#[test]
+fn wake_keeps_the_paragraph_read_in_a_long_markdown_reply() {
+	wake_reading_chat(WakeChat::Long, false);
+}
+
+#[test]
+fn wake_keeps_the_message_read_in_an_adopted_chat() {
+	wake_reading_chat(WakeChat::Adopt, false);
+}
+
+#[test]
+fn wake_keeps_the_message_read_in_a_redrawn_chat() {
+	wake_reading_chat(WakeChat::Redraw, false);
+}
+
+#[test]
+fn wake_keeps_the_message_when_a_missing_notice_renumbers_blocks() {
+	wake_reading_chat(WakeChat::Renumber, false);
+}
+
+#[test]
+fn wake_shows_the_tail_on_every_frame_when_following() {
+	wake_reading_chat(WakeChat::Redraw, true);
+	wake_reading_chat(WakeChat::Adopt, true);
 }
 
 /// A sleeping pane out of sight lets its terminal go and is never warmed
@@ -1995,7 +2269,7 @@ fn open_replacement_chat(screen: &mut stencil_term::Screen, file: &str) {
 		format!("\x1b]1337;SetUserVar=omp_session_file={}\x07", STANDARD.encode(file.as_bytes()))
 			.as_bytes(),
 	);
-	screen.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\",\"send\"]}\x1b\\");
+	screen.feed(b"\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1],\"app\":\"omp\",\"features\":[\"edit\",\"send\",\"undo\"]}\x1b\\");
 	screen.feed(&chat_surface(1));
 	screen.feed(
 		b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":2,\"ops\":[[\"set\",\"ed\",{\"sendable\":true}]]}\x1b\\",
@@ -2241,6 +2515,269 @@ fn wake_sends_the_draft_to_its_chat_restored_from_a_checkpoint() {
 		.collect();
 	assert_eq!(edits, ["hello"]);
 	assert!(app.session.pane(pane).unwrap().unsent.is_none());
+}
+
+fn wake_with_edit(app: &mut Tern, pane: u64, client: &Client) -> flume::Receiver<Vec<u8>> {
+	use super::super::composer;
+
+	let file = omp_chat(app, pane);
+	assert!(composer::insert(app, "old!"));
+	wakes(app, client, pane);
+	assert!(composer::key(app, &KeyPress::new(Key::Left, Modifiers::default())));
+	assert!(composer::insert(app, " word"));
+	frame_at(app, 16.66);
+	check_editor(app, pane, "old word!", 8);
+	install_wake_editor(app, pane, &file, "old!", true)
+}
+
+fn install_wake_editor(
+	app: &mut Tern,
+	pane: u64,
+	file: &str,
+	saved: &str,
+	ready: bool,
+) -> flume::Receiver<Vec<u8>> {
+	app.stage.reclaim_terms(&mut app.session);
+	let mut live = surface_screen();
+	live.seed_surfaces(2, &[]);
+	open_replacement_chat(&mut live, file);
+	let props =
+		serde_json::json!({"text":saved,"cursor":saved.encode_utf16().count(),"sendable":ready});
+	let frame = serde_json::json!({"sf":"s1","s":3,"ops":[["set","ed",props]]});
+	live.feed(format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+	let (term, rx) = capture_terminal(live);
+	let p = app.session.pane_mut(pane).unwrap();
+	assert_ne!(p.term.as_ref().unwrap().screen().owning_anchor(), term.screen().owning_anchor());
+	p.install_mirror(term);
+	p.waking = false;
+	p.hibernated = false;
+	p.hibernate_meta = None;
+	app.session.poll();
+	app.render();
+	rx
+}
+
+#[track_caller]
+fn check_editor(app: &Tern, pane: u64, text: &str, cursor: usize) {
+	let el = app.ui.query_all(".tv-dock .sf-ed-text").unwrap()[0];
+	assert_eq!(app.ui.text_content(el), text);
+	let term = app.session.pane(pane).unwrap().term.as_ref().unwrap();
+	let view = app.stage.surfaces(pane).unwrap().editing(term).unwrap();
+	let draft = view.local_draft(&app.ui).unwrap();
+	assert_eq!((draft.text.as_str(), draft.cursor), (text, cursor));
+}
+
+#[test]
+fn wake_keeps_the_draft_and_caret_until_echo_even_when_typing_on() {
+	let Asleep { mut app, pane, client, .. } = asleep();
+	let rx = wake_with_edit(&mut app, pane, &client);
+	for t in [33.0, 50.0, 100.0] {
+		frame_at(&mut app, t);
+		check_editor(&app, pane, "old word!", 8);
+	}
+	focus_grid(&mut app);
+	app.stage.lend_terms(&mut app.session);
+	app.ui.handle_input(InputEvent::Text(String::from("s")));
+	app.stage.reclaim_terms(&mut app.session);
+	deliver(&mut app);
+	frame_at(&mut app, 116.0);
+	check_editor(&app, pane, "old words!", 9);
+	for (n, text, cursor) in [(4, "old word!", 8), (5, "old words!", 9)] {
+		let frame =
+			serde_json::json!({"sf":"s1","s":n,"ops":[["set","ed",{"text":text,"cursor":cursor}]]});
+		feed(&mut app, pane, format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		app.render();
+		frame_at(&mut app, 120.0 + f64::from(n) * 16.0);
+		check_editor(&app, pane, "old words!", 9);
+	}
+	let bytes = rx.drain().flatten().collect::<Vec<_>>();
+	let events = captured_events(&bytes);
+	let edits = events
+		.iter()
+		.filter(|e| e["ev"] == "edit")
+		.collect::<Vec<_>>();
+	assert_eq!(edits.len(), 1);
+	assert_eq!(edits[0]["len"], 4);
+	assert_eq!(edits[0]["text"], "old word!");
+	assert_eq!(edits[0]["cursor"], 8);
+}
+
+#[test]
+fn wake_yields_to_the_program_if_it_rejects_the_draft() {
+	let Asleep { mut app, pane, client, .. } = asleep();
+	let _rx = wake_with_edit(&mut app, pane, &client);
+	frame_at(&mut app, 33.0);
+	check_editor(&app, pane, "old word!", 8);
+	feed(&mut app, pane, b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":4,\"ops\":[[\"set\",\"ed\",{\"text\":\"other\",\"cursor\":2}]]}\x1b\\");
+	app.render();
+	frame_at(&mut app, 50.0);
+	check_editor(&app, pane, "other", 2);
+}
+
+#[test]
+fn wake_yields_when_the_program_leaves_the_old_draft_unchanged() {
+	let Asleep { mut app, pane, client, .. } = asleep();
+	let _rx = wake_with_edit(&mut app, pane, &client);
+	frame_at(&mut app, 33.0);
+	check_editor(&app, pane, "old word!", 8);
+	feed(
+		&mut app,
+		pane,
+		b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":4,\"ops\":[[\"set\",\"ed\",{\"text\":\"old!\"}]]}\x1b\\",
+	);
+	app.render();
+	frame_at(&mut app, 50.0);
+	frame_at(&mut app, 6000.0);
+	check_editor(&app, pane, "old!", 4);
+}
+
+#[test]
+fn wake_draws_the_draft_before_the_composer_accepts_input() {
+	use super::super::composer;
+	let Asleep { mut app, pane, client, .. } = asleep();
+	let file = omp_chat(&mut app, pane);
+	assert!(composer::insert(&mut app, "not yet!"));
+	assert!(composer::key(&mut app, &KeyPress::new(Key::Left, Modifiers::default())));
+	wakes(&mut app, &client, pane);
+	let rx = install_wake_editor(&mut app, pane, &file, "", false);
+	frame_at(&mut app, 33.0);
+	check_editor(&app, pane, "not yet!", 7);
+	focus_grid(&mut app);
+	app.stage.lend_terms(&mut app.session);
+	app.ui.handle_input(InputEvent::Text(String::from("é")));
+	app.stage.reclaim_terms(&mut app.session);
+	deliver(&mut app);
+	frame_at(&mut app, 50.0);
+	check_editor(&app, pane, "not yeté!", 9);
+	app.session.paste_into(pane, "more", Vec::new());
+	for t in [66.0, 75.0] {
+		frame_at(&mut app, t);
+		assert!(app.session.pane(pane).unwrap().handing_over());
+		check_editor(&app, pane, "not yetémore!", 13);
+	}
+	let events = captured_events(&rx.drain().flatten().collect::<Vec<_>>());
+	assert!(!events.iter().any(|e| e["ev"] == "edit"));
+	feed(&mut app, pane, b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":4,\"ops\":[[\"set\",\"ed\",{\"text\":\"old\",\"sendable\":true}]]}\x1b\\");
+	app.session.poll();
+	app.render();
+	frame_at(&mut app, 100.0);
+	check_editor(&app, pane, "not yetémore!", 13);
+	let bytes = rx.drain().flatten().collect::<Vec<_>>();
+	let events = captured_events(&bytes);
+	let edits: Vec<_> = events.iter().filter(|e| e["ev"] == "edit").collect();
+	assert_eq!(edits.len(), 1);
+	assert_eq!(edits[0]["len"], 3);
+	assert_eq!(edits[0]["text"], "not yet!");
+	let wire = std::str::from_utf8(&bytes).unwrap();
+	assert!(wire.find("not yet!").unwrap() < wire.find('é').unwrap());
+	assert!(wire.find('é').unwrap() < wire.find("more").unwrap());
+	// The program can acknowledge the replacement and each subsequent
+	// write separately. None of those frames should undo the paste.
+	for (n, text, cursor) in [(5, "not yet!", 7), (6, "not yeté!", 8), (7, "not yetémore!", 12)] {
+		let frame =
+			serde_json::json!({"sf":"s1","s":n,"ops":[["set","ed",{"text":text,"cursor":cursor}]]});
+		feed(&mut app, pane, format!("\x1b_tsp;f;{frame}\x1b\\").as_bytes());
+		app.render();
+		frame_at(&mut app, 100.0 + f64::from(n) * 16.0);
+		check_editor(&app, pane, "not yetémore!", 13);
+	}
+}
+
+fn wake_after_send(input: crate::session::WakeInput) {
+	use super::super::composer;
+	let Asleep { mut app, pane, client, .. } = asleep();
+	let file = omp_chat(&mut app, pane);
+	assert!(composer::insert(&mut app, "already sent"));
+	wakes(&mut app, &client, pane);
+	app.session.pane_mut(pane).unwrap().wake_queue().push(input);
+	let _rx = install_wake_editor(&mut app, pane, &file, "", true);
+	frame_at(&mut app, 33.0);
+	let term = app.session.pane(pane).unwrap().term.as_ref().unwrap();
+	let view = app
+		.stage
+		.surfaces_only_mut(pane)
+		.unwrap()
+		.editing_mut(term)
+		.unwrap();
+	view.set_offline(true, app.ui.now);
+	assert!(!view.unsent(), "a lost link must not re-arm the sent prompt");
+	check_editor(&app, pane, "", 0);
+}
+
+#[test]
+fn wake_does_not_restore_a_draft_followed_by_move_or_rich_paste() {
+	wake_after_send(crate::session::WakeInput::Move("next".to_owned()));
+	wake_after_send(crate::session::WakeInput::Paste("more".to_owned(), vec![(
+		"image/png".into(),
+		vec![1],
+	)]));
+}
+
+#[test]
+fn wake_does_not_restore_a_draft_followed_by_send() {
+	wake_after_send(crate::session::WakeInput::Action(serde_json::json!({
+		"ev":"action","id":"composer","act":"send"
+	})));
+}
+
+#[test]
+fn wake_does_not_restore_a_draft_followed_by_forwarded_return() {
+	wake_after_send(crate::session::WakeInput::Bytes(b"\r".to_vec()));
+}
+
+#[test]
+fn wake_keeps_the_editor_empty_after_return_over_a_saved_draft() {
+	use super::super::composer;
+	let Asleep { mut app, pane, client, .. } = asleep();
+	let file = omp_chat(&mut app, pane);
+	assert!(composer::insert(&mut app, "old! now sent"));
+	assert!(composer::key(&mut app, &KeyPress::new(Key::Enter, Modifiers::default())));
+	wakes(&mut app, &client, pane);
+	let rx = install_wake_editor(&mut app, pane, &file, "old!", true);
+	frame_at(&mut app, 33.0);
+	check_editor(&app, pane, "", 0);
+	rx.drain().for_each(drop);
+	let term = app.session.pane(pane).unwrap().term.as_ref().unwrap();
+	let view = app
+		.stage
+		.surfaces_only_mut(pane)
+		.unwrap()
+		.editing_mut(term)
+		.unwrap();
+	view.set_offline(true, app.ui.now);
+	view.set_offline(false, app.ui.now);
+	app.render();
+	frame_at(&mut app, 50.0);
+	let events = captured_events(&rx.drain().flatten().collect::<Vec<_>>());
+	assert!(!events.iter().any(|e| e["ev"] == "edit"), "reconnect erased the draft: {events:?}");
+}
+
+#[test]
+fn wake_drops_the_prediction_on_undo_before_echo() {
+	let Asleep { mut app, pane, client, .. } = asleep();
+	let _rx = wake_with_edit(&mut app, pane, &client);
+	frame_at(&mut app, 33.0);
+	assert!(super::super::composer::run(&mut app, stencil_ui::EditCommand::Undo));
+	frame_at(&mut app, 50.0);
+	check_editor(&app, pane, "old!", 4);
+}
+
+#[test]
+fn wake_preserves_a_multiline_draft_and_non_ascii_caret() {
+	use super::super::composer;
+	let Asleep { mut app, pane, client, .. } = asleep();
+	let file = omp_chat(&mut app, pane);
+	let text = "一\n𐐀é!";
+	assert!(composer::insert(&mut app, text));
+	assert!(composer::key(&mut app, &KeyPress::new(Key::Left, Modifiers::default())));
+	wakes(&mut app, &client, pane);
+	let rx = install_wake_editor(&mut app, pane, &file, "", true);
+	frame_at(&mut app, 33.0);
+	check_editor(&app, pane, text, text.len() - 1);
+	let events = captured_events(&rx.drain().flatten().collect::<Vec<_>>());
+	let edit = events.iter().find(|e| e["ev"] == "edit").unwrap();
+	assert_eq!(edit["cursor"], 5);
+	assert_eq!(edit["text"], text);
 }
 
 #[test]

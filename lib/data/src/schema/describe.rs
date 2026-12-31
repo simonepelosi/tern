@@ -1,6 +1,8 @@
 //! What a schema says about the value at a path: the subschemas that apply
 //! there, merged into an [`Info`].
 
+use std::collections::HashSet;
+
 use serde_json::Value as Json;
 
 use super::{
@@ -142,9 +144,10 @@ impl Store {
 	}
 
 	/// The values `id` allows when it lists them, through references and
-	/// branches.
-	fn collect_choices(&self, id: Id, out: &mut Vec<Json>, depth: usize) {
-		if depth > MAX_DEPTH {
+	/// branches. Those in `visited` already gave theirs: branches may share
+	/// references, and following each path would take exponential time.
+	fn collect_choices(&self, id: Id, out: &mut Vec<Json>, visited: &mut HashSet<Id>, depth: usize) {
+		if depth > MAX_DEPTH || !visited.insert(id) {
 			return;
 		}
 		let node = &self.nodes[id as usize];
@@ -155,10 +158,10 @@ impl Store {
 			}
 		}
 		if let Some(target) = node.reference.and_then(|s| self.refs[s as usize].target) {
-			self.collect_choices(target, out, depth + 1);
+			self.collect_choices(target, out, visited, depth + 1);
 		}
 		for &sub in node.any_of.iter().chain(&node.one_of) {
-			self.collect_choices(sub, out, depth + 1);
+			self.collect_choices(sub, out, visited, depth + 1);
 		}
 	}
 
@@ -166,6 +169,7 @@ impl Store {
 		let mut info = Info { open: true, ..Info::default() };
 		let mut types = 0u8;
 		let mut properties: Vec<Property> = Vec::new();
+		let mut visited = HashSet::new();
 		for &id in set {
 			let node = &self.nodes[id as usize];
 			if node.always == Some(false) {
@@ -182,7 +186,7 @@ impl Store {
 				}
 			}
 			types |= node.types;
-			self.collect_choices(id, &mut info.choices, 0);
+			self.collect_choices(id, &mut info.choices, &mut visited, 0);
 			if info.default.is_none() {
 				info.default.clone_from(&node.default);
 			}

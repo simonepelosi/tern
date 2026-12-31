@@ -311,6 +311,20 @@ function withActions(props: Record<string, Json>, handlers: Handlers): void {
    if (Object.keys(actions).length > 0) props['actions'] = actions;
 }
 
+/** Nodes the builders made all the way down: no caller holds an array that can still change them. */
+const built = new WeakSet<Node>();
+
+/** Whether the builders made `target` and everything in it, so it stays as it is between renders. */
+export function isBuilt(target: Node): boolean {
+   return built.has(target);
+}
+
+/** Records that a builder owns `target`'s arrays; one raw `new Node` inside keeps it out. */
+function own(target: Node): Node {
+   if (target.children.every(isBuilt)) built.add(target);
+   return target;
+}
+
 /** Kinds whose string and span children become `text` or `spans`. */
 const SPAN_TEXT: Readonly<Record<string, true>> = { text: true, shimmer: true, seg: true };
 
@@ -348,7 +362,7 @@ function containerChildren(parts: readonly Part[]): Node[] {
    const out: Node[] = [];
    let run: (string | Span)[] = [];
    const end = (): void => {
-      if (run.length > 0) out.push(new Node('text', textProps(run)));
+      if (run.length > 0) out.push(own(new Node('text', textProps(run))));
       run = [];
    };
    for (const part of parts) {
@@ -387,10 +401,11 @@ export function createNode(
             SLOTS[kind]?.includes(key)
          ) {
             if (value instanceof Span) {
-               slotted.push(new Node('text', { spans: [toJson(value) ?? null], key }));
+               slotted.push(own(new Node('text', { spans: [toJson(value) ?? null], key })));
             } else {
                const { kind: k, props: p, children: c, handlers: h, slots: s } = value;
-               slotted.push(new Node(k, { ...p, key }, c, h, s));
+               const keyed = new Node(k, { ...p, key }, c, h, s);
+               slotted.push(isBuilt(value) ? own(keyed) : keyed);
             }
             continue;
          }
@@ -415,7 +430,7 @@ export function createNode(
          if (part instanceof Span) throw new TypeError('el takes no spans; use html.span');
          if (typeof part === 'string') {
             if (nodes.length === 0) text += part;
-            else nodes.push(new Node('el', { tag: 'span', text: part }));
+            else nodes.push(own(new Node('el', { tag: 'span', text: part })));
          } else {
             nodes.push(part);
          }
@@ -428,7 +443,7 @@ export function createNode(
    if (any) withActions(props, handlers);
    if (handlers.onInput && props['input'] === undefined) props['input'] = true;
    const slots = slotted.map(child => String(child.props['key']));
-   return new Node(kind, props, [...nodes, ...slotted], any ? handlers : undefined, slots);
+   return own(new Node(kind, props, [...nodes, ...slotted], any ? handlers : undefined, slots));
 }
 
 /** A short description of a part for errors. */
@@ -452,13 +467,14 @@ export function withKey(target: Node, key: string | number | undefined): Node {
    if (key === undefined || target.props['key'] !== undefined) return target;
    if (target instanceof FragmentNode)
       return new FragmentNode(target.parts, { ...target.props, key });
-   return new Node(
+   const keyed = new Node(
       target.kind,
       { ...target.props, key },
       target.children,
       target.handlers,
       target.slots
    );
+   return isBuilt(target) ? own(keyed) : keyed;
 }
 
 /** Converts a JSON node without ids (`{k, p?, c?}`) into a node. */

@@ -597,23 +597,60 @@ fn extend_unit(
 	}
 }
 
+/// Invalidate the old highlights while the endpoints are still reachable
+/// in their old order. A move keeps the anchor and focus, not their order.
+pub fn selection_unlinking(doc: &mut Document, root: NodeId) {
+	let Some((start, end)) = doc.input.ordered else {
+		return;
+	};
+	if contains_end(doc, root, start, end) {
+		doc.input.ordered = None;
+		doc.visibility.dirty = true;
+		repaint(doc, (start, end));
+	}
+}
+
+fn contains_end(doc: &Document, root: NodeId, a: TextPos, b: TextPos) -> bool {
+	[a, b]
+		.iter()
+		.any(|at| doc.inclusive_ancestors(at.node).any(|n| n == root))
+}
+
+/// The subtree was inserted, or explicitly detached (`root` has no parent),
+/// which clears the selection. After an insert, wait until both ends are
+/// attached again: the other may still be lifted, or the new parent not
+/// attached yet.
+pub(super) fn relinked(doc: &mut Document, root: NodeId) {
+	if doc.input.ordered.is_some() {
+		return;
+	}
+	let Some(selection) = doc.input.selection else {
+		return;
+	};
+	if !contains_end(doc, root, selection.anchor, selection.focus) {
+		return;
+	}
+	if doc.parent(root).is_none() {
+		if matches!(doc.input.drag, Some(Drag::Text { .. })) {
+			doc.input.drag = None;
+		}
+		set_selection(doc, None);
+	} else if doc.is_attached(selection.anchor.node) && doc.is_attached(selection.focus.node) {
+		set_selection(doc, Some(selection));
+	}
+}
+
 /// Replaces the document selection (releasing a painted one) and repaints
 /// what changed. An end in a removed text node (a drag whose start was
 /// re-rendered away) selects nothing.
 pub fn set_selection(doc: &mut Document, selection: Option<Selection>) {
 	let selection = selection.filter(|s| s.anchor.is_current(doc) && s.focus.is_current(doc));
-	if doc.input.selection == selection {
+	if doc.input.selection == selection && (selection.is_none() || doc.input.ordered.is_some()) {
 		return;
 	}
 	let old = doc.input.ordered;
 	doc.input.selection = selection;
-	doc.input.ordered = selection.map(|s| {
-		if cmp_pos(doc, s.focus, s.anchor) == Ordering::Less {
-			(s.focus, s.anchor)
-		} else {
-			(s.anchor, s.focus)
-		}
-	});
+	doc.input.ordered = selection.map(|s| ordered(doc, s.anchor, s.focus));
 	// What a selection holds stays laid out and mounted
 	// (`crate::visibility`, `crate::items`): the next check judges again.
 	let ranged = |r: Option<(TextPos, TextPos)>| r.is_some_and(|(a, b)| a != b);

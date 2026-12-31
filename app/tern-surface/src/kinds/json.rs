@@ -25,6 +25,7 @@
 //! [`ITEMS`] items at most; the rest of a container shows as `… N more`.
 
 use serde_json::{Value, json};
+use stencil_i18n::tr;
 
 /// Characters a container's one-line form may take to show whole on its row.
 const INLINE: usize = 60;
@@ -213,12 +214,12 @@ impl Builder {
 			Value::String(s) if s.contains('\n') => {
 				let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end_matches('\r')).collect();
 				label.push((format!("\"{}…\"", clip(lines[0], LINE)), STRING));
-				label.push((format!(" {} lines", lines.len()), NOTE));
+				label.push((tr!("json.lines", count = lines.len()), NOTE));
 				let mut children = Vec::with_capacity(lines.len());
 				for (i, line) in lines.iter().enumerate() {
 					if self.budget == 0 {
 						children.push(leaf(&format!("{id}~3"), vec![(
-							format!("… {} more lines", lines.len() - i),
+							tr!("json.more_lines", count = lines.len() - i),
 							NOTE,
 						)]));
 						break;

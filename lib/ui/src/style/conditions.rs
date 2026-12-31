@@ -6,7 +6,7 @@ use std::{
 };
 
 use smallvec::SmallVec;
-use stencil_hash::HashMap;
+use stencil_hash::{HashMap, HashSet};
 
 use super::{
 	Styles,
@@ -613,20 +613,6 @@ enum Condition {
 	Container(Rc<ContainerQuery>),
 }
 
-/// Both flags are unions over individual compounds and their incoming
-/// links, so joining a boundary to a subject adds no further tests. `roots`
-/// are those of the rule's `@scope`, if any.
-fn compile_selector(
-	styles: &mut Styles,
-	source: &Selector,
-	roots: &[CompiledSelector],
-) -> CompiledSelector {
-	let selector = CompiledSelector::new(source, roots, &mut styles.deps);
-	styles.uses_position = styles.uses_position || selector.uses_position();
-	styles.uses_siblings = styles.uses_siblings || selector.uses_siblings();
-	selector
-}
-
 fn host_boundary(styles: &mut Styles) -> CompiledSelector {
 	static HOST: Selector = Selector {
 		parts:          css::CssList::Static(&[(Combinator::Descendant, Compound {
@@ -644,7 +630,64 @@ fn host_boundary(styles: &mut Styles) -> CompiledSelector {
 		specificity:    0,
 		pseudo_element: None,
 	};
-	CompiledSelector::new(&HOST, &[], &mut styles.deps)
+	let host = CompiledSelector::new(&HOST);
+	record_selector(styles, &host, &[]);
+	host
+}
+
+/// Both flags are unions over individual compounds and their incoming
+/// links, so joining a boundary to a subject adds no further tests. `roots`
+/// are those of the rule's `@scope`, if any.
+fn record_selector(styles: &mut Styles, selector: &CompiledSelector, roots: &[CompiledSelector]) {
+	selector.record_deps(roots, &mut styles.deps);
+	styles.uses_position = styles.uses_position || selector.uses_position();
+	styles.uses_siblings = styles.uses_siblings || selector.uses_siblings();
+}
+
+/// Records a compiled rule's invalidation dependencies and boundary links into
+/// `styles`. Shared by initial sheet registration ([`Groups::compile`]) and
+/// post-removal rebuild ([`Styles::ensure_deps`]).
+pub(super) fn record_rule_deps(
+	styles: &mut Styles,
+	selectors: &[CompiledSelector],
+	conditions: Option<&Rc<Conditions>>,
+	host: &mut Option<CompiledSelector>,
+	seen_groups: &mut HashSet<usize>,
+) {
+	if let Some(group) = conditions
+		&& seen_groups.insert(Rc::as_ptr(group).addr())
+	{
+		for condition in &group.chain {
+			match condition {
+				Condition::Container(_) => styles.uses_containers = true,
+				Condition::Scope { roots, limits, .. } => {
+					for selector in roots.iter().chain(limits) {
+						record_selector(styles, selector, &[]);
+					}
+				},
+			}
+		}
+	}
+	let roots = conditions.map_or_default(|group| group.scope_roots());
+	for selector in selectors {
+		record_selector(styles, selector, roots);
+	}
+	// Even a document rule without conditions can cross a host via ::part.
+	if conditions.is_some_and(|group| group.component.is_some())
+		|| selectors.iter().any(CompiledSelector::uses_part)
+	{
+		let host = host.get_or_insert_with(|| host_boundary(styles));
+		boundary(styles, host, selectors);
+	}
+	if let Some(group) = conditions {
+		for condition in &group.chain {
+			if let Condition::Scope { roots, limits, .. } = condition {
+				for root in roots.iter().chain(limits) {
+					boundary(styles, root, selectors);
+				}
+			}
+		}
+	}
 }
 
 fn boundary(styles: &mut Styles, root: &CompiledSelector, subjects: &[CompiledSelector]) {
@@ -670,13 +713,14 @@ type Group = (css::CssList<css::RuleCondition>, Rc<Conditions>);
 /// Temporary interner for one sheet, whose rules all have the same binding.
 #[derive(Default)]
 pub(super) struct Groups {
-	by_hash: HashMap<u64, SmallVec<[Group; 1]>>,
-	host:    Option<CompiledSelector>,
+	by_hash:  HashMap<u64, SmallVec<[Group; 1]>>,
+	host:     Option<CompiledSelector>,
+	recorded: HashSet<usize>,
 }
 
 impl Groups {
-	/// Compile each chain once, but file its boundary dependencies for
-	/// every rule, including those reusing an interned chain.
+	/// Compile each chain once, then file its dependencies and boundary links
+	/// through [`record_rule_deps`].
 	pub(super) fn compile(
 		&mut self,
 		styles: &mut Styles,
@@ -684,36 +728,15 @@ impl Groups {
 		component: Option<&'static str>,
 		source: &[Selector],
 	) -> (Box<[CompiledSelector]>, Option<Rc<Conditions>>) {
-		let group = self.intern(styles, conditions, component);
-		let roots = group.as_deref().map_or_default(Conditions::scope_roots);
-		let subjects: Box<[_]> = source
-			.iter()
-			.map(|s| compile_selector(styles, s, roots))
-			.collect();
-		// Even a document rule without conditions can cross a host via ::part.
-		if component.is_some()
-			|| source
-				.iter()
-				.any(|s| s.parts.iter().any(|(link, _)| *link == Combinator::Part))
-		{
-			let host = self.host.get_or_insert_with(|| host_boundary(styles));
-			boundary(styles, host, &subjects);
-		}
-		if let Some(group) = &group {
-			for condition in &group.chain {
-				if let Condition::Scope { roots, limits, .. } = condition {
-					for root in roots.iter().chain(limits) {
-						boundary(styles, root, &subjects);
-					}
-				}
-			}
-		}
+		let group = self.intern(&mut styles.index.scopes, conditions, component);
+		let subjects: Box<[_]> = source.iter().map(CompiledSelector::new).collect();
+		record_rule_deps(styles, &subjects, group.as_ref(), &mut self.host, &mut self.recorded);
 		(subjects, group)
 	}
 
 	fn intern(
 		&mut self,
-		styles: &mut Styles,
+		scopes: &mut ScopeRegistry,
 		conditions: css::CssList<css::RuleCondition>,
 		component: Option<&'static str>,
 	) -> Option<Rc<Conditions>> {
@@ -732,11 +755,11 @@ impl Groups {
 		let bucket = self.by_hash.entry(hash.finish()).or_default();
 		if let Some((_, group)) = bucket.iter().find(|(source, _)| *source == conditions) {
 			for &id in &group.ids {
-				styles.index.scopes.retain(id);
+				scopes.retain(id);
 			}
 			return Some(Rc::clone(group));
 		}
-		let group = Rc::new(Conditions::compile(styles, &conditions, component));
+		let group = Rc::new(Conditions::compile(scopes, &conditions, component));
 		bucket.push((conditions, Rc::clone(&group)));
 		Some(group)
 	}
@@ -744,43 +767,37 @@ impl Groups {
 
 impl Conditions {
 	fn compile(
-		styles: &mut Styles,
+		scopes: &mut ScopeRegistry,
 		conditions: &[css::RuleCondition],
 		component: Option<&'static str>,
 	) -> Self {
 		let mut mask = ScopeMask::EMPTY;
 		let mut ids = SmallVec::new();
 		if let Some(component) = component {
-			let id = styles.index.scopes.acquire_component(component);
+			let id = scopes.acquire_component(component);
 			mask.insert(id);
 			ids.push(id);
 		}
 		let chain = conditions
 			.iter()
 			.map(|condition| match condition {
-				css::RuleCondition::Container(q) => {
-					styles.uses_containers = true;
-					Condition::Container(Rc::new(q.clone()))
-				},
+				css::RuleCondition::Container(q) => Condition::Container(Rc::new(q.clone())),
 				css::RuleCondition::Scope { roots, limits } => {
 					let shared = !limits.iter().any(|s| needs_context(s, false));
 					let limit_id = if shared && !limits.is_empty() {
-						styles.index.scopes.intern_limits(limits)
+						scopes.intern_limits(limits)
 					} else {
 						0
 					};
-					let mut compile = |s: &Selector| compile_selector(styles, s, &[]);
-					let compiled: Rc<[CompiledSelector]> = roots.iter().map(&mut compile).collect();
-					let limits = limits.iter().map(compile).collect();
+					let compiled: Rc<[CompiledSelector]> =
+						roots.iter().map(CompiledSelector::new).collect();
+					let limits = limits.iter().map(CompiledSelector::new).collect();
 					// The registry matches roots without a host or enclosing scope.
 					// A negative contextual test could otherwise prune a valid rule.
 					let id = (!roots.is_empty()
 						&& !roots.iter().any(|s| needs_context(s, component.is_some())))
 					.then(|| {
-						let id = styles
-							.index
-							.scopes
-							.acquire_roots(roots.as_slice().into(), &compiled);
+						let id = scopes.acquire_roots(roots.as_slice().into(), &compiled);
 						mask.insert(id);
 						ids.push(id);
 						id
@@ -790,6 +807,16 @@ impl Conditions {
 			})
 			.collect();
 		Self { component, chain, mask, ids }
+	}
+
+	/// Whether any `@scope` root or limit selector in this chain uses `:has()`.
+	pub(super) fn uses_has(&self) -> bool {
+		self.chain.iter().any(|condition| match condition {
+			Condition::Scope { roots, limits, .. } => {
+				roots.iter().chain(limits).any(CompiledSelector::uses_has)
+			},
+			Condition::Container(_) => false,
+		})
 	}
 
 	/// An implicit scope inherits its enclosing root. A container query
@@ -1052,6 +1079,21 @@ impl QueryTest {
 	}
 }
 
+/// Answer changes a container gets each time a flush settles. Even, so one
+/// whose size follows its own answer ends on the answer it began with
+/// instead of alternating between frames.
+const MAX_FLIPS: u32 = 4;
+
+/// How often each container's answers changed while a flush settles them
+/// ([`Document::invalidate_container_sizes`]).
+///
+/// `inline-size` containment leaves the block size to the content, and the
+/// inline size can follow it: a taller item takes a new line of a wrapping
+/// column and narrows both. Such a query has no answer that agrees with its
+/// layout, so its changes are counted and it is held at [`MAX_FLIPS`].
+#[derive(Default)]
+pub(crate) struct QueryFlips(HashMap<NodeId, u32>);
+
 /// Only containers observed by matching rule candidates, and only the
 /// breakpoints those candidates tested. An ordinary layout needs no scan.
 #[derive(Debug, Default)]
@@ -1118,8 +1160,9 @@ impl Document {
 	/// After layout, schedule a descendant re-match for observed breakpoints
 	/// whose truth changed. The query never observes the subject's own size.
 	/// A container that lost its box keeps its answers ([`answers_queries`]);
-	/// getting one again reports its geometry as changed.
-	pub(crate) fn invalidate_container_sizes(&mut self) -> bool {
+	/// getting one again reports its geometry as changed. One at its limit in
+	/// `flips` keeps them too, so repeated calls with the same `flips` end.
+	pub(crate) fn invalidate_container_sizes(&mut self, flips: &mut QueryFlips) -> bool {
 		let queue = &mut self.styles.container_sizes.get_mut().changed;
 		if queue.is_empty() {
 			return false;
@@ -1127,7 +1170,8 @@ impl Document {
 		let mut changed = std::mem::take(queue);
 		let mut dirty = false;
 		while let Some(id) = changed.pop() {
-			let boxed = self.nodes[id].layout.has_box;
+			let answers = self.nodes[id].layout.has_box
+				&& flips.0.get(&id).is_none_or(|&count| count < MAX_FLIPS);
 			let mut flipped = false;
 			{
 				let mut sizes = self.styles.container_sizes.borrow_mut();
@@ -1139,7 +1183,7 @@ impl Document {
 					if !eligible(self, id, &test.query) {
 						return false;
 					}
-					flipped |= boxed && test.update(self, id);
+					flipped |= answers && test.update(self, id);
 					true
 				});
 				if watch.tests.is_empty() {
@@ -1147,6 +1191,7 @@ impl Document {
 				}
 			}
 			if flipped {
+				*flips.0.entry(id).or_default() += 1;
 				self.nodes[id].style.cache.rematch_below = true;
 				self.mark_own_style(id);
 				dirty = true;

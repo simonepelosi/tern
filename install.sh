@@ -447,7 +447,7 @@ install_macos() {
     running=""
     aside=""
     if path_exists "$app"; then
-        if pgrep -f "$app/Contents/" >/dev/null 2>&1; then
+        if pgrep -x tern >/dev/null 2>&1 || pgrep -f "$app/Contents/" >/dev/null 2>&1; then
             running=1
         fi
         aside="$dest/.Tern.app.old-$(date +%s)"
@@ -642,7 +642,7 @@ uninstall_macos() {
             echo "$app is not Tern ($BUNDLE_ID); left it"
             continue
         fi
-        if pgrep -f "$app/Contents/" >/dev/null 2>&1; then
+        if pgrep -x tern >/dev/null 2>&1 || pgrep -f "$app/Contents/" >/dev/null 2>&1; then
             echo "Tern is still running from $app; quit it (and its session daemon) to free its files."
         fi
         remove_path "$app" || fail "Couldn't remove $app"

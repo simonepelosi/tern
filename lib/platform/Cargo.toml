@@ -9,6 +9,8 @@ license.workspace = true
 
 [features]
 default = []
+# An unattached Windows host for the window driver's tests.
+testing = []
 # Observe and expose the system Reduce Transparency preference.
 reduce-transparency = []
 # Native web views (`Host::create_webview`, `Event::WebView`). `serde_json` is

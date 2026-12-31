@@ -5,12 +5,12 @@
 //! opens just ends (exit code 101; a panic in a window procedure cannot
 //! unwind and aborts the process instead). [`install`] makes every panic of
 //! the process append an entry to `crash.log` in the state directory
-//! (`%LOCALAPPDATA%\Tern`), with the build, the thread, the message and a
-//! backtrace with the executable's base address ([`stencil_trace::image_base`]:
-//! a shipped build is stripped and shows addresses only, which its symbols
-//! resolve, `tools/build/package-tern.sh`). A window launch also says so in a
-//! message box when it is the main thread that panicked, which no panic
-//! survives.
+//! (`%LOCALAPPDATA%\Tern`, or `$TERN_CONFIG_DIR` when set), with the build, the
+//! thread, the message and a backtrace with the executable's base address
+//! ([`stencil_trace::image_base`]: a shipped build is stripped and shows
+//! addresses only, which its symbols resolve, `tools/build/package-tern.sh`).
+//! A window launch also says so in a message box when it is the main thread
+//! that panicked, which no panic survives.
 
 use std::{
 	backtrace::Backtrace,
@@ -19,8 +19,6 @@ use std::{
 	panic::PanicHookInfo,
 	path::{Path, PathBuf},
 };
-
-use stencil_os::user::Env;
 
 /// The log's name in the state directory.
 const FILE: &str = "crash.log";
@@ -31,7 +29,7 @@ const CAP: u64 = 512 << 10;
 
 /// Where [`install`]'s entries go (`None` without a state directory).
 pub fn path() -> Option<PathBuf> {
-	Env::current().state_dir("Tern").map(|dir| dir.join(FILE))
+	crate::daemon::state_dir().map(|dir| dir.join(FILE))
 }
 
 /// Makes every panic of this process append an entry to [`path`].

@@ -497,6 +497,36 @@
 		}
 	}
 
+	/* ---------- a confirmation (phone_sheet.rs `Spec::confirm`): the question wraps whole and
+	   scrolls with its details over the answers, which keep the rows' full width in the foot */
+	.ps-sheet.ps-confirm {
+		overflow-wrap: anywhere;
+		.ps-titles {
+			gap: 6px;
+			padding: 0 calc(var(--ps-card-in) + 12px) 8px;
+		}
+		.ps-title,
+		.ps-sub {
+			overflow: visible;
+			white-space: normal;
+		}
+		.ps-foot {
+			padding: 12px 0 var(--ps-foot-pad);
+			> .ps-group {
+				flex: 1;
+				min-width: 0;
+			}
+		}
+		/* the foot's own fade is the gap over the answers */
+		.ps-body {
+			--ps-body-pad: var(--ps-foot-height);
+		}
+		/* floating, it shows its whole page: nothing scrolls under the foot */
+		&.ps-mid .ps-foot {
+			background: none;
+		}
+	}
+
 	/* ---------- the pane & tab sheet (phone_actions.rs) */
 	/* its sections stack 12px apart from the header down, the agent's groups
 	   (phone_agent.rs, an omp chat's) included when they lead or follow

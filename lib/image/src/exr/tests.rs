@@ -507,15 +507,16 @@ fn compress_payload(
 	}
 }
 
-/// Builds a single-part scanline `OpenEXR` file.
-/// `sample_fn(channel_index, x, y)` writes the raw little-endian sample bytes.
+/// Builds a single-part scanline `OpenEXR` file and counts chunks stored
+/// compressed. `sample_fn(channel_index, x, y)` writes the raw little-endian
+/// sample bytes.
 fn build_scanline_exr(
 	data_win: (i32, i32, i32, i32),
 	disp_win: (i32, i32, i32, i32),
 	comp: u8,
 	channels: &[(&str, i32, i32, i32)],
 	mut sample_fn: impl FnMut(usize, i32, i32, &mut Vec<u8>),
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, usize) {
 	let mut out = Vec::new();
 	out.extend_from_slice(&MAGIC);
 	out.extend_from_slice(&2u32.to_le_bytes());
@@ -547,7 +548,7 @@ fn build_scanline_exr(
 	let table_start = out.len();
 	out.resize(table_start + num_chunks * 8, 0);
 
-	let mut any_compressed = false;
+	let mut compressed_chunks = 0;
 	for chunk_idx in 0..num_chunks {
 		let y = data_win.1 + (chunk_idx * lines_per_block) as i32;
 		let chunk_lines = lines_per_block.min((data_win.3 - y + 1) as usize);
@@ -558,6 +559,9 @@ fn build_scanline_exr(
 			let ny = (0..chunk_lines)
 				.filter(|&dy| (i64::from(y) + dy as i64).rem_euclid(i64::from(ys)) == 0)
 				.count();
+			if nx == 0 || ny == 0 {
+				continue;
+			}
 			plans.push(piz::ChannelPlan {
 				nx,
 				ny,
@@ -580,7 +584,7 @@ fn build_scanline_exr(
 		}
 		let payload = compress_payload(comp, &raw, &plans, y, chunk_lines);
 		if payload.len() < raw.len() {
-			any_compressed = true;
+			compressed_chunks += 1;
 		}
 		let offset = out.len() as u64;
 		out[table_start + chunk_idx * 8..table_start + (chunk_idx + 1) * 8]
@@ -589,7 +593,7 @@ fn build_scanline_exr(
 		out.extend_from_slice(&(payload.len() as i32).to_le_bytes());
 		out.extend_from_slice(&payload);
 	}
-	(out, any_compressed)
+	(out, compressed_chunks)
 }
 
 /// Builds a single-part tiled `OpenEXR` file (`ONE_LEVEL` or `MIPMAP_LEVELS`).
@@ -704,7 +708,7 @@ fn scanline_compressions_none_rle_zips_zip_piz() {
 
 	let mut reference = None;
 	for comp in [0u8, 1, 2, 3, 4] {
-		let (bytes, shrunk) = build_scanline_exr(
+		let (bytes, compressed_chunks) = build_scanline_exr(
 			(0, 0, w - 1, h - 1),
 			(0, 0, w - 1, h - 1),
 			comp,
@@ -720,7 +724,10 @@ fn scanline_compressions_none_rle_zips_zip_piz() {
 			},
 		);
 		if comp != 0 {
-			assert!(shrunk, "compression {comp} should exercise decompressor, not raw fallback");
+			assert!(
+				compressed_chunks > 0,
+				"compression {comp} should exercise decompressor, not raw fallback"
+			);
 		}
 		assert_eq!(Format::sniff(&bytes), Some(Format::Exr));
 		let meta = read_info(&bytes).unwrap();
@@ -738,6 +745,40 @@ fn scanline_compressions_none_rle_zips_zip_piz() {
 			assert_eq!(&bitmap.pixels, expected, "compression {comp} differs from NONE");
 		} else {
 			reference = Some(bitmap.pixels);
+		}
+	}
+}
+
+#[test]
+fn piz_scanlines_preserve_channels_across_unsampled_blocks() {
+	// With 2x48 sampling, B and G have rows at y=0 and y=48, but none in the
+	// final block (y=64..95). The same pattern is representable at full
+	// resolution.
+	let window = (0, 0, 31, 95);
+	for (xs, ys) in [(2, 48), (1, 1)] {
+		let channels = [("A", 1, 1, 1), ("B", 2, xs, ys), ("G", 0, xs, ys), ("R", 2, 1, 1)];
+		let (bytes, compressed_chunks) =
+			build_scanline_exr(window, window, 4, &channels, |ci, x, y, out| match ci {
+				0 => out.extend_from_slice(&f32_to_half(0.5).to_le_bytes()),
+				1 => out.extend_from_slice(&((x / 2 % 2) as f32).to_le_bytes()),
+				2 => {
+					let green: u32 = if y < 48 { 0x4000_0000 } else { 0x8000_0000 };
+					out.extend_from_slice(&green.to_le_bytes());
+				},
+				_ => out.extend_from_slice(&((y % 2) as f32).to_le_bytes()),
+			});
+		assert_eq!(compressed_chunks, 3, "all blocks must exercise PIZ, not raw fallback");
+		let meta = read_info(&bytes).unwrap();
+		assert_eq!((meta.depth, meta.color), (32, ColorType::Rgba));
+		let bitmap = decode(Format::Exr, &bytes, Limits::NONE).unwrap();
+		assert_eq!((bitmap.width, bitmap.height), (32, 96));
+		for y in 0..96 {
+			let r = if y % 2 == 0 { 0 } else { 255 };
+			let g = if y < 48 { 137 } else { 188 };
+			for x in 0..32 {
+				let b = if x % 4 < 2 { 0 } else { 255 };
+				assert_eq!(bitmap.pixel(x, y), Rgba8([r, g, b, 128]), "{xs}x{ys} at ({x}, {y})");
+			}
 		}
 	}
 }

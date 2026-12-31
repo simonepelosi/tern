@@ -5,41 +5,50 @@
 //! Key bindings and the modifier conventions live in
 //! [`conventions`](crate::conventions).
 
-use std::{ffi::c_void, mem};
+use std::{ffi::c_void, mem, sync::LazyLock};
 
 use stencil_input::Held;
-use windows_sys::Win32::{
-	Foundation::{HWND, POINT},
-	Globalization::{CP_ACP, CP_OEMCP, CPINFO, GetCPInfo, MB_USEGLYPHCHARS, MultiByteToWideChar},
-	UI::{
-		Controls::{
-			FEEDBACK_GESTURE_PRESSANDTAP, FEEDBACK_PEN_BARRELVISUALIZATION, FEEDBACK_PEN_DOUBLETAP,
-			FEEDBACK_PEN_PRESSANDHOLD, FEEDBACK_PEN_RIGHTTAP, FEEDBACK_PEN_TAP,
-			FEEDBACK_TOUCH_CONTACTVISUALIZATION, FEEDBACK_TOUCH_DOUBLETAP,
-			FEEDBACK_TOUCH_PRESSANDHOLD, FEEDBACK_TOUCH_RIGHTTAP, FEEDBACK_TOUCH_TAP,
-			SetWindowFeedbackSetting,
+use windows_sys::{
+	Win32::{
+		Foundation::{HWND, POINT},
+		Globalization::{CP_ACP, CP_OEMCP, CPINFO, GetCPInfo, MB_USEGLYPHCHARS, MultiByteToWideChar},
+		System::{
+			LibraryLoader::{GetModuleHandleW, GetProcAddress},
+			SystemServices::MK_CONTROL,
 		},
-		Input::{
-			KeyboardAndMouse::{
-				GetKeyState, GetKeyboardLayout, GetKeyboardState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW,
-				ToUnicodeEx, VIRTUAL_KEY, VK_APPS, VK_BACK, VK_CAPITAL, VK_CLEAR, VK_CONTROL,
-				VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F20, VK_F24, VK_HELP, VK_HOME,
-				VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT,
-				VK_NUMPAD0, VK_NUMPAD9, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
-				VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+		UI::{
+			Controls::{
+				FEEDBACK_GESTURE_PRESSANDTAP, FEEDBACK_PEN_BARRELVISUALIZATION, FEEDBACK_PEN_DOUBLETAP,
+				FEEDBACK_PEN_PRESSANDHOLD, FEEDBACK_PEN_RIGHTTAP, FEEDBACK_PEN_TAP,
+				FEEDBACK_TOUCH_CONTACTVISUALIZATION, FEEDBACK_TOUCH_DOUBLETAP,
+				FEEDBACK_TOUCH_PRESSANDHOLD, FEEDBACK_TOUCH_RIGHTTAP, FEEDBACK_TOUCH_TAP,
+				SetWindowFeedbackSetting,
 			},
-			Pointer::{
-				GetPointerPenInfo, GetPointerTouchInfo, GetPointerType, POINTER_FLAG_INCONTACT,
-				POINTER_FLAG_PRIMARY, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
-				POINTER_TOUCH_INFO,
+			Input::{
+				GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE,
+				KeyboardAndMouse::{
+					GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState,
+					MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, ToUnicodeEx, VIRTUAL_KEY, VK_APPS, VK_BACK,
+					VK_CAPITAL, VK_CLEAR, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+					VK_F20, VK_F24, VK_HELP, VK_HOME, VK_INSERT, VK_LCONTROL, VK_LEFT, VK_LMENU,
+					VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMPAD0, VK_NUMPAD9, VK_PRIOR, VK_RCONTROL,
+					VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+					VK_UP,
+				},
+				Pointer::{
+					GetPointerPenInfo, GetPointerTouchInfo, GetPointerType, POINTER_FLAG_INCONTACT,
+					POINTER_FLAG_PRIMARY, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
+					POINTER_TOUCH_INFO,
+				},
 			},
-		},
-		WindowsAndMessaging::{
-			PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y,
-			PT_PEN, PT_TOUCH, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
-			TOUCH_MASK_PRESSURE,
+			WindowsAndMessaging::{
+				PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_TILT_X,
+				PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES,
+				SystemParametersInfoW, TOUCH_MASK_PRESSURE,
+			},
 		},
 	},
+	core::{BOOL, s, w},
 };
 
 use super::alt_code;
@@ -342,6 +351,73 @@ pub fn wheel_notches(wparam: usize) -> f64 {
 	f64::from((wparam >> 16) as u16 as i16) / 120.0
 }
 
+/// Whether the `WM_MOUSEWHEEL` being handled is a step of a touchpad pinch,
+/// the one `under_way` or a new one.
+pub fn is_pinch_step(wparam: usize, under_way: bool) -> bool {
+	is_pinch_notch(wparam, under_way) && from_touchpad()
+}
+
+/// Whether a `WM_MOUSEWHEEL` `wParam` is what Windows makes of a pinch step:
+/// exactly one notch, with Ctrl down. Two fingers scrolling while the user
+/// holds Ctrl turn the wheel by other amounts. Over a window without the
+/// keyboard the key can be up again by the last step: [`held`] misses it then,
+/// at times the message too, so a pinch `under_way` needs none.
+const fn is_pinch_notch(wparam: usize, under_way: bool) -> bool {
+	(under_way || wparam as u32 & MK_CONTROL != 0)
+		&& matches!((wparam >> 16) as u16 as i16, -120 | 120)
+}
+
+/// `user32!RegisterTouchpadCapableThread`, missing from `windows-sys`.
+type RegisterTouchpadCapableThread = unsafe extern "system" fn(BOOL) -> BOOL;
+
+/// `user32!RegisterTouchpadCapableThread`, where the system has it (Windows 11
+/// 24H2 and later).
+static REGISTER_TOUCHPAD_CAPABLE_THREAD: LazyLock<Option<RegisterTouchpadCapableThread>> =
+	LazyLock::new(|| {
+		// SAFETY: user32 is loaded in every windowed process; a plain export
+		// lookup.
+		let found = unsafe {
+			let module = GetModuleHandleW(w!("user32.dll"));
+			if module.is_null() {
+				None
+			} else {
+				GetProcAddress(module, s!("RegisterTouchpadCapableThread"))
+			}
+		}?;
+		// SAFETY: the export has `RegisterTouchpadCapableThread`'s documented
+		// signature; user32 stays loaded.
+		Some(unsafe {
+			mem::transmute::<unsafe extern "system" fn() -> isize, RegisterTouchpadCapableThread>(
+				found,
+			)
+		})
+	});
+
+/// Whether the mouse message being handled comes from a touchpad, which Windows
+/// calls a mouse unless the thread is registered as touchpad-capable. The
+/// thread is so only while this asks: otherwise all its windows, system dialogs
+/// included, would get touchpad gestures as `WM_POINTER*` messages.
+fn from_touchpad() -> bool {
+	let mut source = INPUT_MESSAGE_SOURCE::default();
+	// SAFETY: `source` is writable; registrations of this thread are counted,
+	// and this one is taken back.
+	unsafe {
+		let registered = REGISTER_TOUCHPAD_CAPABLE_THREAD.filter(|register| register(1) != 0);
+		GetCurrentInputMessageSource(&mut source);
+		if let Some(register) = registered {
+			register(0);
+		}
+	}
+	source.deviceType == IMDT_TOUCHPAD
+}
+
+/// Whether a Ctrl key is down now, wherever the keyboard's messages go; `false`
+/// while an elevated window has them.
+pub fn ctrl_down() -> bool {
+	// SAFETY: plain query of the keyboard's state.
+	unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 }
+}
+
 /// Client (or screen, for wheel messages) coordinates packed in `lParam`.
 pub const fn lparam_point(lparam: isize) -> (i32, i32) {
 	((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32)
@@ -492,6 +568,18 @@ mod tests {
 		assert_eq!(wheel_notches(120 << 16), 1.0);
 		assert_eq!(wheel_notches((0xff88_usize) << 16), -1.0);
 		assert_eq!(wheel_notches(60 << 16), 0.5);
+	}
+
+	#[test]
+	fn a_pinch_step_is_one_notch_with_ctrl_unlike_a_scroll_under_ctrl() {
+		let wheel = |delta: i16, keys: u32| (usize::from(delta as u16) << 16) | keys as usize;
+		assert!(is_pinch_notch(wheel(120, MK_CONTROL), false));
+		assert!(is_pinch_notch(wheel(-120, MK_CONTROL), false));
+		assert!(!is_pinch_notch(wheel(120, 0), false), "a plain notch scrolls");
+		assert!(is_pinch_notch(wheel(120, 0), true), "a last step whose Ctrl is up");
+		for scrolled in [-692, -22, 9, 132] {
+			assert!(!is_pinch_notch(wheel(scrolled, MK_CONTROL), true), "{scrolled}");
+		}
 	}
 
 	#[test]

@@ -88,8 +88,9 @@ fn rekey_settings_file(old: NodeId, new: NodeId) -> io::Result<()> {
 		return Ok(());
 	};
 	let mut settings = Settings::load_from(&dir);
+	let previous = crate::settings::Preferences::from(&settings);
 	if rekey_settings(&mut settings, old, new) {
-		settings.save_now()?;
+		settings.save_now(previous)?;
 	}
 	Ok(())
 }
@@ -146,7 +147,9 @@ mod tests {
 			private_hosts: vec![format!("me@{old}")],
 			..Settings::default()
 		};
-		settings.save_now().expect("settings");
+		settings
+			.save_now(crate::settings::Preferences::from(&Settings::default()))
+			.expect("settings");
 		let machine = |host: String| Machine {
 			provider: ProviderId::Stencil,
 			sandbox: String::from("sandbox"),

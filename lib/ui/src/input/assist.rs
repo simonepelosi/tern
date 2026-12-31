@@ -244,7 +244,7 @@ pub(super) fn context_menu(
 			.caret
 			.unwrap_or_else(|| gfx::Rect::from_origin_size(pos, gfx::Size::ZERO));
 		field_menu(doc, node, rect);
-	} else if let Some(node) = super::touch::host_frame(doc, pos) {
+	} else if let Some(node) = super::touch::host_frame(doc, target, pos) {
 		super::handles::show_menu(doc, super::handles::Owner::Host(node));
 	}
 	menu

@@ -96,11 +96,12 @@ pub fn key_resize(app: &mut Tern, dir: Dir) {
 		Dir::Down => h += if bottom { -KEY_STEP } else { KEY_STEP },
 	}
 	let aspect = aspect(app, id, p.mode);
-	// A kept aspect follows the axis that changed.
-	if let Some(a) = aspect.filter(|_| matches!(dir, Dir::Up | Dir::Down)) {
-		w = a.width(h);
-	}
-	let size = clamp_size(Size::new(w, h), &p.frame, p.mode, aspect);
+	let want = if let Some(a) = aspect.filter(|_| matches!(dir, Dir::Up | Dir::Down)) {
+		a.by_height(h)
+	} else {
+		Size::new(w, h)
+	};
+	let size = clamp_size(want, &p.frame, p.mode, aspect);
 	app.pip.expanded = None;
 	app.session.resize_pip(id, size, p.mode != Mode::Glance);
 	app.render();

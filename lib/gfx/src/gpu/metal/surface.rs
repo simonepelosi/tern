@@ -124,6 +124,13 @@ impl crate::gpu::Surface<Metal> {
 		self.raw.layer.pool.reset_backing();
 	}
 
+	/// Lets go of the buffers not on screen
+	/// ([`super::pool::Pool::release_spares`]).
+	#[cfg(target_os = "macos")]
+	pub(crate) fn release_spares(&self) {
+		self.raw.layer.pool.release_spares();
+	}
+
 	/// The window's presentation measurements.
 	#[cfg(target_os = "macos")]
 	pub(crate) fn display_monitor(&self) -> DisplayMonitor {

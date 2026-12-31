@@ -935,6 +935,12 @@ pub struct Row {
 }
 
 impl Row {
+	/// Folder `k` of the row's chain, counted from `node`: `tail` from
+	/// `span` on.
+	pub fn segment(self, tree: &Tree, k: u16) -> NodeIx {
+		(k..self.span).fold(self.tail, |at, _| tree.parent(at))
+	}
+
 	/// Whether the row's chain holds `ix` (checked without touching
 	/// `tail`, which may have been freed).
 	pub fn holds(self, tree: &Tree, ix: NodeIx) -> bool {

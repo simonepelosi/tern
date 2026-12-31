@@ -1510,18 +1510,19 @@ pub fn contains_var(raw: &str) -> bool {
 #[must_use]
 pub fn contains_light_dark(raw: &str) -> bool {
 	let bytes = raw.as_bytes();
-	if bytes.len() >= 11 && bytes[..11].eq_ignore_ascii_case(b"light-dark(") {
+	if bytes.len() >= LIGHT_DARK.len() && bytes[..LIGHT_DARK.len()].eq_ignore_ascii_case(LIGHT_DARK)
+	{
 		return true;
 	}
-	if !has_function_bytes(raw, b"light-dark(") && !bytes.contains(&b'\\') {
+	if !has_function_bytes(raw, LIGHT_DARK) && !bytes.contains(&b'\\') {
 		return false;
 	}
 	if !bytes
 		.iter()
 		.any(|&b| matches!(b, b'"' | b'\'' | b'/' | b'\\'))
 		&& !has_function_bytes(raw, b"url(")
-		&& bytes.len() >= 11
-		&& (0..=bytes.len() - 11).any(|i| function_at(bytes, i, b"light-dark("))
+		&& bytes.len() >= LIGHT_DARK.len()
+		&& (0..=bytes.len() - LIGHT_DARK.len()).any(|i| function_at(bytes, i, LIGHT_DARK))
 	{
 		return true;
 	}
@@ -1567,6 +1568,63 @@ fn tokens_contain(input: &mut Parser<'_>, name: &str) -> bool {
 // light-dark() resolution
 // ---------------------------------------------------------------------------
 
+const LIGHT_DARK: &[u8] = b"light-dark(";
+
+/// An open call. Record the two ranges to omit in source order, so resolving
+/// a parent never has to rescan or copy its children's text.
+#[derive(Default)]
+struct LightDark {
+	/// Slot reserved at the function name, before any nested calls.
+	cut:     usize,
+	/// Nesting of other functions and blocks within this call.
+	depth:   usize,
+	/// The first top-level comma and the cut count there.
+	comma:   Option<(usize, usize)>,
+	extra:   bool,
+	/// A nested call was skipped in the branch we expect to discard.
+	skipped: bool,
+}
+
+impl LightDark {
+	fn close(
+		&self,
+		text: &str,
+		close: usize,
+		scheme: Scheme,
+		cuts: &mut SmallVec<[Range<usize>; 4]>,
+	) {
+		let Some((comma, before_dark)) = self.comma else {
+			return;
+		};
+		if self.extra {
+			return;
+		}
+		let start = cuts[self.cut].start;
+		let (from, to) = match scheme {
+			Scheme::Light => {
+				// The closing cut replaces any cuts in the dark branch.
+				cuts.truncate(before_dark);
+				(start + LIGHT_DARK.len(), comma)
+			},
+			// The opening cut covers any cuts in the light branch.
+			Scheme::Dark => (comma + 1, close),
+		};
+		let branch = text[from..to].trim_start();
+		let first = to - branch.len();
+		let last = first + branch.trim_end().len();
+		if self.cut == 0
+			&& text[..start].trim_end().is_empty()
+			&& text[close + 1..].trim_start().is_empty()
+		{
+			cuts[0] = 0..first;
+			cuts.push(last..text.len());
+		} else {
+			cuts[self.cut].end = first;
+			cuts.push(last..close + 1);
+		}
+	}
+}
+
 /// Replaces every `light-dark(<light>, <dark>)` in `text` by the branch for
 /// `scheme`.
 ///
@@ -1577,50 +1635,84 @@ fn tokens_contain(input: &mut Parser<'_>, name: &str) -> bool {
 #[must_use]
 pub fn pick_light_dark(text: &str, scheme: Scheme) -> Cow<'_, str> {
 	let bytes = text.as_bytes();
-	let mut out: Option<String> = None;
-	let mut copied = 0;
+	let mut calls = SmallVec::<[LightDark; 2]>::new();
+	let mut cuts = SmallVec::<[Range<usize>; 4]>::new();
+	let mut recover = false;
+	let mut out = Cow::Borrowed("");
+	let mut from = 0;
 	let mut i = 0;
 	while i < bytes.len() {
-		match bytes[i] {
-			b'"' | b'\'' => i = skip_string(bytes, i),
-			b'/' if bytes.get(i + 1) == Some(&b'*') => i = skip_comment(bytes, i),
-			_ if function_at(bytes, i, b"light-dark(") => {
-				let open = i + "light-dark(".len();
-				let Some(close) = closing_paren(bytes, open) else {
-					break;
-				};
-				let (light, dark) = split_fallback(&text[open..close]);
-				let dark = dark.map(split_fallback);
-				let branch = match (scheme, dark) {
-					(_, None | Some((_, Some(_)))) => {
-						i = open;
-						continue;
-					},
-					(Scheme::Light, Some(_)) => light,
-					(Scheme::Dark, Some((dark, None))) => dark,
-				};
-				let branch = branch.trim();
-				let picked = pick_light_dark(branch, scheme);
-				if out.is_none() && text[..i].trim().is_empty() && text[close + 1..].trim().is_empty() {
-					// The whole value is this one call: its branch, still borrowed.
-					return picked;
-				}
-				let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
-				out.push_str(&text[copied..i]);
-				out.push_str(&picked);
-				i = close + 1;
-				copied = i;
+		match (bytes[i], calls.last_mut()) {
+			(b'"' | b'\'', _) => {
+				i = skip_string(bytes, i);
+				continue;
 			},
-			_ => i += 1,
+			(b'/', _) if bytes.get(i + 1) == Some(&b'*') => {
+				i = skip_comment(bytes, i);
+				continue;
+			},
+			(b'u' | b'U', _) if function_at(bytes, i, b"url(") => {
+				// Brackets and escaped parentheses are data in an unquoted URL.
+				let mut input = Parser::new(&text[i..]);
+				if matches!(input.next(), Ok(Token::UnquotedUrl(_) | Token::BadUrl(_))) {
+					i += input.position().byte_index();
+					continue;
+				}
+			},
+			(b'l' | b'L', parent) if function_at(bytes, i, LIGHT_DARK) => {
+				if let Some(parent) = parent
+					&& !recover
+					&& parent.comma.is_some() != (scheme == Scheme::Dark)
+				{
+					// Just balance delimiters in the unselected branch, however
+					// many calls it contains.
+					parent.skipped = true;
+					parent.depth += 1;
+				} else {
+					calls.push(LightDark { cut: cuts.len(), ..LightDark::default() });
+					cuts.push(i..i);
+				}
+				i += LIGHT_DARK.len();
+				continue;
+			},
+			(b'(' | b'[' | b'{', Some(call)) => call.depth += 1,
+			(b',', Some(call)) if call.depth == 0 => {
+				call.extra |= call.comma.replace((i, cuts.len())).is_some();
+			},
+			(b')', Some(call)) if call.depth == 0 => {
+				if call.skipped && (call.extra || call.comma.is_none()) {
+					// Wrong arity keeps all arguments. Revisit this outer
+					// expression once, resolving calls in both branches.
+					i = cuts[0].start;
+					calls.clear();
+					cuts.clear();
+					recover = true;
+					continue;
+				}
+				call.close(text, i, scheme, &mut cuts);
+				calls.pop();
+				// Only commit completed outer calls. Reuse the scratch space
+				// for siblings and leave any unfinished call untouched.
+				if calls.is_empty() {
+					recover = false;
+					for cut in cuts.drain(..) {
+						if cut.is_empty() || cut.end <= from {
+							continue;
+						}
+						if from < cut.start {
+							out += &text[from..cut.start];
+						}
+						from = cut.end;
+					}
+				}
+			},
+			(b')' | b']' | b'}', Some(call)) => call.depth = call.depth.saturating_sub(1),
+			_ => {},
 		}
+		i += 1;
 	}
-	match out {
-		Some(mut out) => {
-			out.push_str(&text[copied..]);
-			Cow::Owned(out)
-		},
-		None => Cow::Borrowed(text),
-	}
+	out += &text[from..];
+	out
 }
 
 /// Whether the function call `name` (including its `(`) starts at byte `i`.

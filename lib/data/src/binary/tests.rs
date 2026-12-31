@@ -147,6 +147,80 @@ fn cbor_appendix_a_containers() {
 }
 
 #[test]
+fn container_keys_keep_nested_members_and_following_siblings() {
+	let name = r#"[[], {"{\"k\": 1}": ["x", {}]}, [1], []]"#;
+	for (format, bytes) in [
+		(Format::Cbor, h("a2 84 80 a1 a1 616b 01 82 6178 a0 8101 80 07 6162 08")),
+		(Format::MsgPack, h("82 94 90 81 81 a16b 01 92 a178 80 9101 90 07 a162 08")),
+	] {
+		let tree = clean(&bytes, format);
+		assert_eq!(tree.to_json(NodeId::ROOT), json!({ (name): 7, "b": 8 }));
+		let node = tree.node(tree.find(&[Seg::key(name)]).unwrap());
+		assert_eq!(node.key.as_ref().unwrap().span, 1..15);
+		assert_eq!(node.entry, 1..16);
+		assert_eq!(node.span, 15..16);
+	}
+}
+
+#[test]
+fn wide_array_keys_keep_all_items() {
+	let name = format!("[{}[]]", "[], ".repeat(511));
+	for (format, mut bytes, empty) in
+		[(Format::Cbor, h("a1 99 0200"), 0x80), (Format::MsgPack, h("81 dc 0200"), 0x90)]
+	{
+		bytes.extend([empty; 512]);
+		bytes.push(5);
+		let tree = clean(&bytes, format);
+		let node = tree.node(tree.find(&[Seg::key(&name)]).unwrap());
+		assert_eq!(node.value, Value::Int(5));
+	}
+}
+
+#[test]
+fn repeatedly_quoted_map_keys_fall_back_to_their_full_encoding() {
+	for (format, pair, single) in [(Format::Cbor, 0xa2, 0xa1), (Format::MsgPack, 0x82, 0x81)] {
+		let mut bytes = vec![pair];
+		for n in [1, 2] {
+			bytes.extend([single; 9]);
+			bytes.push(n);
+			bytes.extend([0; 9]);
+			bytes.push(n);
+		}
+		let tree = clean(&bytes, format);
+		let json = tree.to_json(NodeId::ROOT);
+		for (i, expected) in [1, 2].into_iter().enumerate() {
+			let key = tree.node(tree.root().children[i]).key.as_ref().unwrap();
+			assert_eq!(h(key.name.strip_prefix("~key:").unwrap()), bytes[key.span.clone()]);
+			assert_eq!(json[&key.name], expected);
+		}
+	}
+}
+
+#[test]
+fn encoded_key_and_identically_spelled_text_both_survive() {
+	for (format, pair, single, text) in
+		[(Format::Cbor, 0xa2, 0xa1, 0x78), (Format::MsgPack, 0x82, 0x81, 0xd9)]
+	{
+		let mut key = vec![single; 9];
+		key.push(1);
+		key.extend([0; 9]);
+		let fallback = format!("~key:{}", super::hex(&key));
+		let mut bytes = vec![pair];
+		bytes.extend(key);
+		bytes.extend([1, text, fallback.len() as u8]);
+		bytes.extend(fallback.as_bytes());
+		bytes.push(2);
+		let tree = clean(&bytes, format);
+		let json = tree.to_json(NodeId::ROOT);
+		for (name, value) in [(fallback.clone(), 1), (format!("~key:{fallback}"), 2)] {
+			let id = tree.find(&[Seg::key(&name)]).unwrap();
+			assert_eq!(tree.node(id).value, Value::Int(value));
+			assert_eq!(json[&name], value);
+		}
+	}
+}
+
+#[test]
 fn cbor_streams_and_bad_input() {
 	let tree = clean(&h("01 6161 f6"), Format::Cbor);
 	assert!(tree.stream);

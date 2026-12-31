@@ -54,7 +54,7 @@ use super::{
 use super::{
 	super::{
 		Clipboard, SCALES,
-		engine::{Input, WheelStep},
+		engine::{Input, WheelStep, second_end},
 		keys,
 		webkit::Report,
 	},
@@ -216,16 +216,19 @@ pub(super) struct Inner {
 #[cfg(target_os = "macos")]
 pub type Menus = Box<dyn Fn(Vec<wire::MenuEntry>)>;
 
-/// The host's `wheel` input for `step` at `(x, y)` by `(dx, dy)` CSS px.
-fn wheel(step: WheelStep, x: f64, y: f64, dx: f64, dy: f64, mods: Vec<&'static str>) -> Json {
+/// The host's `wheel` inputs for `step` at `(x, y)` by `(dx, dy)` CSS px:
+/// one, or a gesture's two ends ([`second_end`]).
+fn wheel(step: WheelStep, x: f64, y: f64, dx: f64, dy: f64, held: Held) -> Vec<Json> {
 	match step {
 		WheelStep::Gesture => {
-			json!({ "type": "wheel", "x": x, "y": y, "dx": dx, "dy": dy, "mods": mods })
+			vec![json!({ "type": "wheel", "x": x, "y": y, "dx": dx, "dy": dy, "mods": mods(held) })]
 		},
-		WheelStep::End => json!({ "type": "wheel", "x": x, "y": y, "stop": true, "mods": mods }),
-		WheelStep::Notch => {
-			json!({ "type": "wheel", "x": x, "y": y, "dx": dx, "dy": dy, "precise": false, "mods": mods })
-		},
+		WheelStep::End => [held, second_end(held)]
+			.map(|held| json!({ "type": "wheel", "x": x, "y": y, "stop": true, "mods": mods(held) }))
+			.into(),
+		WheelStep::Notch => vec![
+			json!({ "type": "wheel", "x": x, "y": y, "dx": dx, "dy": dy, "precise": false, "mods": mods(held) }),
+		],
 	}
 }
 
@@ -1428,7 +1431,7 @@ impl Inner {
 			// element is.
 			Input::Leave => self.play(json!({ "type": "mouse", "action": "move", "x": -1, "y": -1 })),
 			Input::Scroll { x, y, dx, dy, held, step } => {
-				self.play(wheel(*step, x / scale, y / scale, dx / scale, dy / scale, mods(*held)));
+				self.play_all(wheel(*step, x / scale, y / scale, dx / scale, dy / scale, *held));
 			},
 			Input::Key { code, sym, pressed, text, held } => {
 				// More than a character is no key's: it is typed as an input
@@ -1461,7 +1464,13 @@ impl Inner {
 	/// Plays the user's `step`: the host sends it to the page as it comes
 	/// (`live`), behind the steps before it.
 	fn play(&self, step: Json) {
-		self.tell("input", json!({ "events": [step], "live": true }));
+		self.play_all(vec![step]);
+	}
+
+	/// Plays the user's `steps` as [`play`](Self::play) does one, with
+	/// nothing between them.
+	fn play_all(&self, steps: Vec<Json>) {
+		self.tell("input", json!({ "events": steps, "live": true }));
 	}
 
 	/// Reads the host's own clipboard (`None`) or puts `text` on it.
@@ -1615,21 +1624,21 @@ impl Inner {
 mod tests {
 	use serde_json::json;
 
-	use super::{WheelStep, wheel};
+	use super::{Held, WheelStep, wheel};
 
 	#[test]
 	fn wheel_steps_follow_the_host_contract() {
-		assert_eq!(
-			wheel(WheelStep::Gesture, 1.0, 2.0, 3.0, -4.0, vec!["shift"]),
-			json!({ "type": "wheel", "x": 1.0, "y": 2.0, "dx": 3.0, "dy": -4.0, "mods": ["shift"] }),
-		);
-		assert_eq!(
-			wheel(WheelStep::End, 1.0, 2.0, 3.0, -4.0, vec![]),
-			json!({ "type": "wheel", "x": 1.0, "y": 2.0, "stop": true, "mods": [] }),
-		);
-		assert_eq!(
-			wheel(WheelStep::Notch, 1.0, 2.0, 0.0, 40.0, vec![]),
-			json!({ "type": "wheel", "x": 1.0, "y": 2.0, "dx": 0.0, "dy": 40.0, "precise": false, "mods": [] }),
-		);
+		let shift = Held { shift: true, ..Held::default() };
+		assert_eq!(wheel(WheelStep::Gesture, 1.0, 2.0, 3.0, -4.0, shift), [
+			json!({ "type": "wheel", "x": 1.0, "y": 2.0, "dx": 3.0, "dy": -4.0, "mods": ["shift"] })
+		]);
+		// Two ends the engine cannot merge.
+		assert_eq!(wheel(WheelStep::End, 1.0, 2.0, 3.0, -4.0, shift), [
+			json!({ "type": "wheel", "x": 1.0, "y": 2.0, "stop": true, "mods": ["shift"] }),
+			json!({ "type": "wheel", "x": 1.0, "y": 2.0, "stop": true, "mods": ["shift", "alt"] }),
+		]);
+		assert_eq!(wheel(WheelStep::Notch, 1.0, 2.0, 0.0, 40.0, Held::default()), [
+			json!({ "type": "wheel", "x": 1.0, "y": 2.0, "dx": 0.0, "dy": 40.0, "precise": false, "mods": [] })
+		]);
 	}
 }

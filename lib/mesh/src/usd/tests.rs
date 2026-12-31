@@ -396,6 +396,124 @@ def PointInstancer "PI" {{
 }
 
 #[test]
+fn point_instancer_with_only_itself_as_prototype_is_empty() {
+	let layer = br#"#usda 1.0
+def PointInstancer "A" {
+	rel prototypes = [</A>]
+	int[] protoIndices = [0]
+}
+"#;
+	assert!(matches!(
+		parse(Format::Usd, layer, Input::Complete, &Files::default()),
+		Err(Error::Empty)
+	));
+}
+
+#[test]
+fn point_instancers_skip_only_the_cyclic_prototype() {
+	let mesh = usda(&format!(
+		r#"#usda 1.0
+def PointInstancer "A" {{
+	rel prototypes = [</B>, </A/Tri>]
+	int[] protoIndices = [0, 1]
+	point3f[] positions = [(10, 0, 0), (1, 0, 0)]
+	def Mesh "Tri" {{ {TRI} }}
+}}
+def PointInstancer "B" {{
+	rel prototypes = [</A>, </A/Tri>]
+	int[] protoIndices = [0, 1]
+	point3f[] positions = [(20, 0, 0), (2, 0, 0)]
+}}
+"#
+	));
+	// A and B each draw the shared triangle directly and through the other.
+	assert_eq!(mesh.stats.skipped, 2);
+	assert_eq!(mesh.stats.triangles, 4);
+	for x in [1.0, 2.0, 12.0, 21.0] {
+		assert!(has_point(&mesh, Vec3::new(x, 1.0, 0.0)));
+	}
+}
+
+#[test]
+fn point_instancer_cycle_checks_only_visited_ancestors() {
+	let mesh = usda(&format!(
+		r#"#usda 1.0
+def PointInstancer "A" {{
+	rel prototypes = [</B/Group>]
+	int[] protoIndices = [0]
+	point3f[] positions = [(10, 0, 0)]
+}}
+def PointInstancer "B" {{
+	rel prototypes = [</B/Tri>]
+	int[] protoIndices = [0]
+	def Mesh "Tri" {{ {TRI} }}
+	def Xform "Group" {{
+		def PointInstancer "Nested" {{
+			rel prototypes = [</B/Group>, </B>]
+			int[] protoIndices = [0, 1]
+			point3f[] positions = [(100, 0, 0), (2, 0, 0)]
+		}}
+	}}
+}}
+"#
+	));
+	// A entered Group directly. Group is active, but B is not.
+	assert_eq!(mesh.stats.skipped, 1);
+	assert_eq!(mesh.stats.triangles, 2);
+	assert!(has_point(&mesh, Vec3::ZERO));
+	assert!(has_point(&mesh, Vec3::new(12.0, 0.0, 0.0)));
+}
+
+#[test]
+fn prototype_ancestor_can_draw_a_standin_instead_of_recursing() {
+	let mesh = usda(
+		r#"#usda 1.0
+def Xform "Group" (kind = "component") {
+ def PointInstancer "PI" {
+ uniform token model:drawMode = "origin"
+ rel prototypes = [</Group>]
+ int[] protoIndices = [0]
+ point3f[] positions = [(0,0,0)]
+ }
+}
+"#,
+	);
+	assert_eq!(mesh.stats.lines, 3);
+	assert_eq!(mesh.stats.skipped, 0);
+}
+
+#[test]
+fn point_instancer_limits_deep_chains_but_keeps_shallow_instances() {
+	use std::fmt::Write as _;
+
+	let mut text = String::from(
+		r#"#usda 1.0
+def PointInstancer "PI" {
+	rel prototypes = [</PI/P0>, </PI/P1>]
+	int[] protoIndices = [0, 1]
+	point3f[] positions = [(0, 0, 0), (6, 0, 0)]
+"#,
+	);
+	// The initial jump into P0 or P1 makes 17 or 16 jumps in total.
+	for i in 0..16 {
+		writeln!(
+			text,
+			r#"def PointInstancer "P{i}" {{
+	rel prototypes = [</PI/P{}>]
+	int[] protoIndices = [0]
+}}"#,
+			i + 1
+		)
+		.unwrap();
+	}
+	writeln!(text, r#"def Mesh "P16" {{ {TRI} }} }}"#).unwrap();
+	let mesh = usda(&text);
+	assert_eq!(mesh.stats.skipped, 1);
+	assert_eq!(mesh.stats.triangles, 1);
+	assert!(has_point(&mesh, Vec3::new(6.0, 0.0, 0.0)));
+}
+
+#[test]
 fn preview_surface_with_uv_texture_and_transform() {
 	let mesh = usda(
 		r#"#usda 1.0

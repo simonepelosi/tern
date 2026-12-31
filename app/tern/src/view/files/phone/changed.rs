@@ -29,7 +29,7 @@ use super::{
 use crate::view::{
 	Tern,
 	git::{self, Origin},
-	phone_sheet::{self, Detent, Dismiss, Spec},
+	phone_sheet::{self, Spec},
 	touch::{self, Haptic},
 };
 
@@ -296,8 +296,7 @@ pub fn confirm_discard(app: &mut Tern, path: &str) {
 		"files_carly.files_phone_changed.discard_changes_to_path",
 		path = stencil_i18n::Arg::display(&path)
 	))
-	.dismiss(Dismiss::Cancel)
-	.at(Detent::Medium)
+	.confirm()
 	.class("fb-confirm")
 	.skins(&[super::super::FILES]);
 	let path = path.to_owned();
@@ -306,7 +305,7 @@ pub fn confirm_discard(app: &mut Tern, path: &str) {
 		ui!(retain ui, parts.page => <p class="fb-cf-body">{body.clone()}</p>);
 		let group = phone_sheet::group(
 			ui,
-			parts.page,
+			parts.foot,
 			&stencil_i18n::tr!("files_carly.files_phone_changed.discard"),
 		);
 		let root = root.clone();

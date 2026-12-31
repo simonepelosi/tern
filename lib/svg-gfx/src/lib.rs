@@ -373,7 +373,7 @@ enum Clip {
 #[derive(Debug)]
 struct SvgMask {
 	root:      Group,
-	clip:      Path,
+	clip:      Option<Path>,
 	luminance: bool,
 	parent:    Option<Box<Self>>,
 }
@@ -1450,7 +1450,7 @@ impl SvgMask {
 	fn new(mask: &svg::Mask) -> Self {
 		Self {
 			root:      Group::new(&mask.root, false, &mut 0),
-			clip:      rect_path(mask.rect),
+			clip:      PathBuilder::from_rect(mask.rect),
 			luminance: mask.kind == svg::MaskType::Luminance,
 			parent:    mask.mask.as_deref().map(|m| Box::new(Self::new(m))),
 		}
@@ -1458,7 +1458,11 @@ impl SvgMask {
 
 	fn apply(&self, scene: &mut Scene, transform: Affine2, bounds: Rect, look: &Look<'_>) {
 		emit::with_mask(scene, bounds, self.luminance, |scene| {
-			emit::with_region(scene, Some(&self.clip), transform, |scene| {
+			// An empty region must still apply the mask, with no coverage.
+			let Some(clip) = &self.clip else {
+				return;
+			};
+			emit::with_region(scene, Some(clip), transform, |scene| {
 				self
 					.root
 					.draw(scene, transform, &look.untinted(), bounds, SvgReveal::ALL, None);

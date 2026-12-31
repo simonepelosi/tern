@@ -10,7 +10,7 @@ mod filter;
 use std::fmt;
 
 use stencil_cache::Lru;
-use stencil_encoding::base64::{Decoder, decode_python};
+use stencil_encoding::base64::{Decoder, decode_python_bounded};
 
 pub use self::filter::{FilterError, NotificationFilter};
 
@@ -246,6 +246,9 @@ const TEXT_LIMIT: usize = 1024;
 const BUTTON_LIMIT: usize = 256;
 /// The number of buttons kept.
 const MAX_BUTTONS: usize = 8;
+/// Per list (`n`, `t`) and per decoded metadata value (`n`, `t`, `f`, `s`).
+const MAX_METADATA_ITEMS: usize = 32;
+const MAX_METADATA_BYTES: usize = 1024;
 /// The number of notifications tracked for `p=alive` and `p=close`.
 const MAX_LIVE: usize = 128;
 /// The most icon data cached per notification payload, in bytes.
@@ -431,7 +434,7 @@ impl Pending {
 	fn parse_metadata(
 		&mut self,
 		metadata: &str,
-		prev: Option<&Self>,
+		prev: Option<&mut Self>,
 	) -> Option<(PayloadKind, bool)> {
 		let mut kind = PayloadKind::Title;
 		let mut encoded = false;
@@ -459,7 +462,9 @@ impl Pending {
 				"c" => self.close_reporting = Some(value != "0"),
 				"g" => self.icon_data_key = sanitize_id(value),
 				"n" => {
-					if let Some(name) = decode_str(value) {
+					if self.icon_names.len() < MAX_METADATA_ITEMS
+						&& let Some(name) = decode_str(value)
+					{
 						self.icon_names.push(name);
 					}
 				},
@@ -469,7 +474,9 @@ impl Pending {
 					}
 				},
 				"t" => {
-					if let Some(kind) = decode_str(value) {
+					if self.types.len() < MAX_METADATA_ITEMS
+						&& let Some(kind) = decode_str(value)
+					{
 						self.types.push(kind);
 					}
 				},
@@ -516,10 +523,10 @@ impl Pending {
 	/// Inherits the fields of the notification the program is continuing or
 	/// replacing, as kitty does for a not-yet-done notification with the same
 	/// id.
-	fn merge(&mut self, prev: &Self) {
+	fn merge(&mut self, prev: &mut Self) {
 		self.actions.insert(prev.actions);
-		self.title.clone_from(&prev.title);
-		self.body.clone_from(&prev.body);
+		self.title = std::mem::take(&mut prev.title);
+		self.body = std::mem::take(&mut prev.body);
 		if self.occasion.is_none() {
 			self.occasion = prev.occasion;
 		}
@@ -530,33 +537,29 @@ impl Pending {
 			self.close_reporting = prev.close_reporting;
 		}
 		if self.icon_data_key.is_empty() {
-			self.icon_data_key.clone_from(&prev.icon_data_key);
+			self.icon_data_key = std::mem::take(&mut prev.icon_data_key);
 		}
-		if !prev.icon_names.is_empty() {
-			let mut names = prev.icon_names.clone();
-			names.append(&mut self.icon_names);
-			self.icon_names = names;
+		for (old, new) in
+			[(&mut prev.icon_names, &mut self.icon_names), (&mut prev.types, &mut self.types)]
+		{
+			if old.is_empty() {
+				continue;
+			}
+			new.truncate(MAX_METADATA_ITEMS - old.len());
+			old.append(new);
+			*new = std::mem::take(old);
 		}
 		if self.app_name.is_empty() {
-			self.app_name.clone_from(&prev.app_name);
+			self.app_name = std::mem::take(&mut prev.app_name);
 		}
-		if !prev.types.is_empty() {
-			let mut types = prev.types.clone();
-			types.append(&mut self.types);
-			self.types = types;
-		}
-		if !prev.buttons.is_empty() {
-			let mut buttons = prev.buttons.clone();
-			buttons.append(&mut self.buttons);
-			self.buttons = buttons;
-		}
+		self.buttons = std::mem::take(&mut prev.buttons);
 		if self.sound.is_empty() {
-			self.sound.clone_from(&prev.sound);
+			self.sound = std::mem::take(&mut prev.sound);
 		}
 		if self.timeout_ms < -1 {
 			self.timeout_ms = prev.timeout_ms;
 		}
-		self.icon_data.clone_from(&prev.icon_data);
+		self.icon_data = prev.icon_data.take();
 	}
 
 	/// Stores one chunk of a payload: for the same payload kind as the
@@ -612,12 +615,15 @@ impl Pending {
 					PayloadKind::Title => append_limited(&mut self.title, &text, TEXT_LIMIT),
 					PayloadKind::Body => append_limited(&mut self.body, &text, TEXT_LIMIT),
 					PayloadKind::Buttons => {
-						for label in text.split('\u{2028}').filter(|label| !label.is_empty()) {
-							let mut label = label.to_owned();
-							truncate_chars(&mut label, BUTTON_LIMIT);
-							self.buttons.push(label);
+						for label in text
+							.split('\u{2028}')
+							.filter(|label| !label.is_empty())
+							.take(MAX_BUTTONS - self.buttons.len())
+						{
+							self
+								.buttons
+								.push(label.chars().take(BUTTON_LIMIT).collect());
 						}
-						self.buttons.truncate(MAX_BUTTONS);
 					},
 					_ => (),
 				}
@@ -699,7 +705,7 @@ fn sanitize_text(text: &mut String) {
 /// Decodes a base64 metadata value to text; `None` when it is not valid base64
 /// or not UTF-8, in which case the value is ignored.
 fn decode_str(value: &str) -> Option<String> {
-	String::from_utf8(decode_python(value.as_bytes())?).ok()
+	String::from_utf8(decode_python_bounded(value.as_bytes(), MAX_METADATA_BYTES)?).ok()
 }
 
 /// Icon data received with a notification, keyed by the `g` key the program
@@ -918,7 +924,7 @@ impl Notifications {
 		let mut pending = Pending::new();
 		let mut prev = self.pending.take();
 		let Some((kind, encoded)) =
-			pending.parse_metadata(&String::from_utf8_lossy(metadata), prev.as_ref())
+			pending.parse_metadata(&String::from_utf8_lossy(metadata), prev.as_mut())
 		else {
 			tracing::debug!(kind = "osc99", bytes = metadata.len(), "malformed notification metadata");
 			return Vec::new();
@@ -1276,6 +1282,75 @@ mod tests {
 		let long = "é".repeat(2000);
 		let notification = shown(n.osc99(format!("99;i=1;{long}").as_bytes()));
 		assert_eq!(notification.title.chars().count(), TEXT_LIMIT);
+	}
+
+	#[test]
+	fn osc99_wrapped_base64_counts_only_decoded_metadata() {
+		for len in [MAX_METADATA_BYTES, MAX_METADATA_BYTES + 1] {
+			let input = "x".repeat(len);
+			let mut wrapped = STANDARD.encode(&input);
+			wrapped.insert_str(76, "\r\n");
+			assert_eq!(decode_str(&wrapped), (len == MAX_METADATA_BYTES).then_some(input));
+		}
+	}
+
+	#[test]
+	fn osc99_single_chunk_limits_keep_the_first_names_and_types() {
+		let mut n = Notifications::new();
+		let names: Vec<_> = (0..MAX_METADATA_ITEMS + 2).map(|i| i.to_string()).collect();
+		let mut data = String::from("99;i=1");
+		for name in &names {
+			let value = STANDARD.encode(name);
+			data.push_str(&format!(":n={value}:t={value}"));
+		}
+		data.push_str(";title");
+		let shown = shown(n.osc99(data.as_bytes()));
+		assert_eq!(shown.types, names[..MAX_METADATA_ITEMS]);
+		assert_eq!(shown.icon_names, names[..MAX_METADATA_ITEMS]);
+	}
+
+	#[test]
+	fn osc99_buttons_share_the_limit_across_payloads() {
+		let mut n = Notifications::new();
+		n.osc99(b"99;i=1:d=0;title");
+		n.osc99("99;i=1:d=0:p=buttons;1\u{2028}2".as_bytes());
+		n.osc99(b"99;i=1:d=0:p=body;body");
+		let rest = (3..=10)
+			.map(|i| i.to_string())
+			.collect::<Vec<_>>()
+			.join("\u{2028}");
+		let notification = shown(n.osc99(format!("99;i=1:p=buttons;{rest}").as_bytes()));
+		assert_eq!(notification.buttons, ["1", "2", "3", "4", "5", "6", "7", "8"]);
+	}
+
+	#[test]
+	fn osc99_continuations_reuse_icons_and_bound_metadata() {
+		let mut n = Notifications::new();
+		n.osc99(b"99;i=1:d=0:p=icon;icon");
+		n.osc99(b"99;i=1:d=0:n=Zmlyc3Q=:f=RWRpdG9y:s=ZXJyb3I=;title");
+		let icon = |n: &Notifications| {
+			n.pending
+				.as_ref()
+				.unwrap()
+				.icon_data
+				.as_ref()
+				.unwrap()
+				.as_ptr()
+		};
+		let original = icon(&n);
+		for _ in 0..=MAX_METADATA_ITEMS {
+			n.osc99(b"99;i=1:d=0:n=bmV4dA==:t=dHlwZQ==;");
+			assert_eq!(icon(&n), original);
+		}
+		let long = STANDARD.encode(vec![b'x'; MAX_METADATA_BYTES + 1]);
+		let notification = shown(n.osc99(format!("99;i=1:f={long}:s={long};").as_bytes()));
+		assert_eq!(notification.icon_data.as_deref(), Some(b"icon".as_slice()));
+		assert_eq!(notification.icon_names.len(), MAX_METADATA_ITEMS);
+		assert_eq!(notification.icon_names[0], "first");
+		assert_eq!(notification.icon_names[1], "next");
+		assert_eq!(notification.types.len(), MAX_METADATA_ITEMS);
+		assert_eq!(notification.app_name, "Editor");
+		assert_eq!(notification.sound, "error");
 	}
 
 	#[test]

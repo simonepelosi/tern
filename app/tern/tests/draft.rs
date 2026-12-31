@@ -30,6 +30,13 @@ const CTRL_G: &str = if stencil_termview::Keyboard::HOST.is_pc() {
 	"key Control+g"
 };
 
+/// Find as this host's keyboard reports it: ⌘F, or Ctrl+Shift+F on PCs.
+const FIND: &str = if stencil_termview::Keyboard::HOST.is_pc() {
+	"key Meta+Shift+f"
+} else {
+	"key Meta+f"
+};
+
 /// Runs control line `line`; panics on an error.
 fn run(session: &mut Session<Tern>, line: &str) -> Option<Json> {
 	let (result, _) = session.control(line);
@@ -127,6 +134,37 @@ fn keys_typed_as_ctrl_g_opens_the_editor_land_at_the_caret() {
 }
 
 #[test]
+fn the_composer_recovers_unclaimed_keys_but_leaves_find_in_focus() {
+	let mut session = open_draft("draft-focus");
+	for line in [FIND, "window-focus off", "window-focus on", "wait 100"] {
+		run(&mut session, line);
+	}
+	let ui = &session.app().ui;
+	assert!(ui.focused().is_some_and(|f| ui.has_class(f, "find-in")));
+
+	run(&mut session, "key Escape");
+	// An input can let go without another control taking focus or the pane
+	// changing.
+	session.app().ui.blur();
+	run(&mut session, "wait 50");
+	let ui = &session.app().ui;
+	assert!(
+		ui.focused().is_some_and(|f| ui.has_class(f, "tv-input")),
+		"the composer has the keys again"
+	);
+	for line in ["key Meta+a", "type \"x\""] {
+		run(&mut session, line);
+	}
+	let events = &state(&mut session)["focused"]["surface_events"];
+	assert!(
+		events.as_array().unwrap().iter().any(|e| {
+			e["ev"] == "edit" && e["from"] == 0 && e["to"] == DRAFT.len() && e["text"] == "x"
+		}),
+		"the first key replaces the draft: {events}"
+	);
+}
+
+#[test]
 fn typing_right_after_select_all_replaces_the_whole_draft() {
 	let mut session = open_draft("select-all");
 	// No frame passes between ⌘A and the first typed key but the one ⌘A
@@ -145,6 +183,34 @@ fn typing_right_after_select_all_replaces_the_whole_draft() {
 	assert_eq!(edit["to"], DRAFT.len(), "{edit}");
 	assert_eq!(edit["len"], DRAFT.len(), "no key reached the program ahead of it: {edit}");
 	assert_eq!(edit["text"], "k", "the first key replaces the selection: {edit}");
+}
+
+#[test]
+fn ime_commit_replaces_the_selected_composer_text() {
+	let composition = ["preedit \"に\"", "preedit \"にほん\"", "commit \"日本\""];
+	for (name, keys, from, to) in [
+		("ime-select-all", &["key Meta+a"][..], 0, DRAFT.len()),
+		("ime-select-part", &["key Shift+ArrowLeft"; 2][..], CARET - 2, CARET),
+	] {
+		let mut session = open_draft(name);
+		for line in keys.iter().copied().chain(composition) {
+			run(&mut session, line);
+		}
+		let state = state(&mut session);
+		let mut edits = state["focused"]["surface_events"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|e| e["ev"] == "edit");
+		let edit = edits
+			.next()
+			.unwrap_or_else(|| panic!("{name}: the commit did not reach the composer as an edit"));
+		assert_eq!(edit["from"], from, "{name}: {edit}");
+		assert_eq!(edit["to"], to, "{name}: {edit}");
+		assert_eq!(edit["len"], DRAFT.len(), "{name}: {edit}");
+		assert_eq!(edit["text"], "日本", "{name}: {edit}");
+		assert_eq!(edits.next(), None, "{name}: only the commit should send an edit");
+	}
 }
 
 #[test]

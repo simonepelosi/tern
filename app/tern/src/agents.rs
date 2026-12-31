@@ -287,7 +287,7 @@ impl Agents {
 		let id = id.to_owned();
 		let spawned =
 			stencil_thread::Builder::new("acp-install", stencil_thread::Qos::User).spawn(move || {
-				let error = match Dirs::current() {
+				let error = match crate::acp::dirs() {
 					Some(dirs) => {
 						let mut progress = |p: Progress| {
 							if let Progress::Step(step) = p
@@ -354,7 +354,7 @@ fn login_path(_wait_for_path: bool) -> OsString {
 /// when stale), and whether omp is installed.
 fn detect(path: &OsString, custom: &[Custom]) -> (Vec<Agent>, bool) {
 	let omp = crate::omp::command().is_some();
-	let Some(dirs) = Dirs::current() else {
+	let Some(dirs) = crate::acp::dirs() else {
 		return (Vec::new(), omp);
 	};
 	let mut cached = registry::load(&dirs);
@@ -418,7 +418,7 @@ exec /bin/sh -c "$4"
 		return;
 	};
 	let root = PathBuf::from(root);
-	let cache = Dirs::current().unwrap().cache;
+	let cache = crate::acp::dirs().unwrap().cache;
 	fs::create_dir_all(&cache).unwrap();
 	fs::write(cache.join("registry.json"), r#"{"agents":[]}"#).unwrap();
 	let copilot = root.join("copilot");

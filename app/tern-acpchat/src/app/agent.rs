@@ -381,7 +381,8 @@ impl App {
 		self.requests.issue(client, request);
 	}
 
-	/// Respawns the agent and reopens the session it had.
+	/// Respawns the agent, installing its adapter again when that is gone, and
+	/// reopens the session it had.
 	pub(super) fn restart(&mut self) {
 		self.launch.start = self
 			.session
@@ -389,6 +390,13 @@ impl App {
 			.take()
 			.map_or(Start::New, |id| Start::Resume(id.0.to_string()));
 		self.agent.init = None;
+		// An installed adapter of another version still restarts: another chat
+		// may have updated it since this one started.
+		if self.install_target().is_some()
+			&& install::installed(&self.launch.agent.id, &self.launch.dirs).is_none()
+		{
+			return self.install_or_spawn();
+		}
 		self.spawn();
 	}
 

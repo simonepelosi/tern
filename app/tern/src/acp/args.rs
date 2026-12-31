@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use tern_acpchat::Start;
 
-use super::Chat;
+use super::{Chat, typed};
 use crate::daemon::handoff_token;
 
 /// What `tern acp …` was asked to do.
@@ -20,7 +20,8 @@ pub(super) enum Invocation {
 		args: Vec<String>,
 	},
 	/// `<id> [FLAGS…]`, or `--resume`/`--fork <id>:<session>` alone (a
-	/// fork's with `--handoff <token>`): agent `id`'s chat.
+	/// fork's with `--handoff <token>`, a resume's after the agent's own
+	/// flags): agent `id`'s chat.
 	Direct {
 		/// The agent's id.
 		agent: String,
@@ -31,6 +32,9 @@ pub(super) enum Invocation {
 
 /// Parses `tern acp`'s arguments (after `acp`); the error is what is wrong.
 pub(super) fn parse(args: Vec<String>) -> Result<Invocation, String> {
+	if let Some((agent, chat)) = typed::reopened(&args) {
+		return Ok(Invocation::Direct { agent, chat });
+	}
 	let mut args = args.into_iter();
 	let first = args.next();
 	if let Some(cli) = first

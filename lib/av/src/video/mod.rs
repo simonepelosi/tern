@@ -13,9 +13,9 @@
 //!    MP4/MKV/`WebM` and native RIFF AVI demuxing with `rav1d` AV1, `zune-jpeg`
 //!    MJPEG, uncompressed RGB AVI, and synchronized Symphonia audio.
 //! 4. **Optional `FFmpeg` fallback** (`ffmpeg_fallback`, non-wasm): ABI-safe
-//!    runtime fallback to `ffprobe`/`ffmpeg` on `PATH` for codecs the OS and
-//!    portable decoders do not handle (such as VP9 `WebM`/MKV on macOS or
-//!    H.264/HEVC on Linux).
+//!    runtime fallback to `ffprobe`/`ffmpeg` on `PATH` or in standard install
+//!    locations for codecs the OS and portable decoders do not handle (such as
+//!    VP9 `WebM`/MKV on macOS or H.264/HEVC on Linux).
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple;

@@ -21,6 +21,8 @@ const CHARSTRING_KEY: u16 = 4330;
 /// Maximum subroutine call depth to prevent infinite recursion on malformed
 /// fonts.
 const MAX_SUBR_DEPTH: usize = 64;
+/// Operand and operator steps shared by a glyph, its subroutines and accents.
+const MAX_GLYPH_STEPS: usize = 65_536;
 /// Maximum `seac` composite recursion depth.
 const MAX_SEAC_DEPTH: usize = 4;
 
@@ -490,6 +492,7 @@ struct CharStringInterp<'a> {
 	flex_pts:     Vec<Vec2>,
 	subpath_open: bool,
 	done:         bool,
+	remaining:    usize,
 }
 
 impl<'a> CharStringInterp<'a> {
@@ -506,6 +509,7 @@ impl<'a> CharStringInterp<'a> {
 			flex_pts: Vec::with_capacity(8),
 			subpath_open: false,
 			done: false,
+			remaining: MAX_GLYPH_STEPS,
 		}
 	}
 
@@ -542,6 +546,11 @@ impl<'a> CharStringInterp<'a> {
 		}
 		let mut i = 0;
 		while i < cs.len() && !self.done {
+			if self.remaining == 0 {
+				self.done = true;
+				return;
+			}
+			self.remaining -= 1;
 			let b = cs[i];
 			i += 1;
 
@@ -853,6 +862,23 @@ mod tests {
 			out.push(c);
 		}
 		out
+	}
+
+	#[test]
+	fn glyph_subroutines_spend_the_callers_remaining_steps() {
+		let font = Type1Font {
+			font_matrix: Affine2::IDENTITY,
+			encoding:    standard_encoding_array(),
+			subrs:       vec![vec![149, 6, 11]], // move ten units horizontally, then return
+			charstrings: HashMap::default(),
+		};
+		let mut interp = CharStringInterp::new(&font);
+		interp.remaining = 8;
+		interp.execute(&[139, 10, 139, 10], 0, 0);
+		assert_eq!(interp.cur.x, 10.0);
+		let mut next = CharStringInterp::new(&font);
+		next.execute(&[139, 10, 139, 10], 0, 0);
+		assert_eq!(next.cur.x, 20.0);
 	}
 
 	#[test]

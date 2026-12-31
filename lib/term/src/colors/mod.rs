@@ -335,7 +335,7 @@ impl Which {
 
 /// A program's override of one dynamic color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Dyn {
+pub enum ProgramColor {
 	/// Not overridden: the configured color applies.
 	#[default]
 	NotSet,
@@ -346,13 +346,24 @@ enum Dyn {
 	Rgb(Rgb8),
 }
 
+/// The colors a program gave the cursor (OSC 12, OSC 21 `cursor` and
+/// `cursor_text`), which renderers draw it in over their theme's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorColors {
+	/// The cursor; [`ProgramColor::Special`] swaps the colors of the cell
+	/// under it, whatever `text` is.
+	pub fill: ProgramColor,
+	/// The text under it; [`ProgramColor::Special`] is the cell's background.
+	pub text: ProgramColor,
+}
+
 /// Everything a program can change about the terminal's colors: the overridden
 /// dynamic colors, the live 256-color table and the transparent-color
 /// overrides. This is what the color stack pushes and pops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct State {
-	/// One [`Dyn`] per [`Which`].
-	dynamic:     [Dyn; 7],
+	/// One [`ProgramColor`] per [`Which`].
+	dynamic:     [ProgramColor; 7],
 	/// The live 256-color table.
 	table:       [Rgb8; PALETTE_LEN],
 	/// Indexed colors set by the program, even when equal to the old theme.
@@ -365,7 +376,7 @@ impl State {
 	/// An unmodified copy of `theme`.
 	const fn from_theme(theme: &Theme) -> Self {
 		Self {
-			dynamic:     [Dyn::NotSet; 7],
+			dynamic:     [ProgramColor::NotSet; 7],
 			table:       theme.palette,
 			overridden:  [0; PALETTE_LEN / u64::BITS as usize],
 			transparent: [None; TRANSPARENT_SLOTS],
@@ -397,7 +408,7 @@ impl State {
 impl Default for State {
 	fn default() -> Self {
 		Self {
-			dynamic:     [Dyn::NotSet; 7],
+			dynamic:     [ProgramColor::NotSet; 7],
 			table:       [Rgb8::BLACK; PALETTE_LEN],
 			overridden:  [u64::MAX; PALETTE_LEN / u64::BITS as usize],
 			transparent: [None; TRANSPARENT_SLOTS],
@@ -530,7 +541,7 @@ impl Palette {
 	#[must_use]
 	pub const fn default_fg(&self) -> Rgb8 {
 		match self.state.dynamic[Which::Foreground.index()] {
-			Dyn::Rgb(color) => color,
+			ProgramColor::Rgb(color) => color,
 			_ => self.theme.foreground,
 		}
 	}
@@ -539,7 +550,7 @@ impl Palette {
 	#[must_use]
 	pub const fn default_bg(&self) -> Rgb8 {
 		match self.state.dynamic[Which::Background.index()] {
-			Dyn::Rgb(color) => color,
+			ProgramColor::Rgb(color) => color,
 			_ => self.theme.background,
 		}
 	}
@@ -555,6 +566,21 @@ impl Palette {
 	#[must_use]
 	pub const fn cursor_text(&self) -> Option<Rgb8> {
 		self.dynamic(Which::CursorText)
+	}
+
+	/// The colors the program gave the cursor, apart from the theme's.
+	#[must_use]
+	pub const fn cursor_colors(&self) -> CursorColors {
+		CursorColors {
+			fill: self.state.dynamic[Which::Cursor.index()],
+			text: self.state.dynamic[Which::CursorText.index()],
+		}
+	}
+
+	/// Puts back the cursor colors a snapshot kept.
+	pub(crate) const fn restore_cursor_colors(&mut self, colors: CursorColors) {
+		self.state.dynamic[Which::Cursor.index()] = colors.fill;
+		self.state.dynamic[Which::CursorText.index()] = colors.text;
 	}
 
 	/// The selection foreground; `None` means reverse video.
@@ -711,12 +737,12 @@ impl Palette {
 					let color = self.dynamic(which).unwrap_or(Rgb8::BLACK);
 					replies.push(format!("{code};{}", serialize_16(color)));
 				} else if code >= 100 || value.is_empty() {
-					self.state.dynamic[slot] = Dyn::NotSet;
+					self.state.dynamic[slot] = ProgramColor::NotSet;
 				} else if let Some(color) = kitty::parse(value) {
-					self.state.dynamic[slot] = Dyn::Rgb(color);
+					self.state.dynamic[slot] = ProgramColor::Rgb(color);
 				} else {
 					// kitty resets the color when it cannot parse the value.
-					self.state.dynamic[slot] = Dyn::NotSet;
+					self.state.dynamic[slot] = ProgramColor::NotSet;
 				}
 			}
 		}
@@ -834,9 +860,9 @@ impl Palette {
 	/// The effective value of a dynamic color; `None` means "dynamic".
 	const fn dynamic(&self, which: Which) -> Option<Rgb8> {
 		match self.state.dynamic[which.index()] {
-			Dyn::Special => None,
-			Dyn::Rgb(color) => Some(color),
-			Dyn::NotSet => match which {
+			ProgramColor::Special => None,
+			ProgramColor::Rgb(color) => Some(color),
+			ProgramColor::NotSet => match which {
 				Which::Foreground => Some(self.theme.foreground),
 				Which::Background => Some(self.theme.background),
 				Which::Cursor => self.theme.cursor,
@@ -865,7 +891,7 @@ impl Palette {
 		if !separated {
 			// Reset to the configured value.
 			if let Some(which) = which {
-				self.state.dynamic[which.index()] = Dyn::NotSet;
+				self.state.dynamic[which.index()] = ProgramColor::NotSet;
 				self.dirty = true;
 			} else if let Some(index) = index {
 				self.state.set_indexed(index, None, &self.theme);
@@ -890,7 +916,7 @@ impl Palette {
 			if let Some(which) = which
 				&& which.nullable()
 			{
-				self.state.dynamic[which.index()] = Dyn::Special;
+				self.state.dynamic[which.index()] = ProgramColor::Special;
 				self.dirty = true;
 			} else if let Some(index) = index {
 				self.state.set_indexed(index, None, &self.theme);
@@ -901,7 +927,7 @@ impl Palette {
 		if let Some(which) = which
 			&& let Some(color) = kitty::parse(color_spec)
 		{
-			self.state.dynamic[which.index()] = Dyn::Rgb(color);
+			self.state.dynamic[which.index()] = ProgramColor::Rgb(color);
 			self.dirty = true;
 		} else if let Some(index) = index
 			&& let Some(color) = kitty::parse(color_spec)

@@ -101,6 +101,11 @@ configuration directory and `<state>` its state directory:
 | Windows | `%APPDATA%\Tern` | `%LOCALAPPDATA%\Tern` |
 | Any, with `TERN_CONFIG_DIR` set | `$TERN_CONFIG_DIR` | `$TERN_CONFIG_DIR` |
 
+`TERN_CONFIG_DIR` does not move Tern's cache folder, which stays
+`~/Library/Caches/Tern` on macOS, `$XDG_CACHE_HOME/tern` (`~/.cache/tern`)
+on Linux and `%LOCALAPPDATA%\Tern` on Windows. Logs have
+[a variable of their own](runtime.md#logs).
+
 ### The plugins folder
 
 Packages live in `<config>/plugins/`; `tern plugin dir` prints it. On iOS

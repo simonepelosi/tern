@@ -48,6 +48,14 @@ impl std::fmt::Display for Corrupt {
 
 impl std::error::Error for Corrupt {}
 
+/// Most wire bytes a snapshot's page, tail or grid may hold: they come from
+/// outside, and a few can inflate to any size.
+const MAX_UNPACKED: usize = 32 << 20;
+
+/// Most lines a snapshot's page, tail or grid may hold (a grid has at most
+/// `u16::MAX` rows).
+const MAX_UNPACKED_LINES: usize = 1 << 16;
+
 /// Segment flag: every cell is plain text.
 const SEG_PLAIN: u8 = 1;
 /// Segment flag: the pen follows (else the previous segment's).
@@ -1547,7 +1555,8 @@ impl Codec {
 				decompress_utf8bp_into(packed, &mut out)?;
 				Ok(out)
 			},
-			Self::Deflate => miniz_oxide::inflate::decompress_to_vec(packed).map_err(|_| Corrupt),
+			Self::Deflate => miniz_oxide::inflate::decompress_to_vec_with_limit(packed, MAX_UNPACKED)
+				.map_err(|_| Corrupt),
 		}
 	}
 
@@ -1563,7 +1572,7 @@ impl Codec {
 				Ok(())
 			},
 			Self::Deflate => {
-				*out = miniz_oxide::inflate::decompress_to_vec(packed).map_err(|_| Corrupt)?;
+				*out = self.decompress(packed)?;
 				Ok(())
 			},
 		}
@@ -2003,9 +2012,10 @@ pub(crate) fn decompress_live_lz4_into(packed: &[u8], out: &mut Vec<u8>) -> Resu
 pub(crate) fn decode_packed(codec: Codec, packed: &[u8]) -> Result<Vec<Line>, Corrupt> {
 	match codec {
 		Codec::Wire => decode_lines(packed),
-		Codec::WireLz4 | Codec::WireHuff | Codec::WireUtf8Bp | Codec::Deflate => {
+		Codec::WireLz4 | Codec::WireHuff | Codec::WireUtf8Bp => {
 			decode_lines(&codec.decompress(packed)?)
 		},
+		Codec::Deflate => unpack_lines(packed),
 		Codec::Live => decode_live(packed),
 		Codec::LiveLz4 | Codec::LiveHuff | Codec::LiveUtf8Bp => {
 			decode_live(&codec.decompress(packed)?)
@@ -2355,6 +2365,23 @@ pub(crate) fn decode_lines(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 	Ok(lines)
 }
 
+/// [`decode_lines`] for bytes from outside (a snapshot's page, tail or grid),
+/// refusing more than any real one holds.
+pub(crate) fn decode_untrusted(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
+	if raw.len() > MAX_UNPACKED {
+		return Err(Corrupt);
+	}
+	let mut r = Reader::new(raw);
+	let mut lines = Vec::new();
+	while !r.done() {
+		if lines.len() == MAX_UNPACKED_LINES {
+			return Err(Corrupt);
+		}
+		lines.push(r.line()?);
+	}
+	Ok(lines)
+}
+
 /// The lines [`encode_live`] packed.
 pub(crate) fn decode_live(raw: &[u8]) -> Result<Vec<Line>, Corrupt> {
 	let mut r = Reader::new(raw);
@@ -2518,7 +2545,7 @@ pub(crate) fn pack_lines<'a>(lines: impl IntoIterator<Item = &'a Line>) -> Box<[
 
 /// The lines [`pack_lines`] packed.
 pub(crate) fn unpack_lines(packed: &[u8]) -> Result<Vec<Line>, Corrupt> {
-	decode_lines(&Codec::Deflate.decompress(packed)?)
+	decode_untrusted(&Codec::Deflate.decompress(packed)?)
 }
 
 /// The exit statuses `lines`' prompt bars keep, each with its line's index:
@@ -2584,6 +2611,16 @@ mod tests {
 		let mut w = Writer::default();
 		encode_live(&mut w, &lines);
 		assert_eq!(decode_live(&w.0), Ok(lines));
+	}
+
+	#[test]
+	fn snapshot_lines_that_inflate_without_bound_are_corrupt() {
+		// Two zero bytes are one empty line.
+		let tail = |bytes: usize| unpack_lines(&Codec::Deflate.compress(&vec![0; bytes]));
+		assert_eq!(tail(2 * MAX_UNPACKED_LINES).map(|lines| lines.len()), Ok(MAX_UNPACKED_LINES));
+		assert_eq!(tail(2 * (MAX_UNPACKED_LINES + 1)), Err(Corrupt));
+		let bomb = Codec::Deflate.compress(&vec![0; MAX_UNPACKED + 1]);
+		assert_eq!(Codec::Deflate.decompress(&bomb), Err(Corrupt));
 	}
 
 	#[test]

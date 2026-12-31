@@ -905,12 +905,13 @@ impl<'input> Parser<'input> {
 		if options.nodes_limit == 0 {
 			return Err(Error::NodesLimitExceeded(0));
 		}
-		// One vectorized pass sizes both arenas so neither reallocates: every
-		// node but the root starts at or right before a `<`, and every attribute
-		// has an `=`.
+		// One vectorized pass sizes both arenas so typical documents do not
+		// reallocate: every node but the root starts at or right before a `<`,
+		// and every attribute has an `=`. Text may hold any number of `=`, so
+		// the node capacity bounds the attributes too.
 		let (tags, equals) = count_markup(text.as_bytes());
 		let node_capacity = (2 * tags + 2).min(options.nodes_limit as usize);
-		let attribute_capacity = equals;
+		let attribute_capacity = equals.min(node_capacity.saturating_mul(4));
 		let mut nodes = Vec::with_capacity(node_capacity);
 		nodes.push(NodeData {
 			kind:         Kind::Root,
@@ -2597,5 +2598,42 @@ mod tests {
 			Document::parse_with_options(xml, options),
 			Err(Error::NodesLimitExceeded(_))
 		));
+	}
+
+	#[test]
+	fn upfront_attribute_capacity_ignores_equals_in_text() {
+		use std::fmt::Write as _;
+
+		let equals_text = format!("<r>{}</r>", "=".repeat(1_000_000));
+		let limited = ParsingOptions { nodes_limit: 3, ..ParsingOptions::default() };
+		let doc = Document::parse_with_options(&equals_text, limited).unwrap();
+		assert_eq!(doc.attributes.len(), 0);
+		assert!(
+			doc.attributes.capacity() <= 12,
+			"attribute capacity {} should be bounded by nodes_limit",
+			doc.attributes.capacity()
+		);
+
+		let doc_default = Document::parse(&equals_text).unwrap();
+		assert_eq!(doc_default.attributes.len(), 0);
+		assert!(
+			doc_default.attributes.capacity() <= 24,
+			"attribute capacity {} should be bounded under default options",
+			doc_default.attributes.capacity()
+		);
+
+		let max_limit = ParsingOptions { nodes_limit: u32::MAX, ..ParsingOptions::default() };
+		let doc_max = Document::parse_with_options(&equals_text, max_limit).unwrap();
+		assert!(doc_max.attributes.capacity() <= 24);
+
+		let mut many_attrs = String::from("<r");
+		for i in 0..32 {
+			write!(many_attrs, " a{i}='é={i}'").unwrap();
+		}
+		many_attrs.push_str("/>");
+		let tight = ParsingOptions { nodes_limit: 2, ..ParsingOptions::default() };
+		let doc_many = Document::parse_with_options(&many_attrs, tight).unwrap();
+		assert_eq!(doc_many.root_element().attributes().len(), 32);
+		assert_eq!(doc_many.root_element().attribute("a31"), Some("é=31"));
 	}
 }

@@ -343,7 +343,14 @@ const HOST_KEYS: stencil_net::KeyFiles = stencil_net::KeyFiles {
 	cert_name: "tern",
 };
 
+/// Where the macOS system remote service and its login helper write their
+/// rotating logs: launchd starts system daemons without `HOME`.
+#[cfg(all(unix, desktop))]
+pub const MACOS_SYSTEM_LOG_DIR: &str = "/Library/Logs/Tern";
+
 pub use service::{Service, Upgrade};
+#[cfg(native)]
+pub(crate) use spec::remove_replaced;
 pub use spec::{
 	DEFAULT_PORT, EndpointId, HostSpec, ParseError, SavedHost, add_host, escape_user, forget_host,
 	hosts, last_shown, move_host, picked_window, remove_host, rename_host, saved_name,
@@ -411,6 +418,47 @@ mod setup;
 // Connections the host makes for a client, over the link.
 #[cfg(native)]
 mod tunnel;
+
+/// Whether losing a reply stream can leave the terminal mirrors in sync.
+#[cfg(native)]
+const fn media_route(route: super::wire::Route) -> bool {
+	matches!(route, super::wire::Route::Screen(_) | super::wire::Route::Audio(_))
+}
+
+/// A connected host and client for reply-stream tests.
+#[cfg(all(test, desktop))]
+async fn loopback_link() -> (stencil_net::Conn, stencil_net::Conn) {
+	use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+	use noq::Endpoint;
+	use stencil_net::{Conn, NodeKey, tls};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let host = NodeKey::load_or_create(dir.path(), HOST_KEYS).expect("host key");
+	let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+	let options = profile::tls(Duration::from_secs(5), true);
+	let server =
+		Endpoint::server(tls::server_config(&host, &options).expect("config"), bind).expect("bind");
+	let client = Endpoint::client(bind).expect("client");
+	let config = tls::client_config(vec![host.fingerprint().to_owned()], Arc::default(), &options)
+		.expect("client config");
+	let connect = client
+		.connect_with(config, server.local_addr().expect("addr"), "tern")
+		.expect("connect");
+	let (host, peer) = tokio::join!(
+		async {
+			server
+				.accept()
+				.await
+				.expect("connection")
+				.await
+				.expect("handshake")
+		},
+		connect,
+	);
+	(Conn::from(host), Conn::from(peer.expect("handshake")))
+}
+
 /// `known_hosts` in Tern's config directory: the host keys it pins.
 #[cfg(native)]
 pub fn known_hosts_path() -> Option<std::path::PathBuf> {

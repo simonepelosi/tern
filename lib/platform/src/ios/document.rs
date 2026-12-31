@@ -148,7 +148,8 @@ impl Document {
 		DRect { w: caret.w.max(1.0), ..caret }
 	}
 
-	/// Whether writing that starts at `at` goes to the focused field.
+	/// Whether `at` is inside the focused field's box, where touches and
+	/// writing go to it unless the app shows something over it.
 	pub fn writes_at(&self, at: DVec2) -> bool {
 		self
 			.field()

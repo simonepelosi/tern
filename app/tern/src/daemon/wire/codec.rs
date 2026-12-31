@@ -2,8 +2,10 @@
 
 use super::*;
 
-impl From<&Request> for pb::Request {
-	fn from(request: &Request) -> Self {
+impl TryFrom<&Request> for pb::Request {
+	type Error = io::Error;
+
+	fn try_from(request: &Request) -> io::Result<Self> {
 		use request::Kind;
 		let kind = match request {
 			Request::Hello { version, identity, kind, window, fresh, every, native } => {
@@ -201,14 +203,9 @@ impl From<&Request> for pb::Request {
 			Request::PluginLocale(locale) => {
 				Kind::PluginLocale(request::PluginLocale { tag: locale.tag().to_owned() })
 			},
-			Request::PluginUiInput { pane, input } => Kind::PluginUiInput(request::PluginUiInput {
-				pane:     *pane,
-				epoch:    input.epoch,
-				headless: input.headless,
-				// A bound or sent event is valid by construction; an empty
-				// packet is dropped as malformed by the daemon.
-				event:    input.event.encode().unwrap_or_default().into(),
-			}),
+			Request::PluginUiInput { pane, input, writer, sequence } => {
+				PluginInput::new(*pane, input)?.kind(*writer, *sequence)
+			},
 			Request::PluginUiSync { pane, headless } => {
 				Kind::PluginUiSync(request::PluginUiSync { pane: *pane, headless: *headless })
 			},
@@ -344,7 +341,7 @@ impl From<&Request> for pb::Request {
 				})
 			},
 		};
-		Self { kind: Some(kind) }
+		Ok(Self { kind: Some(kind) })
 	}
 }
 
@@ -522,8 +519,10 @@ impl TryFrom<pb::Request> for Request {
 				stencil_i18n::Locale::parse(&m.tag).map_err(|_| DecodeError::Malformed)?,
 			),
 			Kind::PluginUiInput(m) => Self::PluginUiInput {
-				pane:  m.pane,
-				input: tern_plugins::replica::UiInput {
+				pane:     m.pane,
+				writer:   m.writer,
+				sequence: m.sequence,
+				input:    tern_plugins::replica::UiInput {
 					epoch:    m.epoch,
 					headless: m.headless,
 					event:    tern_plugins::replica::UiEvent::decode(&m.event)
@@ -633,19 +632,26 @@ impl TryFrom<pb::Request> for Request {
 }
 
 impl Request {
-	/// The message as a frame payload.
+	/// The message as a frame payload. An invalid plugin event becomes a
+	/// request without a kind, which peers ignore ([`DecodeError::Unknown`]).
 	pub fn encode(&self) -> Vec<u8> {
 		let _span = tracing::trace_span!("daemon_wire_encode").entered();
-		pb::Request::from(self).encode_to_vec()
+		match pb::Request::try_from(self) {
+			Ok(request) => request.encode_to_vec(),
+			Err(error) => {
+				tracing::warn!(%error, "dropping invalid plugin input");
+				Vec::new()
+			},
+		}
 	}
 
 	/// The message as a whole frame (length prefix and payload), built once.
 	///
 	/// # Errors
-	/// When the payload passes `u32::MAX` bytes.
+	/// When a plugin event is invalid or the payload passes `u32::MAX` bytes.
 	pub fn frame(&self) -> io::Result<Bytes> {
 		let _span = tracing::trace_span!("daemon_wire_encode").entered();
-		encode_frame(&pb::Request::from(self))
+		encode_frame(&pb::Request::try_from(self)?)
 	}
 
 	/// Decodes a frame payload; its byte strings are slices of `payload`,
@@ -833,6 +839,9 @@ impl From<&Reply> for pb::Reply {
 				catalog: catalog.clone(),
 				plugin:  plugin.clone(),
 			}),
+			&Reply::PluginUiAck { sequence, accepted } => {
+				Kind::PluginUiAck(reply::PluginUiAck { sequence, accepted })
+			},
 			Reply::UiFrame { pane, packet } => {
 				Kind::UiFrame(reply::UiFrame { pane: *pane, packet: packet.clone() })
 			},
@@ -1142,6 +1151,7 @@ impl TryFrom<pb::Reply> for Reply {
 				event: stencil_screen::proto::Event::decode(&m.event).map_err(screen_error)?,
 			},
 			Kind::Plugins(m) => Self::Plugins { id: m.id, catalog: m.catalog, plugin: m.plugin },
+			Kind::PluginUiAck(m) => Self::PluginUiAck { sequence: m.sequence, accepted: m.accepted },
 			Kind::UiFrame(m) => Self::UiFrame { pane: m.pane, packet: m.packet },
 			Kind::BundledFrame(m) => Self::BundledFrame { view: m.view, packet: m.packet },
 			Kind::CapAnswer(m) => Self::CapAnswer { ticket: m.ticket, ok: m.ok, value: m.value },
@@ -1494,6 +1504,18 @@ impl From<&State> for pb::State {
 			theme:      Some(pb::Theme::from(&state.theme)),
 			surfaces:   state.surfaces.map(pb::SurfaceEnv::from),
 			panes:      state.panes.iter().map(pb::PaneState::from).collect(),
+			showing:    state
+				.showing
+				.iter()
+				.map(|(who, showing)| pb::Showing {
+					principal: who.principal.clone(),
+					method:    pb::Method::from(who.method) as i32,
+					user:      who.user.clone(),
+					space:     showing.space,
+					active:    showing.active,
+					recent:    showing.recent.iter().copied().collect(),
+				})
+				.collect(),
 		}
 	}
 }
@@ -1514,6 +1536,16 @@ impl TryFrom<pb::State> for State {
 				.into_iter()
 				.map(PaneState::try_from)
 				.collect::<Result<_, _>>()?,
+			showing:    pb
+				.showing
+				.into_iter()
+				.map(|s| {
+					let method = method_of(s.method)?;
+					let who = Actor { principal: s.principal, method, user: s.user };
+					let recent = s.recent.into_iter().collect();
+					Ok((who, Showing { space: s.space, active: s.active, recent }))
+				})
+				.collect::<Result<_, DecodeError>>()?,
 		})
 	}
 }

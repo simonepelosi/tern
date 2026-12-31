@@ -427,34 +427,34 @@ impl VideoView {
 			NodeId::default(),
 		);
 		let root = ui!(retain doc, parent =>
-			<div class="ed-video" tabindex="0" role="region" aria-label="Video player">
+			<div class="ed-video" tabindex="0" role="region" aria-label={stencil_i18n::tr!("av.video_player")}>
 				<div ref={&mut stage} class="ed-video-stage"/>
 				<div ref={&mut hud} class="ed-video-hud" data-tip-clear="bar">
-					<div ref={&mut scrub} class="ed-video-scrub" role="slider" aria-label="Seek timeline"/>
+					<div ref={&mut scrub} class="ed-video-scrub" role="slider" aria-label={stencil_i18n::tr!("av.seek_timeline")}/>
 					<div class="ed-video-row">
-						<button ref={&mut play_btn} class="ed-av-play" title="Play" aria-label="Play"/>
+						<button ref={&mut play_btn} class="ed-av-play" title={stencil_i18n::tr!("av.play")} aria-label={stencil_i18n::tr!("av.play")}/>
 						<div class="ed-av-group ed-av-steps">
-							<button ref={&mut prev_btn} class="ed-av-btn" title="Previous frame (,)" aria-label="Previous frame"/>
-							<button ref={&mut next_btn} class="ed-av-btn" title="Next frame (.)" aria-label="Next frame"/>
+							<button ref={&mut prev_btn} class="ed-av-btn" title={stencil_i18n::tr!("av.previous_frame_hint")} aria-label={stencil_i18n::tr!("av.previous_frame")}/>
+							<button ref={&mut next_btn} class="ed-av-btn" title={stencil_i18n::tr!("av.next_frame_hint")} aria-label={stencil_i18n::tr!("av.next_frame")}/>
 						</div>
 						<div class="ed-av-group ed-av-volume">
-							<button ref={&mut mute_btn} class="ed-av-btn" title="Mute" aria-label="Toggle mute"/>
-							<div ref={&mut vol_bar} class="ed-av-vol" role="slider" aria-label="Volume"/>
+							<button ref={&mut mute_btn} class="ed-av-btn" title={stencil_i18n::tr!("av.mute")} aria-label={stencil_i18n::tr!("av.toggle_mute")}/>
+							<div ref={&mut vol_bar} class="ed-av-vol" role="slider" aria-label={stencil_i18n::tr!("av.volume")}/>
 						</div>
 						<span ref={&mut time_el} class="ed-av-time">"00:00 / --:--"</span>
 						<span class="ed-av-sp"/>
 						<div class="ed-av-group ed-av-opts">
-							<button ref={&mut rate_btn} class="ed-av-rate" title="Playback speed" aria-label="Playback speed">"1×"</button>
-							<button ref={&mut loop_btn} class="ed-av-btn" title="Loop" aria-label="Toggle loop"/>
+							<button ref={&mut rate_btn} class="ed-av-rate" title={stencil_i18n::tr!("av.playback_speed")} aria-label={stencil_i18n::tr!("av.playback_speed")}>"1×"</button>
+							<button ref={&mut loop_btn} class="ed-av-btn" title={stencil_i18n::tr!("media_image.loop")} aria-label={stencil_i18n::tr!("av.toggle_loop")}/>
 						</div>
 						<div ref={&mut full} class="ed-av-group ed-video-full">
-							<button ref={&mut full_btn} class="ed-av-btn" title="Full screen (f)" aria-label="Full screen"/>
+							<button ref={&mut full_btn} class="ed-av-btn" title={stencil_i18n::tr!("av.full_screen_hint")} aria-label={stencil_i18n::tr!("av.full_screen")}/>
 						</div>
 					</div>
 				</div>
 				<div ref={&mut error_box} class="ed-av-error ed-off" role="alert">
 					<span ref={&mut err_ic} class="ed-av-error-ic"/>
-					<div class="ed-av-error-t">"Cannot play video"</div>
+					<div class="ed-av-error-t">{stencil_i18n::tr!("av.cannot_play_video")}</div>
 					<div ref={&mut error_detail} class="ed-av-error-s"/>
 				</div>
 			</div>
@@ -474,8 +474,8 @@ impl VideoView {
 		doc.toggle_class(full, "ed-off", large.is_none());
 		if large == Some(true) {
 			decorative_icon(doc, Icon::Shrink, full_btn);
-			doc.set_attr(full_btn, "title", "Exit full screen (f)");
-			doc.set_attr(full_btn, "aria-label", "Exit full screen");
+			doc.set_attr(full_btn, "title", stencil_i18n::tr!("av.exit_full_screen_hint"));
+			doc.set_attr(full_btn, "aria-label", stencil_i18n::tr!("av.exit_full_screen"));
 		} else {
 			decorative_icon(doc, Icon::Expand, full_btn);
 		}
@@ -943,8 +943,12 @@ impl VideoView {
 		if playing != self.shown_playing {
 			self.shown_playing = playing;
 			set_button_icon(doc, self.play_btn, if playing { Icon::Pause } else { Icon::Play });
-			let label = if playing { "Pause" } else { "Play" };
-			doc.set_attr(self.play_btn, "title", label);
+			let label = if playing {
+				stencil_i18n::tr!("av.pause")
+			} else {
+				stencil_i18n::tr!("av.play")
+			};
+			doc.set_attr(self.play_btn, "title", label.clone());
 			doc.set_attr(self.play_btn, "aria-label", label);
 			doc.toggle_class(self.root, "playing", playing);
 			self.sync_hud(doc);
@@ -953,8 +957,12 @@ impl VideoView {
 			self.shown_muted = muted;
 			set_button_icon(doc, self.mute_btn, if muted { Icon::VolumeX } else { Icon::Volume });
 			doc.toggle_class(self.mute_btn, "on", muted);
-			let label = if muted { "Unmute" } else { "Mute" };
-			doc.set_attr(self.mute_btn, "title", label);
+			let label = if muted {
+				stencil_i18n::tr!("av.unmute")
+			} else {
+				stencil_i18n::tr!("av.mute")
+			};
+			doc.set_attr(self.mute_btn, "title", label.clone());
 			doc.set_attr(self.mute_btn, "aria-label", label);
 		}
 		if looping != self.shown_looping {

@@ -2,6 +2,7 @@
 //! joins their ink to the dock's capsule through `-stencil-bridge` in
 //! `dock.css`.
 
+use stencil_math::Vec2;
 use stencil_ui::{Document, NodeId, css::Length, gfx::Rect};
 
 use super::{Tern, palette, picker, tabbar, theme_picker};
@@ -37,9 +38,10 @@ pub fn anchor(x: f32, left: f32, width: f32) -> Length {
 /// The popover stands on the dock's top edge (`.docked`), its left edge at
 /// the control's or the press's, kept over the dock's flat top or on one of
 /// its ends (never part-way round the capsule's corner), with `--dock-anchor`
-/// aimed at the invoker's center. The island presents the box above the
-/// control on a short neck; one taller than the available room stays where it
-/// opened.
+/// aimed at the invoker's center. A tab still sliding over
+/// ([`tabbar::shift`]) counts as where it comes to rest, so the popover
+/// doesn't follow it there. The island presents the box above the control on
+/// a short neck; one taller than the available room stays where it opened.
 pub fn seat(app: &mut Tern, root: NodeId, invoker: Option<NodeId>, x: f32, y: f32) -> bool {
 	use stencil_ui::top_layer::{Anchor, AnchorPlacement, AnchorSizing};
 	if super::shell::layout(app) != Some(Layout::Dock) {
@@ -60,16 +62,23 @@ pub fn seat(app: &mut Tern, root: NodeId, invoker: Option<NodeId>, x: f32, y: f3
 			.style(root)
 			.var("--dock-control-width", Length::Px(dock.h * 0.7 / zoom));
 	}
+	let sliding = invoker
+		.map(|n| (n, tabbar::shift(app, n)))
+		.filter(|&(_, by)| by != Vec2::ZERO);
+	let (anchor, control) = match sliding {
+		Some((tab, by)) => (Anchor::Rect(app.ui.rect_now(tab).translate(-by)), None),
+		None => (Anchor::Point([x, y].into()), invoker),
+	};
 	app.ui.observe_layer_anchor(root, seated);
 	app.ui.set_layer_anchor_sizing(
 		root,
 		Some(AnchorPlacement {
-			anchor: Anchor::Point([x, y].into()),
+			anchor,
 			prefer: stencil_ui::placement::Side::Below,
-			gap:    0.0,
+			gap: 0.0,
 			margin: 8.0,
 		}),
-		AnchorSizing::Joined { edge, control: invoker, ceiling: None, stretch: false, min_room: 0.0 },
+		AnchorSizing::Joined { edge, control, ceiling: None, stretch: false, min_room: 0.0 },
 	);
 	true
 }

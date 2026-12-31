@@ -6,7 +6,8 @@
 //!   --sessions] [--model <model>] [--effort <level>] [--mode <mode>] [--prompt
 //!   <text>] [--add-dir <path>]…` opens agent `id`'s chat; `tern acp --resume
 //!   <id>:<session>` (or `--fork`, with `--handoff <token>` naming what the
-//!   fork handed over) is how the daemon reopens one.
+//!   fork handed over) is how the daemon reopens one, after the flags of the
+//!   agent's own it was typed with and may keep ([`Forward::resume`]).
 //! - Sessions get Settings › Agents' MCP servers for the agent
 //!   ([`mcp_servers`]), Tern's own feedback one ([`crate::mcp`]) among them
 //!   when it is on, and the `--add-dir` directories, which a `/fork` hands its
@@ -38,6 +39,7 @@ use stencil_acp::{
 	catalog::{self, Agent, Custom, Inputs},
 	registry,
 };
+use stencil_os::user::Env;
 use tern_acpchat::{Exit, ForkHook, ForkRequest, Forward, Launch, Start, Target};
 
 use self::args::Invocation;
@@ -128,9 +130,19 @@ pub fn main() -> ExitCode {
 	}
 }
 
+/// Where this user's agents are: adapters in `agents/` under Tern's state
+/// directory ([`crate::daemon::state_dir`]), the registry in `acp/` under its
+/// cache directory. `None` without a home directory.
+pub(crate) fn dirs() -> Option<Dirs> {
+	Some(Dirs {
+		agents: crate::daemon::state_dir()?.join("agents"),
+		cache:  Env::current().cache_dir("Tern")?.join("acp"),
+	})
+}
+
 /// `tern acp <id> …`: agent `id`'s chat.
 fn direct(id: &str, chat: Chat) -> ExitCode {
-	let Some(dirs) = Dirs::current() else {
+	let Some(dirs) = dirs() else {
 		stencil_trace::errln!("{}", stencil_i18n::tr!("cli.acp_mod.no_home_directory"));
 		return ExitCode::FAILURE;
 	};
@@ -180,7 +192,7 @@ fn direct(id: &str, chat: Chat) -> ExitCode {
 /// Every agent `tern acp AGENT` takes for this user ([`detect`] under their
 /// settings); none without a home directory. `tern __complete` offers them.
 pub(crate) fn agents() -> Vec<Agent> {
-	let Some(dirs) = Dirs::current() else {
+	let Some(dirs) = dirs() else {
 		return Vec::new();
 	};
 	let path = std::env::var_os("PATH").unwrap_or_default();

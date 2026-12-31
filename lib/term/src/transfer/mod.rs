@@ -822,14 +822,21 @@ fn set_mode(path: &Path, mode: u32, symlink: bool) -> io::Result<()> {
 /// Sets the modification and access time of a path from nanoseconds since the
 /// epoch, optionally on a symlink itself.
 fn set_times(path: &Path, nanos: i64, symlink: bool) -> io::Result<()> {
+	#[cfg(not(unix))]
+	if symlink {
+		return Ok(());
+	}
+	let since = Duration::from_nanos(nanos.unsigned_abs());
+	let time = if nanos < 0 {
+		std::time::UNIX_EPOCH.checked_sub(since)
+	} else {
+		std::time::UNIX_EPOCH.checked_add(since)
+	};
+	let Some(time) = time else {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "timestamp out of range"));
+	};
 	#[cfg(unix)]
 	{
-		let since = Duration::from_nanos(nanos.unsigned_abs());
-		let time = if nanos < 0 {
-			std::time::UNIX_EPOCH - since
-		} else {
-			std::time::UNIX_EPOCH + since
-		};
 		let times = std::fs::FileTimes::new()
 			.set_accessed(time)
 			.set_modified(time);
@@ -841,12 +848,6 @@ fn set_times(path: &Path, nanos: i64, symlink: bool) -> io::Result<()> {
 	}
 	#[cfg(not(unix))]
 	{
-		if symlink {
-			return Ok(());
-		}
-		let seconds = nanos.div_euclid(1_000_000_000) as u64;
-		let sub = nanos.rem_euclid(1_000_000_000) as u32;
-		let time = std::time::UNIX_EPOCH + std::time::Duration::new(seconds, sub);
 		let file = OpenOptions::new().write(true).open(path)?;
 		file.set_times(std::fs::FileTimes::new().set_modified(time))
 	}
@@ -2878,6 +2879,33 @@ mod tests {
 		let meta = std::fs::metadata(&dest).unwrap();
 		assert_eq!(mode_bits(&meta), 0o644, "the requested permissions must be applied");
 		assert_eq!(mtime_nanos(&meta), mtime);
+		let actions = step(&mut t, &[("ac", "finish"), ("id", "s1")]);
+		assert_eq!(dones(&actions), vec![("s1".to_owned(), true)]);
+	}
+
+	#[test]
+	fn incoming_regular_file_accepts_a_pre_epoch_mtime() {
+		let dir = TempDir::new("incoming-pre-epoch");
+		let dest = dir.join("old.bin");
+		let mut t = machine(&dir);
+		step(&mut t, &[("ac", "send"), ("id", "s1")]);
+		answer(&mut t, "s1", true);
+		// 100ns aligned, the resolution Windows file systems store.
+		let mtime = -2_000_000_000_i64;
+		let expected = std::time::UNIX_EPOCH - Duration::from_nanos(mtime.unsigned_abs());
+		let actions = step(&mut t, &[
+			("ac", "file"),
+			("id", "s1"),
+			("fid", "f1"),
+			("n", &b64(&path_to_string(&dest))),
+			("mod", &mtime.to_string()),
+		]);
+		assert_eq!(statuses(&actions), vec![("f1".to_owned(), "STARTED".to_owned(), -1)]);
+		let data = b"pre-epoch";
+		let actions = send_file_data(&mut t, "s1", "f1", data);
+		assert_eq!(one_status(&actions), "OK");
+		assert_eq!(std::fs::read(&dest).unwrap(), data);
+		assert_eq!(std::fs::metadata(&dest).unwrap().modified().unwrap(), expected);
 		let actions = step(&mut t, &[("ac", "finish"), ("id", "s1")]);
 		assert_eq!(dones(&actions), vec![("s1".to_owned(), true)]);
 	}

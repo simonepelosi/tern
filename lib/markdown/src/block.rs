@@ -71,9 +71,13 @@ fn parse_filtered<'a>(
 	let mut machine = Machine::new(src, &lines, defs, opts);
 	machine.window = window;
 	machine.run();
-	let mut m = Mapper { map, parent: BlockSpan::ROOT };
+	let mut m = Mapper { map, parent: BlockSpan::ROOT, next: 0 };
 	let mut mermaid = 0;
 	let mut blocks = machine.children(0, &mut mermaid, &mut m);
+	if let Some(map) = m.map.as_deref_mut().filter(|m| !m.source_order.is_empty()) {
+		map.source_order.push(m.next..map.runs.len());
+		map.source_order.retain(|r| !r.is_empty());
+	}
 	if opts.skip_title && matches!(blocks.first(), Some(Block::Heading { level: 1, .. })) {
 		blocks.remove(0);
 		if let Some(map) = m.map {
@@ -112,6 +116,11 @@ fn drop_first(map: &mut SourceMap) {
 	let runs = first.runs.end - first.runs.start;
 	map.runs
 		.drain(first.runs.start as usize..first.runs.end as usize);
+	map.source_order.retain_mut(|r| {
+		r.start = r.start.saturating_sub(runs as usize);
+		r.end -= runs as usize;
+		r.start < r.end
+	});
 	map.pairs.retain(|p| p.open >= first.runs.end);
 	for pair in &mut map.pairs {
 		pair.open -= runs;
@@ -1656,7 +1665,22 @@ impl<'s, 'a, 'd> Machine<'s, 'a, 'd> {
 				};
 				let mut mermaid = 0;
 				let mut blocks = Vec::new();
+				// Index the title after its lead, including nested panes.
+				let deferred = m
+					.map
+					.as_deref_mut()
+					.filter(|_| !planned.lead.is_empty() && !title.is_empty())
+					.map(|map| {
+						let start = map.blocks[m.parent as usize].runs.start as usize;
+						map.source_order.push(m.next..start);
+						m.next = map.runs.len();
+						start..m.next
+					});
 				self.blocks_of(planned.lead, &mut mermaid, m, &mut blocks);
+				if let (Some(runs), Some(map)) = (deferred, m.map.as_deref_mut()) {
+					map.source_order.extend([m.next..map.runs.len(), runs]);
+					m.next = map.runs.len();
+				}
 				self.blocks_of(&node.children, &mut mermaid, m, &mut blocks);
 				self.blocks_of(&planned.trail, &mut mermaid, m, &mut blocks);
 				m.close(pane, self.line_end(node.last_line));
@@ -2424,6 +2448,8 @@ struct Mapper<'m> {
 	map:    Option<&'m mut SourceMap>,
 	/// Index of the enclosing block.
 	parent: u32,
+	/// First run not yet recorded in source order.
+	next:   usize,
 }
 
 /// An opened container: its index and the enclosing block's.

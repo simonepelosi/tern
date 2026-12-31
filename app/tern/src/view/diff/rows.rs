@@ -845,8 +845,11 @@ fn code(
 			.filter(|(_, r)| r.start <= a)
 			.map_or("", |(t, _)| t.class());
 		let marked = mark.is_some_and(|(ma, mz)| a >= ma && z <= mz && ma < mz);
+		// The mark's tokens share one box: its ends alone are round.
+		let first = marked && mark.is_some_and(|(ma, _)| a == ma);
+		let last = marked && mark.is_some_and(|(_, mz)| z == mz);
 		let hit = hits.iter().any(|&(ha, hz)| a >= ha && z <= hz);
-		(a, &text[a..z], class, marked, hit)
+		(a, &text[a..z], class, marked, first, last, hit)
 	});
 	let mut run = NodeId::default();
 	ui!(patch ui, cell =>
@@ -855,8 +858,8 @@ fn code(
 				if plain {
 					{&text[span]}
 				} else {
-					for (a, piece, class, marked, hit) in pieces, key = a {
-						<span class={class} class:mk={marked} class:fh={hit}>{piece}</span>
+					for (a, piece, class, marked, first, last, hit) in pieces, key = a {
+						<span class={class} class:mk={marked} class:mk-first={first} class:mk-last={last} class:fh={hit}>{piece}</span>
 					}
 				}
 			</span>

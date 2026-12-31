@@ -203,6 +203,7 @@ pub(in crate::view) fn dispatch(app: &mut Tern, id: u64, action: EditorAction) {
 		EditorAction::File(what) => self::action(app, id, what),
 		EditorAction::Edited(tx) => super::code_host::edited(app, id, &tx),
 		EditorAction::SelectionChanged => super::code_host::selection_changed(app, id),
+		EditorAction::SelectionSynced => super::code_host::selection_synced(app, id),
 		EditorAction::Open { target, mods } => super::code_host::open(app, id, &target, mods),
 		EditorAction::OpenWiki { target, beside } => super::wiki::open(app, id, &target, beside),
 		EditorAction::WikiNotes => super::wiki::notes(app, id),
@@ -400,7 +401,7 @@ pub(super) fn paste_image_with(app: &mut Tern, id: u64, image: &stencil_window::
 			super::code_host::edited(app, id, tx);
 		}
 		if !txs.is_empty() {
-			super::code_host::selection_changed(app, id);
+			super::code_host::selection_synced(app, id);
 		}
 		true
 	}

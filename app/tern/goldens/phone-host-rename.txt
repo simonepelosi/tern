@@ -1,5 +1,5 @@
-# Hold the last computer in Hosts and choose Rename. When the keyboard rises,
-# the editor must flip above the row and stay entirely on screen.
+# Hold a middle computer in Hosts and tap Rename with touch. When the keyboard
+# rises, the editor docks cleanly at the bottom above it without flipping mid-air.
 size 390 844 3
 phone
 phone no-host
@@ -14,12 +14,12 @@ click .ph-menu
 wait 600
 click .dw-card
 wait 600
-touch down 1 195 430
+touch down 1 195 268
 wait 600
-touch up 1 195 430
+touch up 1 195 268
 wait 500
-click ".hp-menu [data-key=rename]"
+touch tap 1 195 534
 home-indicator 0
 size 390 470 3
-wait 500
+wait 600
 shot phone-host-rename

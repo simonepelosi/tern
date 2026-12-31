@@ -27,16 +27,20 @@ use super::{
 	pass::{self, Target},
 	stream::{RingBuffer, StreamShared, StreamView},
 	surface::SwapHandle,
-	translation::{self, SourceId},
+	translation,
 };
 use crate::gpu::{
 	BufferUses, Entry, EntryKind, Error, Filter, MAX_GROUPS, SamplerDesc, TextureDesc, TextureWrite,
 	Uses, cache,
+	kept::KeptWgsl,
 	shader::Wgsl,
 	types::{Bind, BufferDesc, LayoutDesc, PipelineDesc, Source},
 };
 
-/// Qualcomm's PCI vendor id: its compiler mislinks labeled varyings.
+/// Qualcomm's PCI vendor id: its compiler mislinks labeled varyings, and
+/// like [`APPLE`] its Vulkan driver can report wrong storage-buffer lengths
+/// (`OpArrayLength`) after a pipeline whose fragment stage reads no storage
+/// buffer.
 const QUALCOMM: u32 = 0x5143;
 
 /// Apple's PCI vendor id, which MoltenVK reports (under the Android emulator
@@ -1011,15 +1015,7 @@ pub struct Shader(pub Arc<ShaderInner>);
 /// What a [`Shader`] is.
 pub struct ShaderInner {
 	core:    Arc<Core>,
-	/// The shader cache folder its translations are kept in, if any.
-	dir:     Option<Cow<'static, Path>>,
-	/// The digest of its WGSL, naming its translations in the shader cache.
-	digest:  SourceId,
-	/// The WGSL, while it is not parsed: the shader cache knew it valid, so
-	/// it parses when a stage is not in the cache.
-	source:  Option<(Box<str>, Box<str>)>,
-	/// The parsed WGSL module, once a stage needed it.
-	wgsl:    OnceLock<Result<Wgsl, Error>>,
+	wgsl:    KeptWgsl,
 	/// Cached `vk::ShaderModule`s per `(stage, entry, constants)`.
 	modules: Mutex<HashMap<StageKey, Arc<ModuleFlight>>>,
 }
@@ -1045,22 +1041,6 @@ impl Drop for ShaderInner {
 }
 
 impl ShaderInner {
-	/// The parsed WGSL module, parsed now if [`shader`] left it to the first
-	/// stage the shader cache lacks.
-	fn wgsl(&self) -> Result<&Wgsl, Error> {
-		self
-			.wgsl
-			.get_or_init(|| {
-				let (label, source) = self
-					.source
-					.as_ref()
-					.expect("a shader holds its parsed module or its source");
-				Wgsl::parse(label, source)
-			})
-			.as_ref()
-			.map_err(Clone::clone)
-	}
-
 	/// Where the module of `stage` stands: built, or the one flight every
 	/// caller of its `(stage, entry, constants)` key shares, made here when
 	/// there is none.
@@ -1172,26 +1152,9 @@ fn shader_in(
 	if core.lost() {
 		return Err(Core::gone("shader"));
 	}
-	let digest = SourceId::of(wgsl);
-	let parsed = OnceLock::new();
-	let source = if dir
-		.as_deref()
-		.is_some_and(|dir| translation::validated(digest, dir))
-	{
-		Some((label.into(), wgsl.into()))
-	} else {
-		let _ = parsed.set(Ok(Wgsl::parse(label, wgsl)?));
-		if let Some(dir) = &dir {
-			translation::store_validated(digest, dir);
-		}
-		None
-	};
 	Ok(Shader(Arc::new(ShaderInner {
-		core: Arc::clone(core),
-		dir,
-		digest,
-		source,
-		wgsl: parsed,
+		core:    Arc::clone(core),
+		wgsl:    KeptWgsl::new(label, wgsl, dir)?,
 		modules: Mutex::default(),
 	})))
 }
@@ -1397,15 +1360,16 @@ fn compile_module(
 ) -> Result<vk::ShaderModule, Error> {
 	let core = &*shader.core;
 	let options = spv_options(core);
-	let dir = shader.dir.as_deref();
-	let key = dir.map(|_| translation::stage_key(shader.digest, stage, entry, constants, &options));
+	let dir = shader.wgsl.dir();
+	let digest = shader.wgsl.digest();
+	let key = dir.map(|_| translation::stage_key(digest, stage, entry, constants, &options));
 	let kept = dir
 		.zip(key)
 		.and_then(|(dir, key)| translation::load_stage(key, dir));
 	let words = if let Some(words) = kept {
 		words
 	} else {
-		let words = translate(shader.wgsl()?, &options, stage, entry, constants)?;
+		let words = translate(shader.wgsl.get()?, &options, stage, entry, constants)?;
 		if let Some((dir, key)) = dir.zip(key) {
 			translation::store_stage(key, dir, &words);
 		}
@@ -1419,10 +1383,32 @@ fn compile_module(
 		.map_err(|e| core.error(&format!("shader module `{entry}`"), e))
 }
 
+/// Whether this device runs Qualcomm's proprietary Adreno Vulkan driver
+/// (`QUALCOMM_PROPRIETARY`, or a Vulkan 1.1 driver that reports no driver ID).
+/// Alternate drivers sharing Qualcomm's vendor ID (such as Mesa Turnip) return
+/// `false`.
+pub(super) fn is_qualcomm_proprietary(vendor: u32, driver_id: Option<vk::DriverId>) -> bool {
+	vendor == QUALCOMM && matches!(driver_id, None | Some(vk::DriverId::QUALCOMM_PROPRIETARY))
+}
+
+/// Whether Naga's runtime buffer bounds check (`OpArrayLength`) should be left
+/// off on this device: MoltenVK (`APPLE`) and Qualcomm's proprietary Adreno
+/// Vulkan driver can return wrong buffer lengths after a pipeline whose
+/// fragment stage reads no storage buffer. On Qualcomm (`robust == true`, only
+/// enabled for [`is_qualcomm_proprietary`]), core hardware `robustBufferAccess`
+/// keeps out-of-range reads within the buffer's memory (though they may return
+/// zero or other bindings' data in the suballocated stream ring) without
+/// emitting `OpArrayLength`; Mesa Turnip and devices without hardware
+/// robustness keep `Restrict`.
+fn unclamped_buffers(vendor: u32, robust: bool) -> bool {
+	vendor == APPLE || robust
+}
+
 /// The options SPIR-V is written with for `core`'s device, wgpu's on
 /// Vulkan: out-of-range indices read the last element (`Restrict`), loops
-/// are bounded, the y flip is the viewport's. Indices into buffers are
-/// unchecked on MoltenVK, whose lengths ([`APPLE`]) would move valid ones.
+/// are bounded, the y flip is the viewport's. Software buffer bounds checks
+/// are omitted on MoltenVK and on Qualcomm's proprietary Adreno driver when
+/// hardware `robustBufferAccess` is enabled ([`unclamped_buffers`]).
 fn spv_options(core: &Core) -> spv::Options<'static> {
 	let mut flags = spv::WriterFlags::FORCE_POINT_SIZE;
 	if core.vendor != QUALCOMM {
@@ -1441,7 +1427,7 @@ fn spv_options(core: &Core) -> spv::Options<'static> {
 		flags,
 		bounds_check_policies: BoundsCheckPolicies {
 			index:         BoundsCheckPolicy::Restrict,
-			buffer:        if core.vendor == APPLE {
+			buffer:        if unclamped_buffers(core.vendor, core.robust) {
 				BoundsCheckPolicy::Unchecked
 			} else {
 				BoundsCheckPolicy::Restrict
@@ -1987,6 +1973,7 @@ mod tests {
 	fn a_shader_the_cache_knows_builds_from_kept_spirv_and_fails_as_before() {
 		use super::{super::instance, Shader, Stage, shader_in, spv_options};
 		use crate::gpu::{
+			kept,
 			types::InstanceDesc,
 			vulkan::{Device, translation},
 		};
@@ -2018,14 +2005,13 @@ mod tests {
 		};
 		let lifted: &[(&str, f64)] = &[("LIFT", 0.5)];
 		let first = shader_in(core, "first", SOURCE, folder()).unwrap();
-		assert!(first.0.source.is_none(), "an unknown source parses as the shader is made");
+		assert!(first.0.wgsl.parsed(), "an unknown source parses as the shader is made");
 		module(&first, "vs", lifted).unwrap();
 		// The entries are written in the background.
-		let digest = translation::SourceId::of(SOURCE);
+		let digest = kept::SourceId::of(SOURCE);
 		let stage =
 			translation::stage_key(digest, ShaderStage::Vertex, "vs", lifted, &spv_options(core));
-		let kept =
-			|| translation::validated(digest, &dir) && translation::load_stage(stage, &dir).is_some();
+		let kept = || kept::validated(digest, &dir) && translation::load_stage(stage, &dir).is_some();
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
 		while !kept() && std::time::Instant::now() < deadline {
 			std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2033,13 +2019,13 @@ mod tests {
 		assert!(kept(), "the source's mark and the stage's SPIR-V are kept");
 
 		let again = shader_in(core, "again", SOURCE, folder()).unwrap();
-		assert!(again.0.wgsl.get().is_none(), "a known source waits to parse");
+		assert!(!again.0.wgsl.parsed(), "a known source waits to parse");
 		module(&again, "vs", lifted).unwrap();
-		assert!(again.0.wgsl.get().is_none(), "a kept stage builds without parsing");
+		assert!(!again.0.wgsl.parsed(), "a kept stage builds without parsing");
 		// What the cache lacks parses then, and fails as it did.
 		assert!(module(&again, "missing", &[]).is_err());
 		assert!(module(&again, "vs", &[("SINK", 1.0)]).is_err());
-		assert!(matches!(again.0.wgsl.get(), Some(Ok(_))));
+		assert!(again.0.wgsl.parsed());
 		// A damaged entry is translated anew.
 		let path = stage.path(&dir);
 		let mut bytes = std::fs::read(&path).unwrap();
@@ -2047,7 +2033,7 @@ mod tests {
 		std::fs::write(&path, bytes).unwrap();
 		let fresh = shader_in(core, "fresh", SOURCE, folder()).unwrap();
 		module(&fresh, "vs", lifted).unwrap();
-		assert!(matches!(fresh.0.wgsl.get(), Some(Ok(_))), "a damaged stage parses");
+		assert!(fresh.0.wgsl.parsed(), "a damaged stage parses");
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
 		while !kept() && std::time::Instant::now() < deadline {
 			std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2105,5 +2091,20 @@ mod tests {
 		// Empty vec misses cleanly.
 		let mut empty: Vec<i32> = Vec::new();
 		assert!(!promote_mru(&mut empty, |&x| x == 1));
+	}
+
+	#[test]
+	fn qualcomm_proprietary_driver_and_unclamped_buffers_policy() {
+		use super::{APPLE, QUALCOMM, is_qualcomm_proprietary, unclamped_buffers, vk};
+		assert!(is_qualcomm_proprietary(QUALCOMM, None));
+		assert!(is_qualcomm_proprietary(QUALCOMM, Some(vk::DriverId::QUALCOMM_PROPRIETARY)));
+		assert!(!is_qualcomm_proprietary(QUALCOMM, Some(vk::DriverId::MESA_TURNIP)));
+		assert!(!is_qualcomm_proprietary(0x10de, None));
+		assert!(!is_qualcomm_proprietary(APPLE, Some(vk::DriverId::MOLTENVK)));
+
+		assert!(unclamped_buffers(APPLE, false));
+		assert!(unclamped_buffers(QUALCOMM, true));
+		assert!(!unclamped_buffers(QUALCOMM, false));
+		assert!(!unclamped_buffers(0x10de, false));
 	}
 }

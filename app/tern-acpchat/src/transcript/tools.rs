@@ -220,7 +220,7 @@ impl Transcript {
 			}
 			tool.given = Some("UpdateTodos".to_owned());
 			if tool.title.is_empty() {
-				"Update todos".clone_into(&mut tool.title);
+				tool.title = stencil_i18n::tr!("transcript.update_todos").into_owned();
 			}
 			tool.raw_input = Some(json!({ "todos": list }));
 			finish_call(tool, ToolStatus::Done, now);
@@ -304,7 +304,7 @@ impl Transcript {
 			.map(|(i, p)| {
 				// An unnamed phase reads `Phase N` (1-based), not an empty head.
 				let name = if p.name.trim().is_empty() {
-					format!("Phase {}", i + 1)
+					stencil_i18n::tr!("transcript.phase", number = i + 1)
 				} else {
 					p.name.clone()
 				};
@@ -321,7 +321,10 @@ impl Transcript {
 		self.with_ext_call(&plan.tool_call_id, now, |tool| {
 			tool.given = Some("CreatePlan".to_owned());
 			if tool.title.is_empty() {
-				tool.title = plan.name.clone().unwrap_or_else(|| "Plan".to_owned());
+				tool.title = plan
+					.name
+					.clone()
+					.unwrap_or_else(|| stencil_i18n::tr!("transcript.plan").into_owned());
 			}
 			tool.raw_input = Some(input);
 			tool.raw_output = None;

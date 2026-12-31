@@ -123,7 +123,7 @@ pub fn open(app: &mut Tern) {
 	let Some(block) = app.session.pane(id).and_then(Pane::file) else {
 		return;
 	};
-	if !block.mode.is_text() {
+	if !block.mode.is_code() {
 		return;
 	}
 	let path = block.file.path.clone();
@@ -168,7 +168,7 @@ pub fn available(app: &Tern) -> bool {
 	let Some(block) = app.session.pane(id).and_then(Pane::file) else {
 		return false;
 	};
-	if !block.mode.is_text() {
+	if !block.mode.is_code() {
 		return false;
 	}
 	super::views::code_handle(app, id).is_some()

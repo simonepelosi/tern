@@ -1,5 +1,6 @@
 //! Shaders, layouts and render pipelines: WGSL translated to MSL with the
-//! slots a layout assigns, compiled by the device's Metal compiler.
+//! slots a layout assigns, or that MSL kept from an earlier launch
+//! ([`translation`]), compiled by the device's Metal compiler.
 //!
 //! Each function compiles once however many pipelines ask for it: the
 //! first asker translates it and hands it to Metal's compiler without
@@ -8,8 +9,10 @@
 //! do a batch's ([`Pipeline::prefetch`]).
 
 use std::{
+	borrow::Cow,
 	collections::{BTreeMap, hash_map},
 	fmt,
+	path::Path,
 	sync::{Arc, OnceLock},
 };
 
@@ -38,9 +41,11 @@ use stencil_hash::HashMap;
 use super::{
 	Metal,
 	device::{Shared, texel},
+	translation::{self, Translated},
 };
 use crate::gpu::{
-	shader::Wgsl,
+	cache,
+	kept::KeptWgsl,
 	types::{
 		Compare, Cull, DepthState, Entry, EntryKind, Error, Factor, LayoutDesc, PipelineDesc, Step,
 		Topology, VertexFormat, VertexLayout,
@@ -337,7 +342,7 @@ pub struct Shader(Arc<Module>);
 
 struct Module {
 	label:     Box<str>,
-	wgsl:      Wgsl,
+	wgsl:      KeptWgsl,
 	functions: Mutex<Functions>,
 }
 
@@ -348,10 +353,15 @@ impl fmt::Debug for Shader {
 }
 
 impl Shader {
-	/// A module from WGSL source, parsed and validated now and translated
-	/// per pipeline.
+	/// A module from WGSL source, translated per pipeline. It is parsed and
+	/// validated now, unless the shader cache knows it valid.
 	pub(super) fn new(label: &str, wgsl: &str) -> Result<Self, Error> {
-		let wgsl = Wgsl::parse(label, wgsl)?;
+		Self::new_in(label, wgsl, cache::dir().map(Cow::Borrowed))
+	}
+
+	/// [`Self::new`] keeping its translations in `dir`.
+	fn new_in(label: &str, wgsl: &str, dir: Option<Cow<'static, Path>>) -> Result<Self, Error> {
+		let wgsl = KeptWgsl::new(label, wgsl, dir)?;
 		Ok(Self(Arc::new(Module { label: label.into(), wgsl, functions: Mutex::default() })))
 	}
 
@@ -410,32 +420,23 @@ impl Shader {
 		flight.settle(Err(error));
 	}
 
-	/// Translates a cache miss outside the cache lock and hands its MSL to
-	/// Metal's compiler, whose completion handler settles `flight`; the
-	/// translation's error otherwise.
-	fn compile(
+	/// `entry` of `stage` in MSL, written with `options`, its resources at
+	/// the slots of `slots`.
+	fn translate(
 		&self,
-		raw: &ProtocolObject<dyn MTLDevice>,
-		key: Key,
+		stage: ShaderStage,
 		entry: &str,
 		constants: &[(&str, f64)],
 		slots: &Slots,
-		flight: &Arc<Flight>,
-	) -> Result<(), Error> {
-		let (_, version, stage, _) = key;
+		options: &msl::Options,
+	) -> Result<Translated, Error> {
 		let label = &self.0.label;
-		let (module, info) = self.0.wgsl.stage(stage, entry, constants)?;
-		let index = if stage == ShaderStage::Vertex {
-			VERTEX
-		} else {
-			FRAGMENT
-		};
-		let options = options(version, entry, slots.resources(index));
+		let (module, info) = self.0.wgsl.get()?.stage(stage, entry, constants)?;
 		let pipeline_options = msl::PipelineOptions {
 			entry_point: Some((stage, entry.to_owned())),
 			..msl::PipelineOptions::default()
 		};
-		let (source, translated) = msl::write_string(&module, &info, &options, &pipeline_options)
+		let (source, translated) = msl::write_string(&module, &info, options, &pipeline_options)
 			.map_err(|error| {
 				Error::Gpu(stencil_i18n::tr!(
 					"error.shader_to_msl",
@@ -456,7 +457,42 @@ impl Shader {
 					entry = entry
 				))
 			})?;
-		let sized = slots.sized(index, &module)?;
+		let sized = slots.sized(table_stage(stage), &module)?;
+		Ok(Translated { name, source, sized })
+	}
+
+	/// Takes a miss of the functions made so far from the shader cache, else
+	/// translates it, outside the functions' lock, and hands its MSL to
+	/// Metal's compiler, whose completion handler settles `flight`; the
+	/// translation's error otherwise.
+	fn compile(
+		&self,
+		raw: &ProtocolObject<dyn MTLDevice>,
+		key: Key,
+		entry: &str,
+		constants: &[(&str, f64)],
+		slots: &Slots,
+		flight: &Arc<Flight>,
+	) -> Result<(), Error> {
+		let (_, version, stage, _) = key;
+		let options = options(version, entry, slots.resources(table_stage(stage)));
+		let digest = self.0.wgsl.digest();
+		let kept = self
+			.0
+			.wgsl
+			.dir()
+			.map(|dir| (dir, translation::key(digest, stage, entry, constants, slots, &options)));
+		let translated =
+			if let Some(translated) = kept.and_then(|(dir, key)| translation::load(key, dir)) {
+				translated
+			} else {
+				let translated = self.translate(stage, entry, constants, slots, &options)?;
+				if let Some((dir, key)) = kept {
+					translation::store(key, dir, &translated);
+				}
+				translated
+			};
+		let Translated { name, source, sized } = translated;
 		let compile = MTLCompileOptions::new();
 		compile.setLanguageVersion(version);
 		if available!(macos = 11.0, ios = 13.0) {
@@ -543,6 +579,15 @@ impl Compiling {
 			Ok(function) => self.flight.settle(Ok((function, self.sized.clone()))),
 			Err(error) => self.shader.fail(self.key, &self.flight, error),
 		}
+	}
+}
+
+/// The index of `stage` in per-stage arrays.
+fn table_stage(stage: ShaderStage) -> usize {
+	if stage == ShaderStage::Vertex {
+		VERTEX
+	} else {
+		FRAGMENT
 	}
 }
 
@@ -862,10 +907,11 @@ mod tests {
 	use stencil_thread::{Builder, Qos};
 
 	use super::{
-		Constants, FRAGMENT, MAX_BUFFERS, Placed, Shader, Slots, Table, VERTEX, newest_msl,
-		vertex_slot,
+		Constants, FRAGMENT, MAX_BUFFERS, Placed, Shader, Slots, Table, VERTEX, newest_msl, options,
+		translation, vertex_slot,
 	};
 	use crate::gpu::{
+		kept,
 		shader::Wgsl,
 		types::{Entry, EntryKind, Error, Stages},
 	};
@@ -975,6 +1021,88 @@ mod tests {
 					.unwrap();
 				assert!(!Arc::ptr_eq(&sized.entries, &older.1.unwrap().entries));
 			}
+		});
+	}
+
+	#[test]
+	fn a_shader_the_cache_knows_builds_from_kept_msl_and_fails_as_before() {
+		const SOURCE: &str = "
+			override GAIN: f32 = 1.0;
+			@group(0) @binding(4) var<storage, read> values: array<vec4f>;
+			@group(0) @binding(5) var<storage, read> others: array<vec4f>;
+			@fragment fn fs() -> @location(0) vec4f {
+				return values[0u] * GAIN + others[0u];
+			}
+		";
+		autoreleasepool(|_| {
+			let raw = MTLCreateSystemDefaultDevice().expect("a Metal device");
+			let version = newest_msl(&raw);
+			// A folder of this test's own: the process's shader cache folder
+			// stays unset.
+			let temp = tempfile::tempdir().unwrap();
+			let dir = temp.path().to_path_buf();
+			let shader =
+				|| Shader::new_in("test", SOURCE, Some(std::borrow::Cow::Owned(dir.clone()))).unwrap();
+			let [four, five] =
+				[4, 5].map(|binding| entry(binding, Stages::Fragment, EntryKind::Storage));
+			let slots = Arc::new(Slots::place(&[&[four, five]]).unwrap());
+			let swapped = Arc::new(Slots::place(&[&[five, four]]).unwrap());
+			let gain: &[(&str, f64)] = &[("GAIN", 0.5)];
+			let build = |shader: &Shader, entry: &str, constants, slots: &Arc<Slots>| {
+				shader
+					.start(&raw, version, ShaderStage::Fragment, entry, constants, slots)
+					.wait()
+					.map(|(_, sized)| sized.unwrap().entries.to_vec())
+			};
+
+			let first = shader();
+			assert!(first.0.wgsl.parsed(), "an unknown source parses as the shader is made");
+			assert_eq!(build(&first, "fs", gain, &slots).unwrap(), [(0, 0), (0, 1)]);
+			// The entries are written in the background.
+			let digest = first.0.wgsl.digest();
+			let stage = translation::key(
+				digest,
+				ShaderStage::Fragment,
+				"fs",
+				gain,
+				&slots,
+				&options(version, "fs", slots.resources(FRAGMENT)),
+			);
+			let await_kept = || {
+				let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+				while !(kept::validated(digest, &dir) && translation::load(stage, &dir).is_some()) {
+					assert!(std::time::Instant::now() < deadline, "the mark and the MSL are kept");
+					std::thread::sleep(std::time::Duration::from_millis(10));
+				}
+			};
+			await_kept();
+
+			let again = shader();
+			assert!(!again.0.wgsl.parsed(), "a known source waits to parse");
+			assert_eq!(build(&again, "fs", gain, &slots).unwrap(), [(0, 0), (0, 1)]);
+			assert!(!again.0.wgsl.parsed(), "a kept stage builds without parsing");
+			// What the cache lacks parses then: another layout, value or
+			// entry point.
+			assert_eq!(build(&again, "fs", gain, &swapped).unwrap(), [(0, 1), (0, 0)]);
+			assert!(again.0.wgsl.parsed(), "another layout is another stage");
+			let other = shader();
+			build(&other, "fs", &[("GAIN", 2.0)], &slots).unwrap();
+			assert!(other.0.wgsl.parsed(), "another value is another stage");
+			assert_eq!(
+				build(&shader(), "missing", &[], &slots),
+				Err(Error::Gpu("shader has no Fragment entry point `missing`".to_owned()))
+			);
+			assert!(build(&shader(), "fs", &[("SINK", 1.0)], &slots).is_err());
+
+			// A damaged entry is translated anew.
+			let path = stage.path(&dir);
+			let mut bytes = std::fs::read(&path).unwrap();
+			*bytes.last_mut().unwrap() ^= 1;
+			std::fs::write(&path, bytes).unwrap();
+			let fresh = shader();
+			assert_eq!(build(&fresh, "fs", gain, &slots).unwrap(), [(0, 0), (0, 1)]);
+			assert!(fresh.0.wgsl.parsed(), "a damaged stage parses");
+			await_kept();
 		});
 	}
 

@@ -286,15 +286,30 @@ pub(super) fn nested(encode: impl FnOnce(&mut Vec<u8>)) -> Bytes {
 	Bytes::from(out)
 }
 
+impl From<Method> for pb::Method {
+	fn from(method: Method) -> Self {
+		match method {
+			Method::Local => Self::Local,
+			Method::SshKey => Self::SshKey,
+			Method::Tailscale => Self::Tailscale,
+		}
+	}
+}
+
+/// How a hop was verified.
+pub(super) fn method_of(v: i32) -> Result<Method, DecodeError> {
+	Ok(match enum_of(v, pb::Method::Unspecified)? {
+		pb::Method::Local => Method::Local,
+		pb::Method::SshKey => Method::SshKey,
+		pb::Method::Tailscale | pb::Method::Unspecified => Method::Tailscale,
+	})
+}
+
 impl From<&Hop> for pb::Hop {
 	fn from(hop: &Hop) -> Self {
 		Self {
 			principal: hop.principal.clone(),
-			method:    match hop.method {
-				Method::Local => pb::Method::Local,
-				Method::SshKey => pb::Method::SshKey,
-				Method::Tailscale => pb::Method::Tailscale,
-			} as i32,
+			method:    pb::Method::from(hop.method) as i32,
 			from:      hop.from.clone(),
 			host:      hop.host.clone(),
 			user:      hop.user.clone(),
@@ -308,11 +323,7 @@ impl TryFrom<pb::Hop> for Hop {
 	fn try_from(hop: pb::Hop) -> Result<Self, DecodeError> {
 		Ok(Self {
 			principal: hop.principal,
-			method:    match enum_of(hop.method, pb::Method::Unspecified)? {
-				pb::Method::Local => Method::Local,
-				pb::Method::SshKey => Method::SshKey,
-				pb::Method::Tailscale | pb::Method::Unspecified => Method::Tailscale,
-			},
+			method:    method_of(hop.method)?,
 			from:      hop.from,
 			host:      hop.host,
 			user:      hop.user,

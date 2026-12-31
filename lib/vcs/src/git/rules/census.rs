@@ -764,7 +764,25 @@ fn attributes_census(
 ) -> Facts {
 	let mut tally: Vec<Tally> = this.rules.iter().map(|_| Tally::default()).collect();
 	let mut large: HashMap<String, (u64, u64)> = HashMap::default();
-	let macros: Vec<_> = this.macros.iter().collect();
+	let macros: matcher::Macros<'_> = this
+		.macros
+		.iter()
+		.map(|(name, attrs)| (name.as_str(), attrs.as_slice()))
+		.collect();
+	// Whether each rule sets `filter` to `lfs`, `None` when it leaves it alone.
+	// Once the clock is up the walk stops before it reads any.
+	let lfs_rules: Vec<Option<bool>> = this
+		.rules
+		.iter()
+		.map(|rule| {
+			if clock.up() {
+				return None;
+			}
+			matcher::assignments(&rule.attrs, &macros)
+				.find(|&(attr, _)| attr == "filter")
+				.map(|(_, state)| matches!(state, State::Value(value) if value == "lfs"))
+		})
+		.collect();
 	let mut stack = vec![(base.to_owned(), this.base.clone())];
 	let mut cut = false;
 	'walk: while let Some((dir, dir_rel)) = stack.pop() {
@@ -802,12 +820,10 @@ fn attributes_census(
 			let size = entry.metadata().map_or(0, |meta| meta.len());
 			let local = &rel[this.base.len()..];
 			let mut lfs_here = None;
-			for (idx, rule) in this.rules.iter().enumerate() {
+			for idx in 0..this.rules.len() {
 				if this.matches(idx, &rel, case) {
 					tally[idx].add(local.to_owned(), 1, size, false);
-					if let Some(state) = matcher::assigns(&rule.attrs, "filter", &macros, 0) {
-						lfs_here = Some(state == State::Value("lfs".to_owned()));
-					}
+					lfs_here = lfs_rules[idx].or(lfs_here);
 				}
 			}
 			if size >= LARGE {

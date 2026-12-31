@@ -168,6 +168,12 @@ struct Mounted {
 pub struct Views {
 	/// Mounted surfaces.
 	mounted:       Vec<Mounted>,
+	/// A sent edit to show over the waking program's checkpoint.
+	wake_draft:    Option<Box<tern_surface::view::Replay>>,
+	/// Drafting behind a startup screen, before the program accepts edits.
+	wake_queue:    Option<crate::session::WakeQueue>,
+	/// The last visible line before the sleeping document goes away.
+	reading:       Option<Box<tern_surface::view::Reading>>,
 	/// A host resize, return to visibility or unfinished layout needs a
 	/// pass even without a new screen or document revision.
 	fit_pending:   bool,
@@ -692,6 +698,19 @@ pub enum Ask {
 		/// The modifiers the click held.
 		mods:   Modifiers,
 	},
+	/// A path clicked in a command's Raw output.
+	OpenOutputPath {
+		/// The terminal that ran the command.
+		pane:  u64,
+		/// The command's recorded working directory.
+		cwd:   Option<String>,
+		/// The paths to check.
+		paths: stencil_termview::mini::OutputPaths,
+		/// The modifiers the click held.
+		mods:  Modifiers,
+		/// The output element that received the click.
+		owner: NodeId,
+	},
 	/// Open the file a built-in lens's activated row names, from pane
 	/// `pane`, as [`Ask::Open`] does, dropping the word the activating
 	/// double click selected.
@@ -1098,6 +1117,14 @@ impl Views {
 		}
 	}
 
+	/// A render or the stage clock can be first to draw a new mirror.
+	pub(super) fn take_replay(&mut self, pane: &mut crate::session::Pane) {
+		self.wake_queue = pane.preview_queue();
+		if let Some(draft) = pane.wake_draft.take() {
+			self.wake_draft = Some(draft);
+		}
+	}
+
 	/// Mounts views for new surfaces, drops those of gone ones and diffs
 	/// every view with its document ([`View::sync`]); true when any DOM
 	/// changed.
@@ -1123,6 +1150,14 @@ impl Views {
 		let waiting = stand_in.filter(|s| !s.drawn).map(|s| s.screen);
 		let stand_in = stand_in.filter(|s| s.drawn);
 		let switching = stand_in != self.stand_in;
+		let live_id = surfaces.live_id();
+		let mut wake_draft = self.wake_draft.take();
+		let transferring = grid.chat_transition(screen);
+		if grid.follows() {
+			self.reading = None;
+		}
+		let reading = self.reading.take_if(|_| transferring);
+		let paragraph = reading.as_ref().and_then(|r| r.paragraph(ui));
 		grid.set_underlap(cx.look.chat.underlap());
 		grid.set_docking(cx.look.chat.docking());
 		let mut changed = false;
@@ -1236,18 +1271,36 @@ impl Views {
 				m.view.pace_hidden(why == Hidden::Warm);
 			}
 			m.view.set_offline(offline, ui.now);
-			if switching && Some(key) == tail && surface.chat() {
+			if Some(key) == live_id {
+				if let Some(queue) = &self.wake_queue {
+					queue.with_preview(|draft| m.view.queued(ui, surface, draft));
+				} else {
+					m.view.queued(ui, surface, None);
+				}
+			}
+			let resumed = transferring && Some(key) == surfaces.active_inline_id();
+			if (switching || resumed) && Some(key) == tail && surface.chat() {
 				m.view.switch_chat(ui, surface);
 			}
 			// A stage draw and its clock can share the same application of
 			// the document. Each block retains its own revision: a changed
 			// sibling does not rebuild the environment for an idle view.
 			let host = m.view.main_region();
-			let pending = cx.stage_tick.is_none() || m.view.sync_pending();
+			let pending = wake_draft.is_some() || cx.stage_tick.is_none() || m.view.sync_pending();
 			let mut apply = |ui: &mut Document, _: NodeId| {
 				let env =
 					environment.get_or_insert_with(|| env(surfaces, cx, pane, cell, held, ui.now));
-				let drawn = m.view.sync(ui, surface, env);
+				let mut drawn = m.view.sync(ui, surface, env);
+				if Some(key) == live_id
+					&& let Some(draft) = wake_draft.take()
+					&& surface
+						.doc()
+						.get(&draft.node)
+						.is_some_and(|n| surface.doc().node_epoch(n) == draft.epoch)
+					&& m.view.replayed(*draft)
+				{
+					drawn |= m.view.sync(ui, surface, env);
+				}
 				m.remark |= drawn;
 				changed |= drawn;
 			};
@@ -1267,6 +1320,13 @@ impl Views {
 			);
 			if !applied && pending {
 				apply(ui, host);
+			}
+			if resumed
+				&& let Some(reading) = &reading
+				&& let Some((index, offset)) = m.view.block_item(surface, reading)
+			{
+				// Even the same surface key can remount during sync.
+				grid.resume_item(m.view.main_region(), index, offset, paragraph);
 			}
 			let doc = surface.doc();
 			let dock = doc.get("dock");
@@ -1291,7 +1351,6 @@ impl Views {
 			}
 		}
 		let inline = tail.and_then(|key| surfaces.get(key));
-		let live_id = surfaces.live_id();
 		// A hibernated session surface keeps its dock as the live one does:
 		// its composer still edits, only no working row pulses.
 		let live_inline = inline.filter(|s| {
@@ -1434,6 +1493,13 @@ impl Views {
 			// The scrollbar's minimap: the transcript's prompts, read off
 			// the same layout as the track is drawn by.
 			if m.remark || m.fitted != measured || m.marked != revision {
+				if surface.chat()
+					&& surface.has_dock()
+					&& !grid.follows()
+					&& let Some((top, _)) = measured
+				{
+					self.reading = m.view.reading_at(ui, surface, top, self.reading.take());
+				}
 				m.remark = false;
 				m.marked = revision;
 				if let Some(marks) = m.view.marks(ui, surface) {
@@ -1612,6 +1678,9 @@ impl Views {
 						asks.push(Ask::Copy(text));
 					},
 					Output::Open { target, mods } => asks.push(Ask::Open { pane, target, mods }),
+					Output::OpenOutputPath { cwd, paths, mods, owner } => {
+						asks.push(Ask::OpenOutputPath { pane, cwd, paths, mods, owner });
+					},
 					Output::OpenCommit { hash } => asks.push(Ask::OpenCommit { pane, hash }),
 					Output::ReviewChanges => asks.push(Ask::ReviewChanges { pane }),
 					Output::MoveSession => asks.push(Ask::MoveSession { pane }),
@@ -3470,6 +3539,17 @@ pub fn answer(app: &mut Tern, asks: Vec<Ask>) {
 				crate::plugins::notes::event(app, pane, &owner, &id, act);
 			},
 			Ask::Open { pane, target, mods } => super::open_url(app, pane, &target, mods),
+			Ask::OpenOutputPath { pane, cwd, paths, mods, owner } => {
+				let pane = app.session.mirror_host(pane).unwrap_or(pane);
+				super::termlinks::open_output_path(
+					app,
+					pane,
+					cwd.as_deref().map(AsRef::as_ref),
+					paths,
+					mods,
+					owner,
+				);
+			},
 			Ask::OpenRow { pane, target } => {
 				app.ui.clear_selection();
 				super::open_url(app, pane, &target, Modifiers::default());

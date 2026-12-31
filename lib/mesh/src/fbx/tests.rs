@@ -392,6 +392,13 @@ fn single(geo: N) -> Vec<N> {
 const TRIANGLE: [f64; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 #[test]
+fn missing_control_points_do_not_affect_the_remaining_normals() {
+	let mesh = load(&single(geometry(2, TRIANGLE.to_vec(), vec![0, 1, i32::MIN, 0, 1, -3], vec![])));
+	assert_eq!((mesh.stats.skipped, mesh.stats.triangles), (1, 1));
+	assert_eq!(mesh.normals, [Vec3::Z; 3]);
+}
+
+#[test]
 fn quad_and_triangle() {
 	let vertices = vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0];
 	let mesh = load(&single(geometry(2, vertices, vec![0, 1, 2, -4, 1, 4, -3], vec![])));

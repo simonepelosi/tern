@@ -104,6 +104,15 @@ pub enum Origin {
 	Replace,
 }
 
+/// Only a request lost with its link can be retried on reconnect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+	/// The link dropped the request.
+	Interrupted,
+	/// A definitive error from the host or local validation.
+	Answered,
+}
+
 /// What the hubs said, for the app to apply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileEvent {
@@ -330,6 +339,8 @@ pub enum FileEvent {
 		ticket: u64,
 		/// Why ([`Error::Binary`]: read it with [`Files::bytes`]).
 		error:  Error,
+		/// Whether the link lost the request.
+		kind:   Failure,
 	},
 	/// Answer to [`Files::lsp_request`] `ticket`.
 	LspResponse {
@@ -467,6 +478,12 @@ enum Ticket {
 	Open,
 	/// Resuming document `doc`.
 	Resume(u64),
+	/// Resuming document `doc`, asked for once more since: the copy that comes
+	/// is let go of, its unsaved text left to the later one.
+	Left(u64),
+	/// Resuming a document closed since with unsaved changes shown, so asked
+	/// about: the copy that comes closes with them.
+	Closed(HostId),
 	/// Giving note `doc` back the text it had of the lost buffer `handle`, as
 	/// this replica of it ([`Lost`]).
 	Recover(u64, u64, u64),
@@ -506,7 +523,12 @@ impl Ticket {
 			| Self::Replace(host)
 			| Self::Format(host)
 			| Self::WorkspaceSymbols(host) => Some(*host),
-			Self::Open | Self::Resume(_) | Self::Recover(..) | Self::Watch(..) => None,
+			Self::Open
+			| Self::Resume(_)
+			| Self::Left(_)
+			| Self::Closed(_)
+			| Self::Recover(..)
+			| Self::Watch(..) => None,
 		}
 	}
 }
@@ -815,7 +837,7 @@ impl Files {
 			.map(|(&id, _)| id)
 			.collect();
 		for ticket in lost {
-			self.fail(ticket, Error::Io(why.to_owned()));
+			self.fail(ticket, Error::Io(why.to_owned()), Failure::Interrupted);
 		}
 	}
 
@@ -934,7 +956,11 @@ impl Files {
 		if let Some(Link::Daemon { client, .. }) = self.links.get(&file.host)
 			&& client.level() < crate::daemon::wire::THUMBNAIL_LEVEL
 		{
-			self.fail(ticket, Error::Io(String::from("the host does not support thumbnails")));
+			self.fail(
+				ticket,
+				Error::Io(String::from("the host does not support thumbnails")),
+				Failure::Answered,
+			);
 		} else {
 			self.ask(file.host, ticket, Request::Thumbnail {
 				id:   ticket,
@@ -1001,7 +1027,7 @@ impl Files {
 			&& !client.runs_search()
 		{
 			let why = "the host runs an older Tern that cannot search; update it";
-			self.fail(ticket, Error::Io(String::from(why)));
+			self.fail(ticket, Error::Io(String::from(why)), Failure::Answered);
 			return ticket;
 		}
 		let request =
@@ -1213,16 +1239,18 @@ impl Files {
 			Some(_) => self.fail(
 				ticket,
 				Error::Io(stencil_i18n::tr!("cli.files_client.the_host_s_link_is_down").into_owned()),
+				Failure::Interrupted,
 			),
 			None => self.fail(
 				ticket,
 				Error::Io(stencil_i18n::tr!("cli.files_client.the_host_is_not_connected").into_owned()),
+				Failure::Interrupted,
 			),
 		}
 	}
 
 	/// Ends request `ticket` with `error`.
-	fn fail(&mut self, ticket: u64, error: Error) {
+	fn fail(&mut self, ticket: u64, error: Error, kind: Failure) {
 		let what = self.tickets.remove(&ticket);
 		if matches!(what, Some(Ticket::LspQuery(_))) {
 			self.events.push(FileEvent::LspQueryResponse {
@@ -1235,7 +1263,7 @@ impl Files {
 		if matches!(what, Some(Ticket::Open)) {
 			self.forget(ticket);
 		}
-		self.events.push(FileEvent::Failed { ticket, error });
+		self.events.push(FileEvent::Failed { ticket, error, kind });
 		if matches!(what, Some(Ticket::Thumbnail(..))) {
 			// A disconnected or older host never sends a reply to wake the
 			// Files subscriber that delivers this thumbnail's callback.
@@ -1277,12 +1305,12 @@ impl Files {
 	fn read_again(&mut self, doc: u64) {
 		let old = self.part(doc);
 		self.ask_open(doc);
-		// After the open: closing the last replica first would drop the hub's
-		// buffer, and with it unsaved changes of other windows.
+		// The window still shows the file: unsaved changes stay for the open,
+		// which the hub may get to after this.
 		if let Some(d) = self.docs.get(&doc)
 			&& let (Some(handle), Some(link)) = (old, self.links.get(&d.host))
 		{
-			link.send(Request::Close { handle });
+			link.send(Request::Close { handle, replica: d.replica, unseen: true });
 		}
 	}
 
@@ -1291,8 +1319,10 @@ impl Files {
 	fn part(&mut self, doc: u64) -> Option<u64> {
 		let ticket = self.ticket();
 		let d = self.docs.get_mut(&doc)?;
-		if let Some(before) = d.resuming.replace(ticket) {
-			self.tickets.remove(&before);
+		if let Some(before) = d.resuming.replace(ticket)
+			&& let Some(before) = self.tickets.get_mut(&before)
+		{
+			*before = Ticket::Left(doc);
 		}
 		self.tickets.insert(ticket, Ticket::Resume(doc));
 		let old = d.handle.take();
@@ -1546,15 +1576,36 @@ impl Files {
 			return;
 		}
 		if let (Some(handle), Some(link)) = (d.handle, self.links.get(&d.host)) {
-			link.send(Request::Close { handle });
+			link.send(Request::Close { handle, replica: d.replica, unseen: self.unseen(doc) });
 		}
 		self.let_go(doc);
 	}
 
+	/// Whether the hub of `doc` may hold unsaved changes this window never
+	/// showed, so did not ask about: its text has not all come, or it had none
+	/// when its link went and has not heard from the hub since.
+	fn unseen(&self, doc: u64) -> bool {
+		matches!(self.tickets.get(&doc), Some(Ticket::Open))
+			|| self
+				.docs
+				.get(&doc)
+				.is_some_and(|d| d.resuming.is_some() && !d.dirty())
+	}
+
 	/// Drops closed document `doc` and the requests it has in flight.
 	fn let_go(&mut self, doc: u64) {
-		self.tickets.retain(|&t, ticket| {
-			t != doc && !matches!(ticket, Ticket::Resume(d) | Ticket::Recover(d, ..) if *d == doc)
+		let Some(host) = self.docs.get(&doc).map(|d| d.host) else {
+			return;
+		};
+		let seen = !self.unseen(doc);
+		self.tickets.remove(&doc);
+		self.tickets.retain(|_, ticket| match ticket {
+			Ticket::Resume(d) | Ticket::Left(d) if *d == doc => {
+				*ticket = Ticket::Closed(host);
+				seen
+			},
+			Ticket::Recover(d, ..) => *d != doc,
+			_ => true,
 		});
 		self.forget(doc);
 	}
@@ -1664,6 +1715,7 @@ impl Files {
 		if !d.sync.is_synced() || d.keeps() && link.recovers() || d.settling {
 			return;
 		}
+		let unseen = matches!(self.tickets.get(&doc), Some(Ticket::Open));
 		let mut closed = false;
 		for held in std::mem::take(&mut d.held) {
 			closed |= matches!(held, Held::Close);
@@ -1673,7 +1725,7 @@ impl Files {
 				},
 				Held::Revert => Request::Revert { handle },
 				Held::Reopen(encoding) => Request::Reopen { handle, encoding },
-				Held::Close => Request::Close { handle },
+				Held::Close => Request::Close { handle, replica: d.replica, unseen },
 			});
 		}
 		if closed {
@@ -1708,8 +1760,10 @@ impl Files {
 		}
 		// What the link before was given and did not answer goes again.
 		let docs = &mut self.docs;
-		self.tickets.retain(|_, ticket| {
-			!matches!(ticket, Ticket::Recover(d, ..) if docs.get(d).is_none_or(|d| d.host == host))
+		self.tickets.retain(|_, ticket| match ticket {
+			Ticket::Recover(d, ..) | Ticket::Left(d) => docs.get(d).is_some_and(|d| d.host != host),
+			Ticket::Closed(h) => *h != host,
+			_ => true,
 		});
 		for d in docs.values_mut().filter(|d| d.host == host) {
 			for lost in &mut d.lost {
@@ -1852,8 +1906,9 @@ impl Files {
 					Some(Ticket::Resume(doc)) => Some(*doc),
 					_ => {
 						// Closed before the hub answered: let go of the replica.
+						let unseen = !matches!(self.tickets.remove(&id), Some(Ticket::Closed(_)));
 						if let Some(link) = self.links.get(&host) {
-							link.send(Request::Close { handle });
+							link.send(Request::Close { handle, replica, unseen });
 						}
 						return;
 					},
@@ -1905,12 +1960,16 @@ impl Files {
 					self.read_again(doc);
 				}
 			},
-			Reply::Chunk { handle, offset, text, done, last } => {
+			Reply::Chunk { handle, offset, text, done, last, replica } => {
 				let Some(doc) = self.doc_of(host, handle) else {
 					return;
 				};
 				let recovers = self.links.get(&host).is_some_and(Link::recovers);
 				let d = self.docs.get_mut(&doc).expect("handles name documents");
+				// Of a copy closed before it came (an older hub does not say).
+				if replica != 0 && replica != d.replica {
+					return;
+				}
 				if offset == 0
 					&& d.loaded
 					&& let Some((meta, version, size)) = d.latest.take()
@@ -1947,7 +2006,11 @@ impl Files {
 							|| end > size
 							|| last != (end == size)
 						{
-							self.fail(id, Error::Io(String::from("invalid thumbnail response")));
+							self.fail(
+								id,
+								Error::Io(String::from("invalid thumbnail response")),
+								Failure::Answered,
+							);
 							return;
 						}
 						*received = end;
@@ -2020,6 +2083,11 @@ impl Files {
 						});
 						self.pump(doc);
 					}
+					return;
+				}
+				// Sent for a copy closed before it came: once this one's text has
+				// come, the hub sends it every change since, in order.
+				if !d.loaded || version != d.sync.version() + 1 {
 					return;
 				}
 				let Some(changes) = d.sync.remote(version, &changes) else {
@@ -2123,6 +2191,10 @@ impl Files {
 				}
 				let doc = match self.tickets.get(&id) {
 					Some(Ticket::Resume(doc)) => Some(*doc),
+					Some(Ticket::Left(_) | Ticket::Closed(_)) => {
+						self.tickets.remove(&id);
+						return;
+					},
 					Some(_) => None,
 					None => return,
 				};
@@ -2131,10 +2203,14 @@ impl Files {
 					Some(doc) => {
 						self.tickets.remove(&id);
 						self.forget(doc);
-						self.events.push(FileEvent::Failed { ticket: doc, error });
+						self.events.push(FileEvent::Failed {
+							ticket: doc,
+							error,
+							kind: Failure::Answered,
+						});
 					},
 					None => {
-						self.fail(id, error);
+						self.fail(id, error, Failure::Answered);
 						// A failed read leaves room for another of the host's.
 						self.ask_reads(host);
 					},
@@ -2385,6 +2461,7 @@ mod tests {
 			text: Rope::from(text),
 			done: 0,
 			last,
+			replica: 9,
 		};
 		for (id, version) in [(doc, 1), (0, 9)] {
 			let meta = meta.clone();
@@ -2395,6 +2472,57 @@ mod tests {
 		assert!(!d.loaded);
 		assert_eq!(d.sync.version(), 9, "edits start from the text shown");
 		assert_eq!(d.lost.len(), 1, "the whole text before it is kept");
+	}
+
+	/// Changes sent for a copy closed before it came reach the one opened since
+	/// as its text comes: it takes each once, in order, when its own come.
+	#[test]
+	fn changes_sent_for_a_closed_copy_are_taken_once_in_order() {
+		let hub = Arc::new(Hub::start(None).expect("hub"));
+		let mut files = Files::new();
+		files.in_process(LOCAL, &hub);
+		let doc = files.open(&FileRef::local("/gone/a.txt"), true);
+		let meta = Meta {
+			path:      String::from("/gone/a.txt"),
+			text:      stencil_textbuf::encoding::Meta::default(),
+			lossy:     false,
+			read_only: false,
+			clean:     true,
+			restored:  false,
+			disk:      None,
+		};
+		files.reply(LOCAL, Reply::Meta { id: doc, handle: 7, replica: 9, meta, version: 4, size: 2 });
+		let chunk = |offset, text: &str, last| Reply::Chunk {
+			handle: 7,
+			offset,
+			text: Rope::from(text),
+			done: 0,
+			last,
+			replica: 9,
+		};
+		let edited = |version, text: &str| Reply::Edited {
+			handle: 7,
+			version,
+			origin: 3,
+			seq: version,
+			changes: ChangeSet::from_edits(2, vec![(0..1, Arc::from(text))]).expect("fits"),
+		};
+		files.reply(LOCAL, chunk(0, "a", false));
+		files.reply(LOCAL, edited(5, "b"));
+		files.reply(LOCAL, chunk(1, "z", true));
+		files.reply(LOCAL, edited(6, "c"));
+		// Its own.
+		files.reply(LOCAL, edited(5, "b"));
+		files.reply(LOCAL, edited(6, "c"));
+		let mut text = Rope::from("az");
+		let mut taken = Vec::new();
+		for event in files.events.drain(..) {
+			if let FileEvent::Edited { changes, .. } = event {
+				changes.apply(&mut text);
+				taken.push(text.to_string());
+			}
+		}
+		assert_eq!(taken, ["bz", "cz"]);
 	}
 
 	/// A hub too old to follow a rename (level 101) hears nothing of it, told
@@ -2429,11 +2557,12 @@ mod tests {
 		};
 		files.reply(LOCAL, open);
 		files.reply(LOCAL, Reply::Chunk {
-			handle: 7,
-			offset: 0,
-			text:   Rope::new(),
-			done:   0,
-			last:   true,
+			handle:  7,
+			offset:  0,
+			text:    Rope::new(),
+			done:    0,
+			last:    true,
+			replica: 9,
 		});
 		let asked = |files: &Files| {
 			let Some(Ticket::Watch(_, watched, _)) = files.tickets.get(&watch) else {
@@ -2548,11 +2677,12 @@ mod tests {
 				size: 11,
 			});
 			files.reply(LOCAL, Reply::Chunk {
-				handle: 7,
-				offset: 0,
-				text:   Rope::from("who"),
-				done:   3,
-				last:   false,
+				handle:  7,
+				offset:  0,
+				text:    Rope::from("who"),
+				done:    3,
+				last:    false,
+				replica: 9,
 			});
 			// What the first link answers itself is not heard any more.
 			files.in_process(LOCAL, &hub);

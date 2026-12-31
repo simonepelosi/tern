@@ -271,8 +271,9 @@ fn share_sessions(on: bool) {
 	if settings.share_sessions == on {
 		return;
 	}
+	let previous = crate::settings::Preferences::from(&settings);
 	settings.share_sessions = on;
-	match settings.save_now() {
+	match settings.save_now(previous) {
 		Ok(()) => tracing::info!(on, "share sessions changed"),
 		Err(error) => tracing::warn!(on, error = %error, "cannot save the settings"),
 	}

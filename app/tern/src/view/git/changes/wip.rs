@@ -73,7 +73,12 @@ fn handle_action(app: &mut Tern, act: &WipAction) -> bool {
 			touch::haptic(app, Haptic::Light);
 			app.render();
 		},
-		WipAction::ReviewCheckout(root) => git::review::open(app, root, None),
+		WipAction::ReviewCheckout(root) => {
+			// The rows stand in the Files pane: its presses leave the review
+			// open, as they do a file's diff.
+			crate::view::glimpse::set_invoker(app, app.tree.root);
+			git::review::open(app, root, None);
+		},
 		WipAction::Run(origin, op) => {
 			git::run(app, origin, op.clone());
 			app.render();

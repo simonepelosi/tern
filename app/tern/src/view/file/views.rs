@@ -33,6 +33,10 @@ pub fn tick(app: &mut Tern, visible: &[u64], window: bool) -> bool {
 	frames |= crate::view::quicklook::tick(app, window);
 	frames |= crate::view::draft::tick(app, window);
 	frames |= crate::view::lightbox::tick(app);
+	#[cfg(native)]
+	{
+		frames |= crate::view::share_logs::tick(app);
+	}
 	stencil_code::work::drive(&mut app.ui);
 	frames
 }

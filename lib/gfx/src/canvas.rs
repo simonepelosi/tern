@@ -555,10 +555,22 @@ pub struct View {
 }
 
 impl View {
-	/// The size class of the plan's frame texture, even before it is allocated.
-	pub(crate) fn frame_dims(self, sh: &Shared) -> [u32; 2] {
+	/// The size class of the plan's frame texture, even before it is
+	/// allocated, for a canvas whose texture is `held` texels now. A canvas
+	/// that holds none takes a [`Shared::bucket`] size: most windows keep
+	/// the size they open at, and it leaves less unused than the steps a
+	/// held texture grows in ([`Shared::frame_bucket`]).
+	pub(crate) fn frame_dims(self, sh: &Shared, held: Option<[u32; 2]>) -> [u32; 2] {
+		let Some(window) = self.window else {
+			let first = sh.bucket(self.px);
+			return if held.is_none_or(|held| held == first) {
+				first
+			} else {
+				sh.frame_bucket(self.px)
+			};
+		};
 		let [w, h] = self.px;
-		let [cw, ch] = self.window.map_or(self.px, |v| v.cap);
+		let [cw, ch] = window.cap;
 		sh.frame_bucket([w.max(cw), h.max(ch)])
 	}
 }
@@ -645,6 +657,9 @@ pub struct FrameState {
 	/// This plan's copy of what a moved window still holds
 	/// ([`Canvas::ensure_frame`]), encoded before its passes.
 	shift:                   Option<Shift>,
+	/// The system may take the frame target's memory ([`Canvas::doze`]).
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	dozing:                  bool,
 }
 
 /// Damage tracking of the persistent frame: tile hashes, scratch and this
@@ -948,8 +963,9 @@ impl Shared {
 		self.size_class(extent, 8)
 	}
 
-	/// [`Self::bucket`] of a persistent frame target, in 1/4-octave steps
-	/// past 256 px. A resize replaces the frame at every step it crosses, and
+	/// [`Self::bucket`] of a persistent frame target that replaces another
+	/// or is a fragment's ([`View::frame_dims`]), in 1/4-octave steps past
+	/// 256 px. A resize replaces the frame at every step it crosses, and
 	/// the [`Recycler`] keeps the old ones for a while: finer steps would hold
 	/// more memory meanwhile than they save. Each is a `bucket` size too, so
 	/// a frame let go still serves other targets.
@@ -1110,11 +1126,13 @@ impl Canvas {
 			compact:  device.info().uses_compact_pipelines(),
 			frame:    FrameState {
 				frame_target: None,
-				frame_key:    [0; 4],
-				frame_dims:   [0; 2],
-				drawable:     None,
-				frame_at:     [0; 2],
-				shift:        None,
+				frame_key: [0; 4],
+				frame_dims: [0; 2],
+				drawable: None,
+				frame_at: [0; 2],
+				shift: None,
+				#[cfg(any(target_os = "macos", target_os = "ios"))]
+				dozing: false,
 			},
 			damage:   DamageState {
 				tiles:          Vec::new(),
@@ -1415,6 +1433,31 @@ impl Canvas {
 			.targets
 			.retired
 			.extend(self.frame.frame_target.replace(t));
+	}
+
+	/// Between frames, with the GPU done with them: lets the system take the
+	/// persistent frame's memory if it runs short, which only the next plan
+	/// reads.
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	pub(crate) fn doze(&mut self) {
+		if let Some(target) = &self.frame.frame_target
+			&& !std::mem::replace(&mut self.frame.dozing, true)
+		{
+			target.texture.set_volatile(true);
+		}
+	}
+
+	/// Takes the persistent frame's memory back before a plan reads it
+	/// ([`Self::doze`]), which redraws all of it if the system took it.
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	pub(crate) fn rouse(&mut self) {
+		if std::mem::take(&mut self.frame.dozing)
+			&& let Some(target) = &self.frame.frame_target
+			&& !target.texture.set_volatile(false)
+		{
+			tracing::debug!("the system took the idle frame target");
+			self.damage.full_redraw = true;
+		}
 	}
 
 	/// The persistent frame's texture, once planned.

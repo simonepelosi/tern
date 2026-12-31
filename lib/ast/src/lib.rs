@@ -340,6 +340,67 @@ mod engine {
 	}
 
 	#[test]
+	fn outline_keeps_wrapped_declarations_and_member_order() {
+		let exported = "export class Box {\n  constructor() {}\n  value() {}\n}";
+		let src = format!("{exported}\nexport {{ Object as Renamed }};\nfunction after() {{}}\n");
+		let tree = parse_str(Lang::JavaScript, &src).unwrap().unwrap();
+		assert!(!tree.root_node().has_error());
+		let symbols = outline(&tree, &src, Lang::JavaScript);
+		let flat: Vec<_> = flatten(&symbols)
+			.into_iter()
+			.map(|(depth, symbol)| (depth, symbol.kind, symbol.name.as_str(), symbol.start_line))
+			.collect();
+		assert_eq!(flat, [
+			(0, SymbolKind::Class, "Box", 0),
+			(1, SymbolKind::Constructor, "constructor", 1),
+			(1, SymbolKind::Method, "value", 2),
+			(0, SymbolKind::Function, "after", 5),
+		]);
+		assert_eq!(&src[symbols[0].full_range.clone()], exported);
+		assert_eq!(&src[symbols[0].selection_range.clone()], "Box");
+	}
+
+	#[test]
+	fn deeply_nested_rust_outline_keeps_inner_and_top_level_symbols() {
+		stencil_thread::Builder::new("deep-outline", stencil_thread::Qos::Utility)
+			.stack_size(256 * 1024)
+			.spawn(|| {
+				const DEPTH: usize = 20_000;
+				let src = format!(
+					"{}fn inner() {{}}\n{}fn after() {{}}\n",
+					"mod m {\n".repeat(DEPTH),
+					"}\n".repeat(DEPTH)
+				);
+				let tree = parse_str(Lang::Rust, &src).unwrap().unwrap();
+				assert!(!tree.root_node().has_error());
+				let symbols = outline(&tree, &src, Lang::Rust);
+				let copy = symbols.clone();
+				for roots in [symbols, copy] {
+					assert_eq!(roots.len(), 2);
+					assert_eq!(roots[1].name, "after");
+					let flat = flatten(&roots);
+					assert_eq!(flat.len(), DEPTH + 2);
+					for (expected, &(depth, symbol)) in flat[..DEPTH].iter().enumerate() {
+						assert_eq!(depth, expected);
+						assert_eq!(symbol.kind, SymbolKind::Module);
+						assert_eq!(symbol.name, "m");
+					}
+					let (depth, inner) = flat[DEPTH];
+					assert_eq!((depth, inner.name.as_str(), inner.start_line), (DEPTH, "inner", DEPTH));
+					let (depth, after) = flat[DEPTH + 1];
+					assert_eq!(
+						(depth, after.name.as_str(), after.start_line),
+						(0, "after", DEPTH * 2 + 1)
+					);
+					drop(roots);
+				}
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+	}
+
+	#[test]
 	fn runnable_detection_across_rust_ts_python_and_go() {
 		let rust_src = "\
 fn main() {}

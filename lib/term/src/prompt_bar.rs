@@ -50,7 +50,9 @@
 //! A bar belongs to the row below it (the prompt's first row), which keeps
 //! its own text. It moves with that row into the scrollback and through
 //! reflow and snapshots; a row that is blanked or replaced (scrolled in,
-//! `ED 2`/`ED 3`, `RIS`) loses it. Only the main screen has bars.
+//! `ED 2`/`ED 3`, `RIS`) loses it. Only the main screen has bars: an `s` on
+//! the alternate screen, which a killed program left on, returns to the main
+//! one.
 //!
 //! The current bar is *live* ([`BarState::Live`]) from its prompt's start
 //! until the next prompt starts with a new bar, through the command it ran:

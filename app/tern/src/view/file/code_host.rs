@@ -92,6 +92,8 @@ pub(in crate::view) fn dispatch(app: &mut Tern, id: u64, slot: u32, action: Code
 		CodeAction::Menu { x, y, at } => menu(app, id, x, y, &at),
 		CodeAction::Stage(hunk) => stage(app, id, hunk),
 		CodeAction::SelectionChanged => selection_changed(app, id),
+		CodeAction::SelectionSynced => selection_synced(app, id),
+		CodeAction::Preedit => predict::on_preedit(app, id),
 		CodeAction::Refused => refused(app, id),
 		CodeAction::Feel(f) => feel(app, f),
 		CodeAction::Undoable(what) => undoable(app, id, slot, what),
@@ -100,7 +102,10 @@ pub(in crate::view) fn dispatch(app: &mut Tern, id: u64, slot: u32, action: Code
 		CodeAction::RunTarget(runnable) => run_target(app, id, &runnable),
 		CodeAction::LspHover(point) => lsp::hover::moved(app, id, point),
 		CodeAction::LspTyped(text) => lsp::on_typed(app, id, &text),
-		CodeAction::LspBlur => lsp::dismiss_completion_for(app, id),
+		CodeAction::LspBlur => {
+			lsp::dismiss_completion_for(app, id);
+			predict::on_blur(app, id);
+		},
 		CodeAction::InlineAiSubmit(request) => inline_ai::submit(app, id, slot, request),
 		CodeAction::InlineAiCancel => inline_ai::cancel(app, id, slot),
 		CodeAction::VimEx(cmd) => vim_ex(app, id, cmd),
@@ -198,7 +203,7 @@ pub(in crate::view) fn open(app: &mut Tern, id: u64, target: &OpenTarget, mods: 
 			});
 		},
 		OpenTarget::Url(url) => {
-			if crate::view::routed_link(app, id, url, mods)
+			if crate::view::routed_link(app, id, url, mods, crate::view::LinkOrigin::InApp)
 				|| (!mods.alt && crate::view::github::route(app, id, url))
 			{
 				return;
@@ -236,11 +241,23 @@ pub(in crate::view) fn toggle_wrap(app: &mut Tern, id: u64) {
 /// Updates heads, widgets, LSP popups, predictions, and view recording after a
 /// selection change in file block `id`.
 pub(in crate::view) fn selection_changed(app: &mut Tern, id: u64) {
+	selection_updated(app, id);
+	predict::on_selection_changed(app, id);
+}
+
+/// Updates selection-dependent UI without cancelling predictions (an edit's
+/// own selection echo or a deferred reveal).
+pub(in crate::view) fn selection_synced(app: &mut Tern, id: u64) {
+	selection_updated(app, id);
+}
+
+/// Updates heads, widgets, LSP popups, and view recording after a selection
+/// change in file block `id`.
+fn selection_updated(app: &mut Tern, id: u64) {
 	crate::view::stage::sync_heads(app);
 	crate::view::widgets::sync(app);
 	lsp::dismiss_completion_for(app, id);
 	lsp::hover::dismiss_for(app, id);
-	predict::on_selection_changed(app, id);
 	record_soon(app);
 }
 

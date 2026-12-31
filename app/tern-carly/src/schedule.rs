@@ -473,10 +473,10 @@ pub struct Snapshot {
 /// A window key's exclusive right to fire its tasks: an advisory lock on
 /// `owners/<key>.lock`, released when dropped.
 #[cfg(native)]
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Lease {
-	/// The locked file.
-	_file: fs::File,
+	/// The locked file, also held by writes still in flight at handoff.
+	file: Arc<fs::File>,
 }
 
 #[cfg(native)]
@@ -493,18 +493,17 @@ impl Lease {
 			.write(true)
 			.open(path)?;
 		match file.try_lock() {
-			Ok(()) => Ok(Some(Self { _file: file })),
+			Ok(()) => Ok(Some(Self { file: Arc::new(file) })),
 			Err(fs::TryLockError::WouldBlock) => Ok(None),
 			Err(fs::TryLockError::Error(error)) => Err(error),
 		}
 	}
 }
 
-/// A cached store; reload before reads and read-modify-write before every
-/// mutation.
+/// A cached store with read-modify-write persistence. Window stores can
+/// project changes immediately while a worker commits them in order.
 // Definitions: {next_id, tasks}; runtime maps numeric ids to cursors, JSON
-// state and ten runs. Empty paths skip disk I/O. Mutations always re-read both
-// stores before atomic replacement.
+// state and ten runs. Empty paths skip disk I/O.
 pub struct Schedule {
 	defs_path:  Arc<Path>,
 	runs_path:  Arc<Path>,
@@ -519,6 +518,39 @@ pub struct Schedule {
 	/// synchronous read-modify-write drops it before reading either file.
 	#[cfg(native)]
 	pending:    Option<flume::Receiver<Result<Changes, ScheduleError>>>,
+	#[cfg(native)]
+	writer:     Option<Writer>,
+}
+
+#[cfg(native)]
+struct Writer {
+	wake:  stencil_thread::Wake,
+	lease: Option<Lease>,
+	queue: Arc<parking_lot::Mutex<Writes>>,
+	/// Told when the worker has written everything queued.
+	idle:  Arc<parking_lot::Condvar>,
+}
+
+#[cfg(native)]
+#[derive(Default)]
+struct Writes {
+	ops:     Vec<Write>,
+	running: bool,
+	settled: bool,
+}
+
+#[cfg(native)]
+struct Write {
+	op:        Op,
+	heartbeat: Option<SignedDuration>,
+	_lease:    Option<Lease>,
+}
+
+enum Save {
+	None,
+	Defs,
+	Runs,
+	Both,
 }
 
 /// Read both changed files before installing either: a corrupt runs file
@@ -576,23 +608,54 @@ impl Schedule {
 	/// Loads both stores; empty paths keep the corresponding store entirely in
 	/// memory.
 	pub fn load(defs: &Path, runs: &Path) -> Self {
-		let mut schedule = Self {
-			defs_path:              defs.into(),
-			runs_path:              runs.into(),
-			defs_stamp:             None,
-			runs_stamp:             None,
-			defs:                   Definitions::default(),
-			runtime:                Runtimes::default(),
-			heartbeat:              None,
-			journal:                None,
-			#[cfg(native)]
-			pending:                None,
-		};
+		let mut schedule = Self::new(defs.into(), runs.into());
 		if let Err(error) = schedule.refresh(true) {
 			tracing::warn!(%error, "loading Carly schedule");
 		}
 		schedule.initialize(stencil_time::clock::now());
 		schedule
+	}
+
+	fn new(defs_path: Arc<Path>, runs_path: Arc<Path>) -> Self {
+		Self {
+			defs_path,
+			runs_path,
+			defs_stamp: None,
+			runs_stamp: None,
+			defs: Definitions::default(),
+			runtime: Runtimes::default(),
+			heartbeat: None,
+			journal: None,
+			#[cfg(native)]
+			pending: None,
+			#[cfg(native)]
+			writer: None,
+		}
+	}
+
+	/// Keeps window-side mutations of existing tasks responsive. They update
+	/// the cached state immediately and are replayed in order against disk.
+	/// Upserts still use the authoritative store: they wait briefly for the
+	/// writer, then return `WouldBlock`.
+	#[cfg(native)]
+	pub fn background_writes(
+		&mut self,
+		lease: Option<&Lease>,
+		wake: impl FnOnce() -> stencil_thread::Wake,
+	) {
+		if self.defs_path.is_empty() && self.runs_path.is_empty() {
+			return;
+		}
+		let writer = self.writer.get_or_insert_with(|| Writer {
+			wake:  wake(),
+			lease: None,
+			queue: Arc::default(),
+			idle:  Arc::default(),
+		});
+		if !matches!((&writer.lease, lease), (Some(held), Some(lease)) if Arc::ptr_eq(&held.file, &lease.file))
+		{
+			writer.lease = lease.cloned();
+		}
 	}
 
 	/// An in-memory store for a window whose Carly runs elsewhere: every
@@ -635,6 +698,7 @@ impl Schedule {
 	pub fn apply(&mut self, op: Op) -> Result<(), ScheduleError> {
 		match op {
 			Op::Upsert(mut task) => {
+				let _lock = self.write_lock()?;
 				self.refresh(true)?;
 				if self
 					.defs
@@ -646,11 +710,7 @@ impl Schedule {
 				}
 				self.put(task, true).map(drop)
 			},
-			Op::SetPaused(id, paused) => self.set_paused(id, paused),
-			Op::Remove(id) => self.remove(id),
-			Op::Defer(id, until) => self.defer(id, until),
-			Op::Record(id, run) => self.record(id, run),
-			Op::SetState(id, value) => self.set_state(id, value),
+			op => self.update(op),
 		}
 	}
 
@@ -658,6 +718,148 @@ impl Schedule {
 	fn journal(&mut self, op: impl FnOnce() -> Op) {
 		if let Some(journal) = &mut self.journal {
 			journal.push(op());
+		}
+	}
+
+	// All owners share the runtime file, even when their window leases differ.
+	// Serialize read-modify-write, not only the final rename.
+	fn write_lock(&self) -> Result<Option<fs::File>, ScheduleError> {
+		#[cfg(native)]
+		{
+			use std::time::{Duration, Instant};
+
+			/// How long a window waits for its own writer, then for another
+			/// owner's lock.
+			const WAIT: Duration = Duration::from_secs(2);
+
+			if !self.settle(WAIT) {
+				return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+			}
+			let path = if self.runs_path.is_empty() {
+				&self.defs_path
+			} else {
+				&self.runs_path
+			};
+			if !path.is_empty() {
+				let path = path.with_added_extension("lock");
+				if let Some(parent) = path.parent().filter(|parent| !parent.is_empty()) {
+					fs::create_dir_all(parent)?;
+				}
+				let lock = fs::OpenOptions::new()
+					.create(true)
+					.truncate(false)
+					.write(true)
+					.open(path)?;
+				let locked = if self.writer.is_some() {
+					let deadline = Instant::now() + WAIT;
+					loop {
+						match lock.try_lock() {
+							Ok(()) => break Ok(()),
+							Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+								std::thread::sleep(Duration::from_millis(5));
+							},
+							Err(fs::TryLockError::WouldBlock) => {
+								return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+							},
+							Err(fs::TryLockError::Error(error)) => break Err(error),
+						}
+					}
+				} else {
+					lock.lock()
+				};
+				// Some filesystems have no locks: save without one there.
+				if let Err(error) = locked {
+					tracing::warn!(%error, "locking Carly schedule");
+					return Ok(None);
+				}
+				return Ok(Some(lock));
+			}
+		}
+		Ok(None)
+	}
+
+	fn update(&mut self, op: Op) -> Result<(), ScheduleError> {
+		#[cfg(native)]
+		if let Some(writer) = &self.writer {
+			self.validate_update(&op)?;
+			writer
+				.enqueue(&self.defs_path, &self.runs_path, self.heartbeat, op.clone())
+				.inspect_err(|error| tracing::warn!(%error, "starting Carly schedule write"))?;
+			// A recheck taken before this mutation cannot replace it.
+			self.pending = None;
+			self.update_cached(op);
+			return Ok(());
+		}
+
+		let _lock = self.write_lock()?;
+		self.refresh(true)?;
+		self.validate_update(&op)?;
+		let save = self.update_cached(op);
+		if matches!(save, Save::Defs | Save::Both) {
+			self.save_defs()?;
+		}
+		if matches!(save, Save::Runs | Save::Both) {
+			self.save_runs()?;
+		}
+		Ok(())
+	}
+
+	fn validate_update(&self, op: &Op) -> Result<(), ScheduleError> {
+		let id = match *op {
+			Op::Remove(TaskId(0)) => {
+				return Err(invalid(stencil_i18n::tr!("schedule_error.heartbeat_cannot_be_removed")));
+			},
+			Op::SetPaused(id, _)
+			| Op::Remove(id)
+			| Op::Defer(id, _)
+			| Op::Record(id, _)
+			| Op::SetState(id, _) => id,
+			Op::Upsert(_) => unreachable!("upserts allocate separately"),
+		};
+		self.require(id)
+	}
+
+	fn update_cached(&mut self, op: Op) -> Save {
+		match op {
+			Op::SetPaused(id, paused) => {
+				self
+					.defs
+					.tasks
+					.iter_mut()
+					.find(|task| task.id == id)
+					.unwrap()
+					.paused = paused;
+				if !paused {
+					self.runtime.entry(id).or_default().failures = 0;
+				}
+				self.journal(|| Op::SetPaused(id, paused));
+				self.initialize(stencil_time::clock::now());
+				Save::Both
+			},
+			Op::Remove(id) => {
+				self.defs.tasks.retain(|task| task.id != id);
+				self.journal(|| Op::Remove(id));
+				Save::Defs
+			},
+			Op::Defer(id, until) => {
+				self.initialize(stencil_time::clock::now());
+				self.runtime.entry(id).or_default().deferred = Some(until);
+				self.journal(|| Op::Defer(id, until));
+				Save::Runs
+			},
+			Op::Record(id, run) => {
+				self.journal(|| Op::Record(id, run.clone()));
+				self.record_cached(id, run)
+			},
+			Op::SetState(id, value) => {
+				if self.runtime.entry(id).or_default().state == value {
+					return Save::None;
+				}
+				self.journal(|| Op::SetState(id, value.clone()));
+				self.runtime.entry(id).or_default().state = value;
+				Save::Runs
+			},
+			Op::Upsert(_) => unreachable!("upserts allocate separately"),
 		}
 	}
 
@@ -778,6 +980,13 @@ impl Schedule {
 			return;
 		}
 		self.pending = None;
+		if self
+			.writer
+			.as_ref()
+			.is_some_and(|writer| writer.queue.lock().running)
+		{
+			return;
+		}
 		let (defs, runs) = (self.defs_path.clone(), self.runs_path.clone());
 		let (defs_stamp, runs_stamp) = (self.defs_stamp, self.runs_stamp);
 		let (tx, rx) = flume::bounded(1);
@@ -809,11 +1018,51 @@ impl Schedule {
 		}
 	}
 
+	/// Whether queued changes are still being written, or were and the read
+	/// that follows them has not started ([`Self::finish_recheck`] starts it).
+	/// The cached store may miss other owners' changes until then.
+	pub fn saving(&self) -> bool {
+		#[cfg(native)]
+		{
+			self.writer.as_ref().is_some_and(|writer| {
+				let queue = writer.queue.lock();
+				queue.running || queue.settled
+			})
+		}
+		#[cfg(wasm)]
+		{
+			false
+		}
+	}
+
+	/// Waits up to `limit` for queued changes to be written; whether they
+	/// were.
+	#[cfg(native)]
+	pub fn settle(&self, limit: std::time::Duration) -> bool {
+		let Some(writer) = &self.writer else {
+			return true;
+		};
+		let mut queue = writer.queue.lock();
+		writer
+			.idle
+			.wait_while_for(&mut queue, |queue| queue.running, limit);
+		!queue.running
+	}
+
 	/// Installs a completed recheck, returning whether it finished. A
 	/// mutation or synchronous reload supersedes even an already queued
 	/// result; the heartbeat is always the window's current setting.
 	#[cfg(native)]
 	pub fn finish_recheck(&mut self) -> bool {
+		if let Some(writer) = &self.writer {
+			let settled = {
+				let mut queue = writer.queue.lock();
+				!queue.running && std::mem::take(&mut queue.settled)
+			};
+			if settled {
+				self.recheck(writer.wake.clone());
+			}
+		}
 		let Some(rx) = &self.pending else {
 			return false;
 		};
@@ -902,14 +1151,7 @@ impl Schedule {
 
 	/// Saves changed JSON state without rewriting unchanged state.
 	pub fn set_state(&mut self, id: TaskId, value: Value) -> Result<(), ScheduleError> {
-		self.refresh(true)?;
-		self.require(id)?;
-		if self.runtime.entry(id).or_default().state == value {
-			return Ok(());
-		}
-		self.journal(|| Op::SetState(id, value.clone()));
-		self.runtime.entry(id).or_default().state = value;
-		self.save_runs()
+		self.update(Op::SetState(id, value))
 	}
 
 	fn require(&self, id: TaskId) -> Result<(), ScheduleError> {
@@ -923,7 +1165,11 @@ impl Schedule {
 
 	/// Inserts `TaskId::NEW` or replaces an existing task without losing its
 	/// history.
+	///
+	/// A window store waits briefly for pending writes and other owners, then
+	/// returns `WouldBlock`.
 	pub fn upsert(&mut self, task: Task) -> Result<TaskId, ScheduleError> {
+		let _lock = self.write_lock()?;
 		self.refresh(true)?;
 		self.put(task, false)
 	}
@@ -998,35 +1244,13 @@ impl Schedule {
 	/// Pauses or resumes a task; resuming clears the consecutive failure
 	/// counter.
 	pub fn set_paused(&mut self, id: TaskId, paused: bool) -> Result<(), ScheduleError> {
-		self.refresh(true)?;
-		self.require(id)?;
-		self
-			.defs
-			.tasks
-			.iter_mut()
-			.find(|task| task.id == id)
-			.unwrap()
-			.paused = paused;
-		if !paused {
-			self.runtime.entry(id).or_default().failures = 0;
-		}
-		self.journal(|| Op::SetPaused(id, paused));
-		self.initialize(stencil_time::clock::now());
-		self.save_defs()?;
-		self.save_runs()
+		self.update(Op::SetPaused(id, paused))
 	}
 
 	/// Removes a definition while preserving its history; heartbeat zero cannot
 	/// be removed.
 	pub fn remove(&mut self, id: TaskId) -> Result<(), ScheduleError> {
-		self.refresh(true)?;
-		if id == TaskId(0) {
-			return Err(invalid(stencil_i18n::tr!("schedule_error.heartbeat_cannot_be_removed")));
-		}
-		self.require(id)?;
-		self.defs.tasks.retain(|task| task.id != id);
-		self.journal(|| Op::Remove(id));
-		self.save_defs()
+		self.update(Op::Remove(id))
 	}
 
 	/// Completes a task by pausing its definition while preserving its settings
@@ -1048,20 +1272,16 @@ impl Schedule {
 	/// Defers a due task without claiming that it ran or changing its recurrence
 	/// cursor.
 	pub fn defer(&mut self, id: TaskId, until: Timestamp) -> Result<(), ScheduleError> {
-		self.refresh(true)?;
-		self.require(id)?;
-		self.initialize(stencil_time::clock::now());
-		self.runtime.entry(id).or_default().deferred = Some(until);
-		self.journal(|| Op::Defer(id, until));
-		self.save_runs()
+		self.update(Op::Defer(id, until))
 	}
 
 	/// Records a run, coalesces recurrence and pauses completed or repeatedly
 	/// failing tasks.
 	pub fn record(&mut self, id: TaskId, run: Run) -> Result<(), ScheduleError> {
-		self.refresh(true)?;
-		self.require(id)?;
-		self.journal(|| Op::Record(id, run.clone()));
+		self.update(Op::Record(id, run))
+	}
+
+	fn record_cached(&mut self, id: TaskId, run: Run) -> Save {
 		let task = self
 			.defs
 			.tasks
@@ -1099,9 +1319,10 @@ impl Schedule {
 		}
 		state.runs.insert(0, run);
 		if paused || finished {
-			self.save_defs()?;
+			Save::Both
+		} else {
+			Save::Runs
 		}
-		self.save_runs()
 	}
 
 	/// Returns due time tasks and completes expired watches and one-shots older
@@ -1228,6 +1449,52 @@ impl Schedule {
 			return count;
 		}
 		0
+	}
+}
+
+#[cfg(native)]
+impl Writer {
+	fn enqueue(
+		&self,
+		defs: &Arc<Path>,
+		runs: &Arc<Path>,
+		heartbeat: Option<SignedDuration>,
+		op: Op,
+	) -> io::Result<()> {
+		let mut queue = self.queue.lock();
+		if !queue.running {
+			let shared = self.queue.clone();
+			let idle = self.idle.clone();
+			let wake = self.wake.clone();
+			let (defs, runs) = (defs.clone(), runs.clone());
+			stencil_thread::blocking::run(stencil_thread::Qos::Utility, move || {
+				let mut schedule = Schedule::new(defs, runs);
+				loop {
+					let ops = {
+						let mut queue = shared.lock();
+						if queue.ops.is_empty() {
+							queue.running = false;
+							queue.settled = true;
+							idle.notify_all();
+							break;
+						}
+						std::mem::take(&mut queue.ops)
+					};
+					for Write { op, heartbeat, _lease } in ops {
+						schedule.heartbeat = heartbeat;
+						if let Err(error) = schedule.apply(op) {
+							tracing::warn!(%error, "saving Carly schedule change");
+						}
+					}
+				}
+				wake.wake();
+			})?;
+			queue.running = true;
+		}
+		queue
+			.ops
+			.push(Write { op, heartbeat, _lease: self.lease.clone() });
+		Ok(())
 	}
 }
 
@@ -1558,6 +1825,54 @@ mod tests {
 		first.remove(a).unwrap();
 		let replacement = first.upsert(task(When::Once(now().timestamp()))).unwrap();
 		assert!(replacement > b);
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn queued_changes_preserve_order_and_other_windows_history() {
+		use std::time::Duration;
+
+		let dir = tempfile::tempdir().unwrap();
+		let defs = dir.path().join("schedule.json");
+		let runs = dir.path().join("runs.json");
+		let lease_path = dir.path().join("owner.lock");
+		let lease = Lease::take(&lease_path).unwrap().unwrap();
+		let mut first = Schedule::load(&defs, &runs);
+		let when = When::parse("every 5m", &now()).unwrap();
+		let a = first.upsert(task(when.clone())).unwrap();
+		let b = first
+			.upsert(Task { window: "other".into(), ..task(when.clone()) })
+			.unwrap();
+		let mut second = Schedule::load(&defs, &runs);
+		let lock = first.write_lock().unwrap().unwrap();
+
+		let (first_tx, first_rx) = flume::bounded(1);
+		let (second_tx, second_rx) = flume::bounded(1);
+		first.background_writes(Some(&lease), || stencil_thread::Wake::Channel(first_tx));
+		second.background_writes(None, || stencil_thread::Wake::Channel(second_tx));
+
+		let at = now().timestamp();
+		let until = at + SignedDuration::from_mins(10);
+		first.record(a, run(at, Outcome::Quiet)).unwrap();
+		first.defer(a, until).unwrap();
+		second.record(b, run(at, Outcome::Said)).unwrap();
+		assert_eq!(first.next_run(a), Some(until));
+		assert!(
+			matches!(first.upsert(task(when)), Err(ScheduleError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock)
+		);
+
+		drop(first);
+		drop(lease);
+		assert!(Lease::take(&lease_path).unwrap().is_none(), "handoff raced an unsaved run");
+		drop(lock);
+		first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+		second_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+		let loaded = Schedule::load(&defs, &runs);
+		assert_eq!(loaded.next_run(a), Some(until));
+		assert_eq!(loaded.runs(a), [run(at, Outcome::Quiet)]);
+		assert_eq!(loaded.runs(b), [run(at, Outcome::Said)]);
+		assert!(Lease::take(&lease_path).unwrap().is_some(), "saving kept the old lease");
 	}
 
 	#[cfg(native)]

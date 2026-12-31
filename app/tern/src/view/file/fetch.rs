@@ -330,6 +330,10 @@ pub(super) fn fetched(app: &mut Tern, fetch: Fetch) {
 			handle.with_view(ui, |ui, view| view.compare(ui, &text, &disk.rope));
 		},
 		Fetching::Note(block) => disk::fetched(app, block, &fetch.bytes),
+		Fetching::Image(file) => app
+			.notebooks
+			.images
+			.arrived(file, Ok(Arc::from(fetch.bytes))),
 		Fetching::Block(block, key) => {
 			app.files
 				.arrived
@@ -400,7 +404,20 @@ pub fn stat(
 	reply: impl FnOnce(&mut Tern, Result<wire::Stat, wire::Error>) + 'static,
 ) {
 	let ticket = app.files.client.stat(file);
-	let reply: StatReply = Box::new(reply);
+	let reply: StatReply = Box::new(move |app, found| reply(app, found.map(|(_, stat)| stat)));
+	app.files.stats.push((ticket, reply));
+}
+
+/// Asks `file`'s hub for its canonical path (a remote `~` expanded); `reply`
+/// gets `None` when nothing is there.
+pub(super) fn locate(
+	app: &mut Tern,
+	file: &FileRef,
+	reply: impl FnOnce(&mut Tern, Option<PathBuf>) + 'static,
+) {
+	let ticket = app.files.client.stat(file);
+	let reply: StatReply =
+		Box::new(move |app, found| reply(app, found.ok().map(|(path, _)| PathBuf::from(path))));
 	app.files.stats.push((ticket, reply));
 }
 
@@ -481,6 +498,17 @@ pub fn fetch_thumbnail(
 	app.files.fetches.push(Fetch {
 		ticket,
 		what: Fetching::Thumbnail(Box::new(reply)),
+		bytes: Vec::new(),
+		size: 0,
+	});
+}
+
+/// Reads into the window's image cache, even if the requesting pane closes.
+pub(in crate::view) fn fetch_image(app: &mut Tern, file: FileRef) {
+	let ticket = app.files.client.bytes(&file, 0..u64::MAX);
+	app.files.fetches.push(Fetch {
+		ticket,
+		what: Fetching::Image(file),
 		bytes: Vec::new(),
 		size: 0,
 	});

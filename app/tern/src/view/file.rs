@@ -206,7 +206,7 @@ pub use actions::{
 	run_code_chord, run_markdown_chord, toggle_vim_mode, toggle_wrap, wraps,
 };
 pub(crate) use bind::shown_kind;
-pub(super) use bind::{sync_preview, text_prefs};
+pub(super) use bind::{forget_removed_hosts, sync_preview, text_prefs};
 pub(super) use close::loses_text;
 use close::*;
 pub use close::{close_now, close_pane, guard_close, quit, show_table};
@@ -232,8 +232,8 @@ pub(crate) use fetch::{
 	cancel_fetches, fetch_asset, inspect, looking_up, read_through, stream_copy, worker_io,
 };
 pub(super) use fetch::{
-	end_search, end_workspace_symbols, read_profile, replace, search, search_with_options,
-	workspace_symbols,
+	end_search, end_workspace_symbols, fetch_image, read_profile, replace, search,
+	search_with_options, workspace_symbols,
 };
 pub use fetch::{
 	fetch_bytes, fetch_range, fetch_thumbnail, fetched_bytes, fetched_bytes_under, stat,
@@ -243,8 +243,8 @@ pub use format::{format_document, format_selection};
 pub(super) use gitfiles::{parse_runs, set_synthetic_runs};
 use handles::*;
 pub use handles::{
-	change_document, close_document, document, document_save_state, open_document, replace_document,
-	revert_document, save_document,
+	change_document, close_document, document, document_save_state, open_document, reopen_document,
+	replace_document, revert_document, save_document,
 };
 use loading::*;
 pub(crate) use lsp::request_format;
@@ -508,8 +508,9 @@ pub(super) fn peeked_git(app: &Tern) -> Option<PeekGit> {
 /// A block's fetched file bytes ([`fetch_bytes`]), or why not.
 pub type Fetched = Result<Arc<[u8]>, String>;
 
-/// Where a [`stat`] answer goes.
-type StatReply = Box<dyn FnOnce(&mut Tern, Result<wire::Stat, wire::Error>)>;
+/// Where a [`stat`] or [`fetch::locate`] answer goes: the file's canonical
+/// path on its host, and what it is.
+type StatReply = Box<dyn FnOnce(&mut Tern, Result<(String, wire::Stat), wire::Error>)>;
 
 /// A block's own document on a file ([`open_document`]): what a notebook,
 /// board or database block reads and writes its file through.
@@ -632,6 +633,8 @@ enum Fetching {
 	Thumbnail(ThumbnailReply),
 	/// A bounded read for a viewer; the callback receives the file's whole size.
 	Read(ReadOwner, ReadReply),
+	/// A Markdown image shared by all panes on the host.
+	Image(FileRef),
 	/// Bytes block `block` asked for under a key ([`fetch_bytes`]).
 	Block(u64, String),
 	/// Profile block `block`'s file, parsed as its pieces come

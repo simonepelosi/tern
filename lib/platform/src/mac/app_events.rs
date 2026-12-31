@@ -8,17 +8,19 @@
 use std::{
 	cell::{OnceCell, RefCell},
 	mem::ManuallyDrop,
+	ptr::NonNull,
 };
 
+use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSApplication, NSPasteboard};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSPasteboard};
 use objc2_foundation::{
 	MainThreadMarker, NSArray, NSDictionary, NSObject, NSObjectProtocol, NSString, NSURL,
 	NSUserDefaults, ns_string,
 };
 
-use super::{Post as _, drag, window};
+use super::{Post as _, drag, view::StencilView, window};
 use crate::{Event, instance};
 
 thread_local! {
@@ -34,7 +36,8 @@ thread_local! {
 /// Prepares app-level events before the event loop starts: keeps AppKit
 /// from turning command-line arguments into open requests (the app reads
 /// its own arguments; `NSTreatUnknownArgumentsAsOpen` must be the string
-/// `NO`), has forwarded launches delivered on the main queue, and serves
+/// `NO`), has forwarded launches delivered on the main queue, sends views
+/// the key releases AppKit keeps ([`deliver_command_key_ups`]), and serves
 /// the `NSServices` the bundle declares ([`Services`]).
 pub fn install(mtm: MainThreadMarker) {
 	let no: &AnyObject = ns_string!("NO");
@@ -43,6 +46,7 @@ pub fn install(mtm: MainThreadMarker) {
 	// expects.
 	unsafe { NSUserDefaults::standardUserDefaults().registerDefaults(&defaults) };
 	instance::set_waker(|| DispatchQueue::main().post(forward_launches));
+	deliver_command_key_ups(mtm);
 	SERVICES.with(|services| {
 		let services = services.get_or_init(|| Services::new(mtm));
 		let provider: &AnyObject = services;
@@ -106,6 +110,36 @@ fn forward_launches() {
 	{
 		deliver(mtm, Event::SecondInstance { args: launch.args, cwd: launch.cwd });
 	}
+}
+
+/// Sends a [`StencilView`] with the keyboard the keys that come up while ⌘
+/// is held, whether pressed before it or as its chord. `NSApplication` drops
+/// those `keyUp:`s instead of sending them to the window, so the app would
+/// take the key for held from then on.
+fn deliver_command_key_ups(mtm: MainThreadMarker) {
+	let deliver = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+		// SAFETY: AppKit passes a valid event for the call.
+		let up = unsafe { event.as_ref() };
+		if up.modifierFlags().contains(NSEventModifierFlags::Command)
+			&& let Some(window) = up.window(mtm)
+			// Not web views: WPE's ends a ⌘ chord's keys itself.
+			&& window
+				.firstResponder()
+				.is_some_and(|view| view.downcast::<StencilView>().is_ok())
+		{
+			window.sendEvent(up);
+		}
+		// Passed on for `NSApplication` to drop.
+		event.as_ptr()
+	});
+	// SAFETY: the block returns the valid event it was given.
+	let monitor = unsafe {
+		NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyUp, &deliver)
+	};
+	if monitor.is_none() {
+		tracing::warn!("keys released with ⌘ held will seem to stay down");
+	}
+	// Never removed: AppKit keeps it until the process exits.
 }
 
 /// `application:openURLs:`: the file URLs as one [`Event::OpenFiles`], then

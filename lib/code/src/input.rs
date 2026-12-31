@@ -33,7 +33,8 @@ use super::{
 	select::{self, Motion, Unit},
 };
 use crate::{
-	CodeAction, CodeHover, CodePolicy, MenuContext, OpenTarget, cells, find, host, keys::Chord,
+	CodeAction, CodeHover, CodePolicy, MenuContext, OpenTarget, cells, find, ghost::GhostText, host,
+	keys::Chord,
 };
 
 /// Attaches the view's handlers.
@@ -53,6 +54,10 @@ pub fn wire(
 			.state::<host::CodeNode>(root)
 			.is_some_and(|n| !n.view.focused(ui))
 		{
+			clear_preedit(ui, root);
+			host::lend(ui, root, |ui, view, doc| {
+				let _ = view.clear_ghost_text(ui, doc);
+			});
 			ui.emit(root, CodeAction::LspBlur);
 		}
 	});
@@ -179,7 +184,7 @@ fn report_into(out: &mut Vec<CodeAction>, did: Did) {
 		Did::Moved => out.push(CodeAction::SelectionChanged),
 		Did::Edited(tx) => {
 			out.push(CodeAction::Edited(tx));
-			out.push(CodeAction::SelectionChanged);
+			out.push(CodeAction::SelectionSynced);
 		},
 		Did::Refused => out.push(CodeAction::Refused),
 	}
@@ -1052,22 +1057,7 @@ fn before_input(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 			clear_preedit(ui, root);
 			// Preserve active ghost text across prefix-matching typing so it
 			// shrinks smoothly without flickering.
-			let saved_ghost = ui.state_mut::<host::CodeNode>(root).and_then(|n| {
-				let view = &mut n.view;
-				if !overwrite
-					&& view.sels.len() == 1
-					&& view.sels.primary().is_empty()
-					&& view
-						.ghost
-						.active
-						.as_ref()
-						.is_some_and(|g| g.anchor == view.sels.primary().head && g.matches_prefix(&s))
-				{
-					view.ghost.active.take()
-				} else {
-					None
-				}
-			});
+			let saved_ghost = take_ghost_prefix(ui, root, &s, overwrite);
 			if vim_on && let Some(n) = ui.state_mut::<host::CodeNode>(root) {
 				if s == "\n" || s == "\r" {
 					n.view
@@ -1088,42 +1078,51 @@ fn before_input(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 			if edited {
 				ui.emit(root, CodeAction::LspTyped(s));
 			}
-			if let Some(mut ghost) = saved_ghost {
-				host::lend(ui, root, |ui, view, doc| {
-					if view.sels.len() == 1 && view.sels.primary().is_empty() {
-						let head = view.sels.primary().head;
-						if head >= ghost.anchor && head <= doc.text.len() {
-							let inserted = doc.text.text(ghost.anchor..head);
-							let new_line = doc.text.byte_to_line(head);
-							match ghost.advance_prefix(&inserted, head, new_line, doc.version) {
-								crate::GhostAdvance::Shrank => {
-									view.ghost.active = Some(ghost);
-									view.refresh_ghost(ui, doc, Some(head));
-								},
-								crate::GhostAdvance::Consumed | crate::GhostAdvance::Mismatch => {},
-							}
-						}
-					}
-				});
+			if let Some(ghost) = saved_ghost {
+				reattach_ghost(ui, root, ghost);
 			}
 		},
 		BeforeInput::Preedit { text, cursor } => {
-			host::lend(ui, root, |ui, view, doc| {
-				if doc.read_only() || !view.vim_allows_text_input() {
-					return;
-				}
-				let head = view.sels.primary().head;
-				view.input.preedit = (!text.is_empty()).then_some((text, cursor));
-				let line = doc.text.byte_to_line(head);
-				for row in &mut view.rows.frame.borrow_mut().rows {
-					if row.line == line {
-						row.line = usize::MAX;
+			if text.is_empty() {
+				host::lend(ui, root, |ui, view, doc| {
+					let head = view.sels.primary().head;
+					view.input.preedit = None;
+					let line = doc.text.byte_to_line(head);
+					for row in &mut view.rows.frame.borrow_mut().rows {
+						if row.line == line || row.preedit.is_some() {
+							row.line = usize::MAX;
+						}
 					}
-				}
-				view.carets.epoch = ui.now;
-				// Composing brings the caret into view, as typing does.
-				view.reveal(ui, doc, head, false);
-			});
+					if doc.read_only() || !view.vim_allows_text_input() {
+						view.rows.stale = true;
+						ui.mark_paint(view.nodes.text);
+						return;
+					}
+					view.carets.epoch = ui.now;
+					view.reveal(ui, doc, head, false);
+				});
+			} else {
+				host::run(ui, root, |ui, view, doc, out| {
+					if doc.read_only() || !view.vim_allows_text_input() {
+						return;
+					}
+					if view.has_ghost() {
+						let _ = view.clear_ghost_text(ui, doc);
+					}
+					let head = view.sels.primary().head;
+					view.input.preedit = Some((text, cursor));
+					let line = doc.text.byte_to_line(head);
+					for row in &mut view.rows.frame.borrow_mut().rows {
+						if row.line == line || row.preedit.is_some() {
+							row.line = usize::MAX;
+						}
+					}
+					view.carets.epoch = ui.now;
+					// Composing brings the caret into view, as typing does.
+					view.reveal(ui, doc, head, false);
+					out.push(CodeAction::Preedit);
+				});
+			}
 		},
 		BeforeInput::Command(cmd) => command(ui, root, cmd),
 		BeforeInput::Paste(s) => run(ui, root, |cx| edit::paste(cx, &s)),
@@ -1154,7 +1153,8 @@ fn before_input(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 }
 
 /// Drops a composition in progress (a commit replaces it).
-fn clear_preedit(ui: &mut stencil_ui::Document, root: NodeId) {
+pub(crate) fn clear_preedit(ui: &mut stencil_ui::Document, root: NodeId) {
+	let mut node = None;
 	if let Some(n) = ui.state_mut::<host::CodeNode>(root)
 		&& n.view.input.preedit.take().is_some()
 	{
@@ -1163,6 +1163,11 @@ fn clear_preedit(ui: &mut stencil_ui::Document, root: NodeId) {
 				row.line = usize::MAX;
 			}
 		}
+		n.view.rows.stale = true;
+		node = Some(n.view.nodes.text);
+	}
+	if let Some(node) = node {
+		ui.mark_paint(node);
 	}
 }
 
@@ -1218,6 +1223,7 @@ pub(crate) fn command(ui: &mut stencil_ui::Document, root: NodeId, cmd: EditComm
 			host::run(ui, root, |ui, view, doc, out| {
 				let whole = view.whole(doc);
 				view.sels = Selections::single(Selection::new(whole.start, whole.end));
+				view.drop_ghost_if_detached();
 				view.layout(ui, doc);
 				report_into(out, Did::Moved);
 			});
@@ -1395,11 +1401,82 @@ fn history(ui: &mut stencil_ui::Document, root: NodeId, redo: bool) {
 	});
 }
 
+/// Takes active ghost text when `s` matches its prefix at the caret, so
+/// typing through a suggestion shrinks it instead of dropping it.
+fn take_ghost_prefix(
+	ui: &mut stencil_ui::Document,
+	root: NodeId,
+	s: &str,
+	overwrite: bool,
+) -> Option<GhostText> {
+	ui.state_mut::<host::CodeNode>(root).and_then(|n| {
+		let view = &mut n.view;
+		if !overwrite
+			&& view.sels.len() == 1
+			&& view.sels.primary().is_empty()
+			&& view
+				.ghost
+				.active
+				.as_ref()
+				.is_some_and(|g| g.anchor == view.sels.primary().head && g.matches_prefix(s))
+		{
+			view.ghost.active.take()
+		} else {
+			None
+		}
+	})
+}
+
+/// Reattaches ghost text taken by [`take_ghost_prefix`], advanced by the
+/// text inserted since it was taken.
+fn reattach_ghost(ui: &mut stencil_ui::Document, root: NodeId, mut ghost: GhostText) {
+	host::lend(ui, root, |ui, view, doc| {
+		if view.sels.len() == 1 && view.sels.primary().is_empty() {
+			let head = view.sels.primary().head;
+			if head >= ghost.anchor && head <= doc.text.len() {
+				let inserted = doc.text.text(ghost.anchor..head);
+				let new_line = doc.text.byte_to_line(head);
+				match ghost.advance_prefix(&inserted, head, new_line, doc.version) {
+					crate::GhostAdvance::Shrank => {
+						view.ghost.active = Some(ghost);
+						view.refresh_ghost(ui, doc, Some(head));
+					},
+					crate::GhostAdvance::Consumed | crate::GhostAdvance::Mismatch => {},
+				}
+			}
+		}
+	});
+}
+
 /// Types `s` at every selection, as the keyboard would (a phone's key
 /// strip).
 pub(crate) fn type_text(ui: &mut stencil_ui::Document, root: NodeId, s: &str) {
+	let overwrite = ui
+		.state::<host::CodeNode>(root)
+		.is_some_and(|n| n.view.overwrite());
+	let preedit = ui.state_mut::<host::CodeNode>(root).and_then(|n| {
+		let (text, _) = n.view.input.preedit.take()?;
+		for row in &mut n.view.rows.frame.borrow_mut().rows {
+			if row.preedit.is_some() {
+				row.line = usize::MAX;
+			}
+		}
+		n.view.rows.stale = true;
+		Some((text, n.view.nodes.text))
+	});
+	if let Some((text, node)) = preedit {
+		ui.mark_paint(node);
+		ui.end_edit_composition();
+		if run_edit(ui, root, |cx| edit::insert(cx, &text)) {
+			ui.emit(root, CodeAction::LspTyped(text));
+		}
+	}
+	let saved_ghost = take_ghost_prefix(ui, root, s, overwrite);
 	if run_edit(ui, root, |cx| edit::insert(cx, s)) {
 		ui.emit(root, CodeAction::LspTyped(s.to_owned()));
+	}
+	if let Some(ghost) = saved_ghost {
+		reattach_ghost(ui, root, ghost);
 	}
 }
 
@@ -1537,7 +1614,7 @@ fn escape(ui: &mut stencil_ui::Document, root: NodeId) -> bool {
 fn accept_ghost(ui: &mut stencil_ui::Document, root: NodeId, word: bool) -> bool {
 	let mut handled = false;
 	host::run(ui, root, |ui, view, doc, out| {
-		if !view.has_ghost() || doc.read_only() {
+		if !view.has_ghost() || view.has_preedit() || view.snippet_active() || doc.read_only() {
 			return;
 		}
 		handled = true;
@@ -1557,9 +1634,12 @@ fn accept_ghost(ui: &mut stencil_ui::Document, root: NodeId, word: bool) -> bool
 /// - `⌥]` / `⌥[`: cycle alternative candidates
 /// - `Esc`: dismiss ghost text
 fn handle_ghost_key(ui: &mut stencil_ui::Document, root: NodeId, press: &KeyPress) -> bool {
-	let active = ui
-		.state::<host::CodeNode>(root)
-		.is_some_and(|n| n.view.has_ghost() && !n.view.has_inline_ai());
+	let active = ui.state::<host::CodeNode>(root).is_some_and(|n| {
+		n.view.has_ghost()
+			&& !n.view.has_inline_ai()
+			&& !n.view.has_preedit()
+			&& !n.view.snippet_active()
+	});
 	if !active {
 		return false;
 	}
@@ -1741,7 +1821,7 @@ fn keydown(ui: &mut stencil_ui::Document, root: NodeId, ev: &mut Event) {
 					if let Some(tx) = view.snippet_cycle_choice(ui, doc) {
 						handled = true;
 						out.push(CodeAction::Edited(tx));
-						out.push(CodeAction::SelectionChanged);
+						out.push(CodeAction::SelectionSynced);
 					}
 				});
 				if handled {

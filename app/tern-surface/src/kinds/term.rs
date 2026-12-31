@@ -14,7 +14,8 @@
 //!   "Expand" and opens that instead, and inside an open one the preview gives
 //!   way. With its own max height (`max.h`) the block scrolls, and `follow`
 //!   keeps the tail in view until the user scrolls away from it. ⌘-click on an
-//!   OSC 8 link opens it.
+//!   OSC 8 link opens it; a command lens's Raw view also opens printed URLs and
+//!   paths.
 //! - `rows`: pre-rendered rows at exactly `cols` columns and eight-column tab
 //!   stops, every line shown, with a dim `fallback` marker for debugging.
 //!
@@ -387,17 +388,51 @@ fn build(cx: &mut Cx<'_>, id: &str, m: &mut Mounted, rows: bool) {
 		if !st.link_mods(ev.mods) || view::click_selected(ui) {
 			return;
 		}
-		let Some(m) = st.nodes.get_mut(&key) else {
+		let Some(panel) = st
+			.nodes
+			.get_mut(&key)
+			.and_then(|m| m.state::<Term>().panel.as_ref())
+		else {
 			return;
 		};
-		let Some(panel) = m.state::<Term>().panel.as_mut() else {
+		let owner = panel.mini.root();
+		if ui.closest(ev.target, ".tv-mini") != Some(owner) {
 			return;
-		};
-		let r = ui.rect(panel.mini.root()).raw();
-		if let Some(url) = panel.mini.link_at(ev.x - r.x, ev.y - r.y) {
-			ev.stop();
-			st.out.push(Output::Open { target: url, mods: ev.mods });
 		}
+		let Some(at) = ui.to_local(owner, ev.x, ev.y) else {
+			return;
+		};
+		let raw = ui
+			.parent(el)
+			.filter(|&body| ui.has_class(body, "sf-block-body"))
+			.and_then(|body| ui.parent(body))
+			.filter(|&block| {
+				ui.attr(block, "data-view")
+					.and_then(|v| v.text())
+					.as_deref()
+					== Some("raw")
+			});
+		let (x, y) = (at[0], at[1]);
+		let output = if let Some(url) = panel
+			.mini
+			.url_at(x, y)
+			.filter(|url| url.hyperlink || raw.is_some())
+		{
+			Output::Open { target: url.url, mods: ev.mods }
+		} else if let Some(block) = raw
+			&& ev.clicks == 1
+			&& let Some(paths) = panel.mini.paths_at(x, y, !ev.mods.primary)
+		{
+			let cwd = ui
+				.attr(block, "data-cwd")
+				.and_then(|v| v.text())
+				.map(Cow::into_owned);
+			Output::OpenOutputPath { cwd, paths, mods: ev.mods, owner }
+		} else {
+			return;
+		};
+		ev.stop();
+		st.out.push(output);
 	});
 	t.panel = Some(panel);
 	m.state = Some(Box::new(t));

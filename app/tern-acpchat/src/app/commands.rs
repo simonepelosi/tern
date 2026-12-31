@@ -18,7 +18,7 @@ use crate::{
 	overlays::{
 		auth::SignOut,
 		help::Help,
-		picker::{Level, Picker},
+		picker::{self, Level, Picker},
 		roster::Roster,
 		traffic::Traffic,
 	},
@@ -32,7 +32,9 @@ const COMMANDS: &[(&str, &str)] = &[
 	("mode", "commands.mode"),
 	("config", "commands.config"),
 	("sessions", "commands.sessions"),
+	("resume", "commands.sessions"),
 	("new", "commands.new"),
+	("clear", "commands.new"),
 	("fork", "commands.fork"),
 	("rewind", "commands.rewind"),
 	("agents", "commands.agents"),
@@ -110,7 +112,7 @@ impl App {
 		match name {
 			"agent" => self.overlays.open(Picker::agents(&self.launch)),
 			"model" if arg.is_empty() => self.open_model(),
-			"model" => self.apply_model(arg),
+			"model" => self.apply_model(arg, None),
 			"mode" if arg.is_empty() => self.open_mode(),
 			"mode" => self.apply_mode(arg),
 			"config" => {
@@ -126,7 +128,8 @@ impl App {
 						.open(Picker::config(config, self.thinking_slider().as_ref()));
 				}
 			},
-			"sessions" if self.agent.can_list() || self.session.index.is_some() => {
+			"resume" if !arg.is_empty() || !self.resume_alias() => return false,
+			"sessions" | "resume" if self.agent.can_list() || self.session.index.is_some() => {
 				let current = self.session.id.as_ref().map(|s| s.0.to_string());
 				let picker = Picker::sessions(current.as_deref())
 					.scoped(overlay::Scope::Here)
@@ -136,7 +139,7 @@ impl App {
 				self.session.scope = overlay::Scope::Here;
 				self.fetch_sessions(None);
 			},
-			"new" => {
+			"new" | "clear" if name == "new" || arg.is_empty() && !self.advertises("clear") => {
 				if self.prompts.turn.is_some() {
 					self.cancel_turn(ui);
 				}
@@ -217,30 +220,42 @@ impl App {
 			.iter()
 			.filter(|(name, _)| match *name {
 				"sessions" => list,
+				"resume" => list && self.resume_alias(),
 				"fork" => fork,
 				"logout" => logout,
 				"changelog" => news,
+				"clear" => !self.advertises("clear"),
 				_ => true,
 			})
 			.map(|(n, d)| ((*n).to_owned(), stencil_i18n::tr!(d).into_owned()))
 			.collect()
 	}
 
+	/// Whether the agent advertises `name`.
+	fn advertises(&self, name: &str) -> bool {
+		self
+			.transcript
+			.session
+			.commands
+			.iter()
+			.any(|c| c.name == name)
+	}
+
+	/// Claude Code rejects a bare `/resume`. Offer the picker only for
+	/// that adapter and only while it has no command of its own.
+	fn resume_alias(&self) -> bool {
+		self.launch.agent.id == CLAUDE && !self.advertises("resume")
+	}
+
 	/// Whether `/changelog` is the chat's: the agent publishes release notes
 	/// and has no command of that name itself.
 	fn has_news(&self) -> bool {
-		self.launch.agent.news().is_some()
-			&& !self
-				.transcript
-				.session
-				.commands
-				.iter()
-				.any(|c| c.name == "changelog")
+		self.launch.agent.news().is_some() && !self.advertises("changelog")
 	}
 
 	/// The agent's commands a typed `/name` reaches: those named like one of
-	/// the chat's own run the chat's, except `/changelog`
-	/// ([`App::has_news`]).
+	/// the chat's own run the chat's, except `/changelog` and an agent's own
+	/// `/clear` or `/resume` ([`App::has_news`], [`App::advertises`]).
 	fn agent_commands(&self) -> Vec<(String, String)> {
 		self
 			.transcript
@@ -248,9 +263,9 @@ impl App {
 			.commands
 			.iter()
 			.filter(|c| {
-				!COMMANDS
-					.iter()
-					.any(|(name, _)| *name == c.name && *name != "changelog")
+				!COMMANDS.iter().any(|(name, _)| {
+					*name == c.name && !matches!(*name, "changelog" | "clear" | "resume")
+				})
 			})
 			.map(|c| (c.name.clone(), c.description.clone()))
 			.collect()
@@ -364,6 +379,19 @@ impl App {
 			return Level::antigravity(effort, models, legacy);
 		}
 		effort.and_then(Level::of)
+	}
+
+	/// Feeds updated config options to an open `/config` picker so its rows
+	/// and sub-pickers stay current.
+	pub(super) fn refresh_config_overlay(&mut self) {
+		if !self.overlays.contains(picker::CONFIG) {
+			return;
+		}
+		let options = self.transcript.session.config.clone();
+		let level = self.thinking_slider();
+		self
+			.overlays
+			.feed(picker::CONFIG, Feed::Config { options, level });
 	}
 
 	/// The model switcher over the `category: model` option's values, else

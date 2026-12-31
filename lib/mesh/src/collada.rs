@@ -684,7 +684,7 @@ struct FloatSource {
 	offset: usize,
 	stride: usize,
 	count:  usize,
-	/// Active column offsets within each stride (named `<param>` indices).
+	/// Named `<param>` indices. Empty means consecutive columns.
 	cols:   Vec<usize>,
 }
 
@@ -694,7 +694,14 @@ impl FloatSource {
 		if index >= self.count {
 			return None;
 		}
-		let col = *self.cols.get(c)?;
+		let col = if self.cols.is_empty() {
+			c
+		} else {
+			*self.cols.get(c)?
+		};
+		if col >= self.stride {
+			return None;
+		}
 		let base = self.offset.checked_add(index.checked_mul(self.stride)?)?;
 		let pos = base.checked_add(col)?;
 		let v = *self.values.get(pos)?;
@@ -920,21 +927,16 @@ fn parse_float_source(source: XmlNode<'_, '_>) -> Option<FloatSource> {
 			.and_then(|s| s.trim().parse::<usize>().ok())
 			.filter(|&s| s > 0)
 			.unwrap_or_else(|| param_count.max(1));
-		let cols = if named_cols.is_empty() {
-			(0..stride).collect()
-		} else {
-			named_cols
-		};
 		let avail = values.len().saturating_sub(offset) / stride;
 		let count = acc
 			.attribute("count")
 			.and_then(|s| s.trim().parse::<usize>().ok())
 			.map_or(avail, |c| c.min(avail));
-		(offset, stride, count, cols)
+		(offset, stride, count, named_cols)
 	} else {
 		let stride = 3;
 		let count = values.len() / stride;
-		(0, stride, count, vec![0, 1, 2])
+		(0, stride, count, Vec::new())
 	};
 
 	Some(FloatSource { values, offset, stride, count, cols })
@@ -2147,6 +2149,21 @@ mod tests {
 
 	fn approx_vec3(a: Vec3, b: Vec3) -> bool {
 		(a - b).length() < 1e-4
+	}
+
+	#[test]
+	fn unnamed_accessor_columns_stop_at_the_stride() {
+		let source = |stride| {
+			let xml = format!(
+				"<source><float_array>1 2 3 4 5 6</float_array><technique_common><accessor \
+				 stride='{stride}'/></technique_common></source>"
+			);
+			parse_float_source(Document::parse(&xml).unwrap().root_element()).unwrap()
+		};
+		let pairs = source(2);
+		assert_eq!(pairs.vec2(1), Some(Vec2::new(3.0, 4.0)));
+		assert_eq!(pairs.vec3(0), None);
+		assert_eq!(source(usize::MAX).vec2(0), None);
 	}
 
 	#[test]

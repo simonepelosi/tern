@@ -1,0 +1,13 @@
+# Settings (⌘,) in a window too short for its column of pages: only the pages scroll, fading at both
+# ends, between the title and search over them and the version and settings.json under them; the
+# last page's card shows whole at the end (prefs-nav-scroll-last).
+size 1000 520
+ready
+prefs general
+hover ".pf-nav .nav-row"
+wheel 0 200
+wait 300
+shot prefs-nav-scroll
+prefs advanced
+wait 600
+shot prefs-nav-scroll-last

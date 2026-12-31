@@ -1436,7 +1436,59 @@ impl Script {
 
 #[cfg(test)]
 mod tests {
+	use stencil_platform::DialogResult;
+	use stencil_window::system::answer_dialog;
+
 	use super::*;
+	use crate::{settings::Settings, view::hosts::disconnect};
+
+	/// A machine whose host is `endpoint`.
+	fn machine_at(endpoint: &str) -> Machine {
+		Machine {
+			provider:  ProviderId::Stencil,
+			sandbox:   String::from("mch_1"),
+			host:      endpoint.to_owned(),
+			name:      String::from("repo"),
+			checkouts: vec![crate::cloud::machines::SentCheckout {
+				root: PathBuf::from("/w/repo"),
+				dir:  String::from("~/repo"),
+				sent: crate::cloud::machines::Sent {
+					branch:   None,
+					head:     String::from("a"),
+					index:    String::from("b"),
+					worktree: String::from("c"),
+				},
+			}],
+			tab:       crate::cloud::machines::SentTab {
+				name:   None,
+				color:  None,
+				layout: crate::cloud::tab::Layout::Pane(0),
+				focus:  0,
+				panes:  Vec::new(),
+			},
+		}
+	}
+
+	/// Disconnecting from a cloud machine's host asks to discard the machine;
+	/// Cancel keeps the host in the window and the machine.
+	#[test]
+	fn canceling_the_discard_keeps_the_cloud_host_and_its_machine() {
+		let endpoint = stencil_net::NodeId::from_seed(&[0x66; 32]).to_string();
+		let mut app = Tern::new(Session::new(Settings::default(), std::env::temp_dir(), true));
+		let host = app.session.stage_host(&endpoint).expect("a host");
+		let machine = machine_at(&endpoint);
+		app.desktop.cloud.machines.push(machine.clone());
+
+		disconnect(&mut app, host);
+		let [question] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+			panic!("disconnecting asks first");
+		};
+		assert!(app.session.host(host).is_some(), "it stays while the question is open");
+		answer_dialog(&mut app, question, DialogResult::Message { button: 1, checked: false });
+		assert_eq!(app.system.dialogs().count(), 0, "answered");
+		assert!(app.session.host(host).is_some(), "Cancel keeps it in the window");
+		assert_eq!(app.desktop.cloud.machines, [machine], "Cancel discards nothing");
+	}
 	#[test]
 	fn scenario_steps_parse_and_print_back() {
 		for line in
@@ -1465,29 +1517,7 @@ mod tests {
 	#[test]
 	fn machines_are_matched_to_hosts_by_endpoint() {
 		let endpoint = stencil_net::NodeId::from_seed(&[0x66; 32]).to_string();
-		let machine = Machine {
-			provider:  ProviderId::Stencil,
-			sandbox:   String::from("mch_1"),
-			host:      endpoint.clone(),
-			name:      String::from("repo"),
-			checkouts: vec![crate::cloud::machines::SentCheckout {
-				root: PathBuf::from("/w/repo"),
-				dir:  String::from("~/repo"),
-				sent: crate::cloud::machines::Sent {
-					branch:   None,
-					head:     String::from("a"),
-					index:    String::from("b"),
-					worktree: String::from("c"),
-				},
-			}],
-			tab:       crate::cloud::machines::SentTab {
-				name:   None,
-				color:  None,
-				layout: crate::cloud::tab::Layout::Pane(0),
-				focus:  0,
-				panes:  Vec::new(),
-			},
-		};
+		let machine = machine_at(&endpoint);
 		assert_eq!(
 			spec_of(&machine).unwrap().to_string(),
 			endpoint.parse::<HostSpec>().unwrap().to_string()

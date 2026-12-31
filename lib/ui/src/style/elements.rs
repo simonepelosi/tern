@@ -174,9 +174,16 @@ impl ElementIndex {
 	/// Builds the index again when selectors test other attributes than it
 	/// holds (`tested`), or when the document lost half its nodes and with
 	/// them left the lists full of freed ones.
-	pub fn sync<'a>(&mut self, nodes: &mut Nodes, tested: impl ExactSizeIterator<Item = &'a Atom>) {
+	pub fn sync<'a>(
+		&mut self,
+		nodes: &mut Nodes,
+		tested: impl ExactSizeIterator<Item = &'a Atom> + Clone,
+	) {
 		self.peak = self.peak.max(nodes.len());
-		if self.attrs.len() == tested.len() && nodes.len() >= self.peak / 2 {
+		if self.attrs.len() == tested.len()
+			&& nodes.len() >= self.peak / 2
+			&& tested.clone().all(|name| self.attrs.contains_key(name))
+		{
 			return;
 		}
 		*self = Self {

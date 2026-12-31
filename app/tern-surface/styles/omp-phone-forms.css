@@ -510,6 +510,15 @@
 			}
 		}
 
+		/* the dialog the prompt is in shrinks with it */
+		.sf-region.sf-dock.ph-prompt [data-role='omp.dock.dialog'] {
+			min-height: 0;
+		}
+		/* Spine's paper runs on under the pane's padding, folded too: the prompt ends over it */
+		.sf-region.sf-dock.sf-chat-spine.ph-prompt > .ph-prompt-in {
+			padding-bottom: var(--tv-py, 0px);
+		}
+
 		/* ---------- hook prompt: docked on the keyboard. Title, timer pill and Cancel in the head; the field
 		   full width with a bare clear glyph, the whole error wrapping under it; Submit the solid primary. */
 		.sf-region.sf-dock .sf-col[data-role='omp.overlay.hook-input'] {
@@ -517,6 +526,19 @@
 			/* the head's room for Cancel at its end; the clear button's disc */
 			--hi-end: 104px;
 			--hi-clear: 36px;
+			/* smaller where its least height does not fit (forms_phone.rs `fit_prompt`) */
+			zoom: var(--hi-zoom, 1);
+			/* Console's text is the terminal's size, not scaled with the prompt, up to what a line has room for */
+			--cn-fs: min(calc(var(--sf-fs) / var(--hi-zoom, 1)), 15px);
+			/* never past the dock's room (the pane over the keyboard): the detail gives way first, down to a
+			   line, then a long title, down to two, and the reason a submit was refused, down to one; each
+			   scrolls in its own box, so all of them, Cancel, the field and Submit stay. Flex shrinks them
+			   together by factor times height: factors 10000 apart leave the next one whole to a fraction
+			   of a pixel until the one before is at its least */
+			flex: 0 1 auto;
+			min-height: 0;
+			/* the dock bounds it, not the shared prompt's share of the window (omp-panels.css) */
+			max-height: none;
 			margin: 0;
 			padding: 0 0 calc(var(--tn-home) * 0.4);
 			border-radius: var(--ph-sheet-top-r);
@@ -524,14 +546,29 @@
 				0 0 0 0.5px var(--pop-edge),
 				0 -12px 36px -12px rgba(0, 0, 0, 0.5),
 				inset 0 1px 0 var(--glass-hi);
+			> * {
+				flex-shrink: 0;
+			}
+			:is(
+				[data-role='omp.hook-input.title'],
+				[data-role='omp.hook-input.detail'],
+				[data-role='omp.hook-input.field'] .sf-text
+			) {
+				overflow-y: auto;
+				overscroll-behavior-y: contain;
+				scrollbar-width: none;
+			}
+			/* no box of its own: its line and the detail share the sheet's height with the field */
 			> .sf-col[data-role='omp.hook-input.head'] {
-				gap: 6px;
-				padding: 18px var(--hi-end) 4px var(--hi-x);
-				box-shadow: none;
-				.sf-row {
+				display: contents;
+				> .sf-row {
+					flex-shrink: 0;
 					align-items: center;
 					flex-wrap: wrap;
 					gap: 8px 10px;
+					/* down to Cancel's foot at least */
+					min-height: 58px;
+					padding: 18px var(--hi-end) 4px var(--hi-x);
 				}
 			}
 			.sf-text[data-role='omp.hook-input.title'] {
@@ -539,7 +576,27 @@
 				font: 600 17px/1.3 var(--sans);
 				letter-spacing: -0.02em;
 			}
+			/* a title of several lines (forms_phone.rs: `.ph-long`) gives up its height too, down to two */
+			&.ph-long {
+				> .sf-col[data-role='omp.hook-input.head'] > .sf-row {
+					display: contents;
+				}
+				.sf-text[data-role='omp.hook-input.title'] {
+					flex-shrink: 10000;
+					min-height: 44px;
+					margin: 18px var(--hi-end) 4px var(--hi-x);
+				}
+				.sf-row[data-role='omp.hook-input.timer'] {
+					align-self: flex-start;
+					margin: 4px var(--hi-x);
+				}
+			}
+			/* a refused field keeps a line of the reason too */
+			&.ph-bad > .sf-col[data-role='omp.hook-input.field'] {
+				min-height: 96px;
+			}
 			.sf-row[data-role='omp.hook-input.timer'] {
+				flex-shrink: 0;
 				align-items: center;
 				height: 26px;
 				padding: 0 10px;
@@ -552,19 +609,29 @@
 				}
 			}
 			.sf-text[data-role='omp.hook-input.detail'] {
-				/* under the head line it runs to the sheet's inset, past Cancel's room */
-				margin-right: calc(var(--hi-x) - var(--hi-end));
+				flex: 0 100000000 auto;
+				min-height: 1.45em;
+				margin: 2px var(--hi-x) 4px;
 				font: 14px/1.45 var(--sans);
 				color: var(--t3);
 			}
 			> .sf-col[data-role='omp.hook-input.field'] {
 				position: relative;
+				flex-shrink: 1;
+				/* the field and its insets; only the reason shrinks */
+				min-height: 66px;
+				gap: 2px;
 				padding: 10px var(--hi-x) 4px;
 				background: none;
 				box-shadow: none;
+				/* the form around the field: the reason shrinks in the field's own column */
+				.sf-col {
+					display: contents;
+				}
 				.sf-input,
 				.sf-input.focused {
 					--sf-lh: 24px;
+					flex-shrink: 0;
 					height: 52px;
 					padding: 0 calc(var(--hi-clear) + 16px) 0 16px;
 					border-radius: var(--ctl-r-touch);
@@ -575,8 +642,9 @@
 				.sf-input.focused {
 					box-shadow: inset 0 0 0 1px var(--accent-ring);
 				}
-				/* the reason a submit was refused: whole, wrapping, never cut */
+				/* the reason a submit was refused: whole and wrapping, scrolling where the room ends */
 				.sf-text {
+					min-height: 0;
 					padding: 8px 4px 0;
 					white-space: normal;
 					overflow-wrap: anywhere;
@@ -862,5 +930,106 @@
 	}
 	75% {
 		transform: translateX(-8px);
+	}
+}
+
+/* the hook prompt's field has the keyboard (softkeys.rs: `.ph-typing`; forms_phone.rs:
+   `.ph-prompt-typed`): omp's rows around the prompt (the working row, jobs, queued messages) and the
+   composer folded under it are room it needs, however tall the window */
+@scope (html.tn-phone) {
+	html.tn-phone #panel.ph-typing .sf-region.sf-dock.ph-prompt-typed {
+		> :not(.ph-prompt-in),
+		[data-role='omp.dock.dialog'] ~ [data-role^='omp.editor'] {
+			display: none;
+		}
+	}
+}
+
+/* a short pane has no room for them with the keyboard down either, nor for the clear band over the
+   prompt (forms_phone.rs `fit_prompt`) */
+@scope (html.tn-phone) {
+	html.tn-phone .sf-region.sf-dock.ph-prompt-short {
+		padding-top: 0;
+		> :not(.ph-prompt-in),
+		&.ph-prompt-typed [data-role='omp.dock.dialog'] ~ [data-role^='omp.editor'] {
+			display: none;
+		}
+	}
+}
+
+/* the hook prompt with little room over the keyboard: one compact head line, Cancel beside Submit, a
+   refused submit's reason in place of the general hint, and no inset of the chat style's around it */
+@scope (html.tn-phone) {
+	html.tn-phone #panel .sf-region.sf-dock.ph-prompt-tight {
+		> .ph-prompt-in {
+			padding-top: 0;
+		}
+		[data-role='omp.dock.dialog'] {
+			margin-bottom: 0;
+		}
+	}
+	html.tn-phone .sf-region.sf-dock.ph-prompt-tight .sf-col[data-role='omp.overlay.hook-input'] {
+		--hi-x: 14px;
+		--hi-end: 14px;
+		> .sf-col[data-role='omp.hook-input.head'] > .sf-row {
+			flex-wrap: nowrap;
+			justify-content: space-between;
+			min-height: 0;
+			padding: 10px var(--hi-x) 0;
+		}
+		.sf-text[data-role='omp.hook-input.title'] {
+			font: 600 15px/1.3 var(--sans);
+		}
+		/* the timer stays beside a title of several lines */
+		&.ph-long {
+			> .sf-col[data-role='omp.hook-input.head'] > .sf-row {
+				display: flex;
+				flex-shrink: 10000;
+				min-height: 49px;
+			}
+			.sf-text[data-role='omp.hook-input.title'] {
+				align-self: stretch;
+				min-height: 0;
+				margin: 0;
+			}
+			.sf-row[data-role='omp.hook-input.timer'] {
+				align-self: center;
+				margin: 0;
+			}
+		}
+		&.ph-bad > .sf-col[data-role='omp.hook-input.field'] {
+			min-height: 74px;
+		}
+		.sf-text[data-role='omp.hook-input.detail'] {
+			min-height: 1.3em;
+			margin-bottom: 0;
+			font: 13px/1.3 var(--sans);
+		}
+		&.ph-bad .sf-text[data-role='omp.hook-input.detail'] {
+			display: none;
+		}
+		> .sf-col[data-role='omp.hook-input.field'] {
+			min-height: 50px;
+			padding: 6px var(--hi-x) 0;
+			.sf-input,
+			.sf-input.focused {
+				height: 44px;
+			}
+			.sf-text {
+				padding-top: 4px;
+			}
+		}
+		.ph-clear {
+			--hi-clear: 44px;
+			top: 6px;
+			right: var(--hi-x);
+		}
+		> .sf-row[data-role='omp.actions']:last-child {
+			gap: 8px;
+			padding: 6px var(--hi-x);
+		}
+		:is(.sf-row, .sf-button)[data-role='omp.btn'][data-id$='/cancel'] {
+			position: static;
+		}
 	}
 }

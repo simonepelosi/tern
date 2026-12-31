@@ -335,6 +335,19 @@ impl Reaction for FileStatus {
 	}
 }
 
+/// Retire the old occupant before a replacement pane resolves its first images.
+pub(in crate::view) fn forget_removed_hosts(app: &mut Tern) {
+	let Tern { session, files, notebooks, ui, .. } = app;
+	for host in session.out.take_removed_hosts() {
+		// Disconnect fails outstanding tickets. Drop their destinations first
+		// so those failures cannot queue reads on a new occupant of the slot.
+		files
+			.fetches
+			.retain(|f| !matches!(&f.what, Fetching::Image(file) if file.host == host));
+		notebooks.images.forget_host(ui, host);
+	}
+}
+
 /// Links every attached host's hub through its daemon connection, again
 /// when another connection replaced the one linked (Restart session
 /// daemon, a reattach: the old one is gone), and this machine's in-process

@@ -540,7 +540,12 @@ fn apply_predictor(data: &[u8], parms: Option<&Dict>) -> Vec<u8> {
 /// Applies TIFF Predictor 2 (horizontal differencing) for 1/2/4/8/16-bit
 /// components.
 fn apply_tiff_predictor2(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Vec<u8> {
-	let row_bits = columns.saturating_mul(colors).saturating_mul(bpc);
+	let Some(samples_per_row) = columns.checked_mul(colors) else {
+		return data.to_vec();
+	};
+	let Some(row_bits) = samples_per_row.checked_mul(bpc) else {
+		return data.to_vec();
+	};
 	let row_bytes = row_bits.div_ceil(8);
 	if row_bytes == 0 {
 		return data.to_vec();
@@ -572,7 +577,7 @@ fn apply_tiff_predictor2(data: &[u8], colors: usize, bpc: usize, columns: usize)
 		1 | 2 | 4 => {
 			let mask = ((1u16 << bpc) - 1) as u8;
 			let samples_per_byte = 8 / bpc;
-			let total_samples = columns * colors;
+			let total_samples = samples_per_row.min(data.len().saturating_mul(samples_per_byte));
 			let mut samples = vec![0u8; total_samples];
 
 			for row in out.chunks_mut(row_bytes) {
@@ -606,17 +611,17 @@ fn apply_tiff_predictor2(data: &[u8], colors: usize, bpc: usize, columns: usize)
 
 /// Applies PNG row predictors (10–15: None, Sub, Up, Average, Paeth).
 fn apply_png_predictor(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Vec<u8> {
+	// A truncated first row can only contain the bytes after its filter.
 	let row_bytes = columns
 		.saturating_mul(colors)
 		.saturating_mul(bpc)
-		.div_ceil(8);
+		.div_ceil(8)
+		.min(data.len().saturating_sub(1));
 	if row_bytes == 0 {
-		return data.to_vec();
+		return Vec::new();
 	}
 	let bpp = colors.saturating_mul(bpc).div_ceil(8).max(1);
-	let stride = row_bytes + 1;
-
-	let mut out = Vec::with_capacity((data.len() / stride + 1) * row_bytes);
+	let mut out = Vec::with_capacity(data.len() - data.len().div_ceil(row_bytes + 1));
 	let mut prev_row = vec![0u8; row_bytes];
 	let mut cur_row = vec![0u8; row_bytes];
 
@@ -728,6 +733,17 @@ mod tests {
 
 	fn identity_resolve(obj: &Object) -> Object {
 		obj.clone()
+	}
+
+	#[test]
+	fn predictor_scratch_fits_the_decoded_stream() {
+		assert_eq!(apply_tiff_predictor2(&[10, 5], 1, 8, 3), [10, 15]);
+		assert_eq!(apply_tiff_predictor2(&[0x12], 1, 4, 50_000), [0x13]);
+		assert_eq!(apply_png_predictor(&[0, 4, 2, 5], 1, 8, 1), [4, 9]);
+		assert_eq!(apply_tiff_predictor2(&[0x12], 2, 4, usize::MAX), [0x12]);
+		assert_eq!(apply_tiff_predictor2(&[0x12], 1, 4, 2), [0x13]);
+		assert_eq!(apply_png_predictor(&[1, 5, 3], 1, 8, usize::MAX), [5, 8]);
+		assert!(apply_png_predictor(&[2], 2, 8, usize::MAX).is_empty());
 	}
 
 	#[test]

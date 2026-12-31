@@ -918,13 +918,13 @@ impl<'a> Cargo<'a> {
 	/// it is the last thing a still-running command printed.
 	fn item(&self, live: bool) -> Item {
 		let (word, tone) = if self.failed {
-			("Failed", "error")
+			(stencil_i18n::tr!("rust.failed"), "error")
 		} else if self.finished.is_some() {
-			("Finished", "success")
+			(stencil_i18n::tr!("rust.finished"), "success")
 		} else if live {
-			("Compiling", "info")
+			(stencil_i18n::tr!("rust.compiling"), "info")
 		} else {
-			("Compiled", "muted")
+			(stencil_i18n::tr!("rust.compiled_label"), "muted")
 		};
 		Item {
 			label: vec![span(word, &format!("strong {tone}"))],

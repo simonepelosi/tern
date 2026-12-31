@@ -14,10 +14,9 @@
 //!
 //! - Only leaf blocks (headings, paragraphs, code, tables, math, mermaid, HTML,
 //!   rules, titles) own runs, and the runs of each leaf **tile its span**: no
-//!   gaps, no overlaps, in source order. Runs of consecutive leaves follow each
-//!   other, so all runs are sorted by offset (but for the blocks a `:::tabs` or
-//!   `:::columns` directive holds before its first pane, which lead that pane
-//!   after its title).
+//!   gaps, no overlaps, in source order. Leaves follow drawing order: a pane
+//!   draws its title before any content written before its opener. In that case
+//!   a separate index orders runs for source lookups.
 //! - The concatenated [`Run::visible`] text of a leaf's text runs (`Text`,
 //!   `Escape`, `Entity`, `Pad`, `SoftBreak`) is exactly the text the renderer
 //!   draws for it, in drawing order. Hidden syntax (emphasis delimiters, link
@@ -50,10 +49,13 @@ use crate::entity;
 pub struct SourceMap {
 	/// Blocks and list items in pre-order.
 	pub blocks: Vec<BlockSpan>,
-	/// Runs of all leaves, in source order.
+	/// Runs of all leaves, in drawing order.
 	pub runs:   Vec<Run>,
 	/// Delimiter pairs of the inline constructs, sorted by `open`.
 	pub pairs:  Vec<Pair>,
+
+	/// Contiguous spans of runs in source order, only for reordered panes.
+	pub(crate) source_order: Vec<Range<usize>>,
 }
 
 /// The two delimiter runs of one inline construct.
@@ -410,17 +412,43 @@ impl SourceMap {
 		Pos { block: self.leaf_of(run), run, at }
 	}
 
-	/// The first caret stop at or after run `from`, at its start.
-	fn stop_from(&self, from: usize) -> Option<Pos> {
-		(from..self.runs.len())
-			.find(|&i| self.runs[i].is_stop())
-			.map(|i| self.pos(i, 0))
+	/// Search the full slice or the ordered spans around displaced titles.
+	#[inline]
+	fn search<const FORWARD: bool>(
+		&self,
+		before: impl Fn(&Run) -> bool,
+		accept: impl Fn(&Run) -> bool,
+	) -> Option<(usize, &Run)> {
+		let find = |r: Range<usize>| {
+			let at = r.start + self.runs[r.clone()].partition_point(&before);
+			if FORWARD {
+				(at..r.end).find(|&i| accept(&self.runs[i]))
+			} else {
+				(r.start..at).rfind(|&i| accept(&self.runs[i]))
+			}
+		};
+		let order = &self.source_order;
+		let i = if order.is_empty() {
+			find(0..self.runs.len())
+		} else if FORWARD {
+			let i = order.partition_point(|r| before(&self.runs[r.end - 1]));
+			order[i..].iter().cloned().find_map(find)
+		} else {
+			let i = order.partition_point(|r| before(&self.runs[r.start]));
+			order[..i].iter().rev().cloned().find_map(find)
+		}?;
+		Some((i, &self.runs[i]))
 	}
 
-	/// The last caret stop, at its end.
-	fn last_stop(&self, src: &str) -> Option<Pos> {
-		let i = self.runs.iter().rposition(Run::is_stop)?;
-		Some(self.pos(i, self.runs[i].width(src)))
+	/// First byte in the source range outside markers and gaps, or its end.
+	/// Stop at the range boundary even on a line containing only markers.
+	pub fn content_start(&self, range: Range<usize>) -> usize {
+		self
+			.search::<true>(
+				|r| r.src.end as usize <= range.start,
+				|r| r.is_stop() || r.src.start as usize >= range.end,
+			)
+			.map_or(range.end, |(_, r)| (r.src.start as usize).clamp(range.start, range.end))
 	}
 
 	/// The caret stop for source `offset`: the visible position there, or,
@@ -429,22 +457,15 @@ impl SourceMap {
 	/// past the last one, the last. At the end of a visible run the stop is
 	/// on that run (text typed there joins it). `None` when nothing is
 	/// visible.
+	#[inline]
 	pub fn locate(&self, src: &str, offset: u32) -> Option<Pos> {
-		let i = self.runs.partition_point(|r| r.src.end <= offset);
-		if let Some(prev) = i.checked_sub(1).map(|p| &self.runs[p])
-			&& prev.src.end == offset
-			&& prev.is_stop()
-			&& prev.width(src) > 0
-		{
-			return Some(self.pos(i - 1, prev.width(src)));
-		}
-		let Some(run) = self.runs.get(i) else {
-			return self.last_stop(src);
+		// Include a run ending at the caret, but skip past a line break.
+		let stop = |r: &Run| r.is_stop() && (r.kind != RunKind::Break || r.src.start >= offset);
+		let Some((i, run)) = self.search::<true>(|r| r.src.end < offset, stop) else {
+			let (last, run) = self.search::<false>(|_| true, Run::is_stop)?;
+			return Some(self.pos(last, run.width(src)));
 		};
-		if run.src.start > offset || !run.is_stop() {
-			return self.stop_from(i).or_else(|| self.last_stop(src));
-		}
-		if offset == run.src.start {
+		if offset <= run.src.start {
 			return Some(self.pos(i, 0));
 		}
 		match run.kind {
@@ -453,7 +474,6 @@ impl SourceMap {
 				let at = text.ceil_char_boundary((offset - run.src.start) as usize);
 				Some(self.pos(i, u32::try_from(at).expect("run length fits u32")))
 			},
-			RunKind::Break => self.stop_from(i + 1).or_else(|| self.last_stop(src)),
 			_ => Some(self.pos(i, run.width(src))),
 		}
 	}
@@ -496,8 +516,10 @@ impl SourceMap {
 		}
 		// Leaves by what the selection draws: an inline construct taken
 		// whole at a leaf's start does not take the leaf's line.
-		for leaf in self.blocks.iter().filter(|block| block.kind.is_leaf()) {
-			self.widen_to_leaf(src, leaf, &mut a, &mut b);
+		for leaf in &self.blocks {
+			if a < leaf.span.end && b > leaf.span.start && leaf.kind.is_leaf() {
+				self.widen_to_leaf(src, leaf, &mut a, &mut b);
+			}
 		}
 		loop {
 			let was = (a, b);
@@ -523,8 +545,7 @@ impl SourceMap {
 	/// entity, pad, soft break or atom it falls inside; the source's end
 	/// when nothing visible follows.
 	fn visible_from(&self, src: &str, offset: u32) -> u32 {
-		let from = self.runs.partition_point(|r| r.src.end <= offset);
-		let Some(run) = self.runs[from..].iter().find(|r| visible(src, r)) else {
+		let Some((_, run)) = self.search::<true>(|r| r.src.end <= offset, |r| visible(src, r)) else {
 			return len32(src);
 		};
 		if run.src.start >= offset {
@@ -541,8 +562,8 @@ impl SourceMap {
 	/// pad, soft break or atom it falls inside; 0 when nothing visible
 	/// precedes it.
 	fn visible_to(&self, src: &str, offset: u32) -> u32 {
-		let to = self.runs.partition_point(|r| r.src.start < offset);
-		let Some(run) = self.runs[..to].iter().rev().find(|r| visible(src, r)) else {
+		let Some((_, run)) = self.search::<false>(|r| r.src.start < offset, |r| visible(src, r))
+		else {
 			return 0;
 		};
 		if run.src.end <= offset {

@@ -24,7 +24,7 @@ use tern_surface::{
 	view::{DESIGN_FONT, TAB_WIDTH, View},
 };
 
-use crate::support::{Pane, apc};
+use crate::support::{Pane, apc, image_blob};
 
 #[test]
 fn phone_select_text_closes_on_the_first_outside_touch() {
@@ -1495,21 +1495,6 @@ fn console_thinking_stays_whole_then_folds_and_reopens() {
 			.computed
 			.is(Property::Visibility, Keyword::Visible)
 	);
-}
-
-/// Real bytes sent through the protocol's blob verb, and the id (their
-/// sha256) Tern names them by.
-fn image_blob(bytes: &[u8], mime: &str) -> (String, Vec<u8>) {
-	use sha2::{Digest as _, Sha256};
-	use stencil_encoding::{
-		base64::{Engine as _, STANDARD},
-		hex,
-	};
-
-	let id = hex::encode(&Sha256::digest(bytes));
-	let data = STANDARD.encode(bytes);
-	let wire = format!("\x1b_tsp;b;mime={mime};{data}\x1b\\").into_bytes();
-	(id, wire)
 }
 
 /// A real PNG with the requested dimensions.
@@ -11165,7 +11150,7 @@ fn a_cmd_click_on_a_markdown_link_opens_it() {
 
 #[test]
 fn clicking_spaced_paths_in_markdown_opens_the_whole_path() {
-	for path in ["/home/me/My Docs/notes.txt", r"C:\dev\My Docs\notes.txt"] {
+	for path in ["/home/me/My Docs/notes.txt", r"C:\dev\My Docs\notes.txt", r"C:/dev\ notes.txt"] {
 		let shown = format!("{path}:3:2");
 		let href = format!("{path}#L3C2");
 		for text in [format!("Open \"{shown}\" next."), format!("Open `{shown}` next.")] {
@@ -11185,6 +11170,32 @@ fn clicking_spaced_paths_in_markdown_opens_the_whole_path() {
 					.view
 					.take()
 					.contains(&Output::Open { target: href.clone(), mods: Modifiers::default() }),
+				"{text}"
+			);
+		}
+	}
+}
+
+#[test]
+fn clicking_a_shell_escaped_path_in_markdown_opens_the_unescaped_path() {
+	for (shown, target) in [
+		(
+			r"~/downloads/Google\ Chrome\ for\ Testing.app",
+			"~/downloads/Google Chrome for Testing.app",
+		),
+		(r"My\ Drafts/100%\ final.rs:3:2", "My Drafts/100%25 final.rs#L3C2"),
+	] {
+		for text in [format!("Open `{shown}` next."), format!("Open {shown} next.")] {
+			let mut pane = Pane::new();
+			pane.plain = true;
+			pane.main(&[json!({"id": "m", "k": "md", "p": {"text": text}})]);
+			let link = link_text(&pane, shown);
+			pane.view.take();
+			pane.click(link);
+			pane.sync();
+			assert_eq!(
+				pane.view.take(),
+				[Output::Open { target: target.into(), mods: Modifiers::default() }],
 				"{text}"
 			);
 		}
@@ -11792,6 +11803,49 @@ fn a_picker_update_keeps_a_scrolled_list_where_it_is() {
 		selected.y >= viewport.y && selected.bottom() <= viewport.bottom(),
 		"the new selection is revealed"
 	);
+}
+
+#[test]
+fn a_repeated_picker_id_keeps_its_first_slot_and_latest_label() {
+	// omp's /effort can list "off" both before and after "auto".
+	let mut pane = Pane::new();
+	let items = json!([
+		{"id": "off", "label": "Disabled"}, {"id": "auto", "label": "Auto"},
+		{"id": "off", "label": "Off"}, {"id": "low", "label": "Low"}
+	]);
+	open_picker(&mut pane, json!({"items": items, "selected": "off"}));
+
+	assert_eq!(only_text(&pane, ".pk-count"), "3");
+	assert_eq!(only_text(&pane, "#pk-off .pk-label"), "Off");
+	let [off, auto, low] =
+		["#pk-off", "#pk-auto", "#pk-low"].map(|sel| pane.app.ui.rect(all(&pane, sel)[0]).raw());
+	assert!(off.bottom() <= auto.y && auto.bottom() <= low.y);
+}
+
+#[test]
+fn a_picker_keeps_the_first_explicit_position_even_across_groups() {
+	for order in [
+		json!(["off", "auto", "off", "low"]),
+		json!([
+			{"group": "first", "label": "First"}, "off", "auto",
+			{"group": "second", "label": "Second"}, "off", "low"
+		]),
+	] {
+		let mut pane = Pane::new();
+		let items = json!([
+			{"id": "low", "label": "Low"}, {"id": "auto", "label": "Auto"},
+			{"id": "off", "label": "Off"}
+		]);
+		open_picker(&mut pane, json!({"items": items, "order": order, "selected": "off"}));
+
+		assert_eq!(only_text(&pane, ".pk-count"), "3");
+		let [off, auto, low] =
+			["#pk-off", "#pk-auto", "#pk-low"].map(|sel| pane.app.ui.rect(all(&pane, sel)[0]).raw());
+		assert!(off.bottom() <= auto.y && auto.bottom() <= low.y);
+		if order[0].is_object() {
+			assert_eq!(all(&pane, ".pk-gl").len(), 2);
+		}
+	}
 }
 
 #[test]
@@ -18489,6 +18543,80 @@ fn review_row(pane: &Pane, path: &str) -> NodeId {
 		.expect("listed")
 }
 
+/// A pane on a finished run's edit, `width` px wide, its review open.
+fn edits_review(split_diffs: bool, width: f32) -> Pane {
+	edits_review_at(split_diffs, width, 1.0)
+}
+
+/// [`edits_review`] with the interface's font `zoom` times its design size.
+fn edits_review_at(split_diffs: bool, width: f32, zoom: f32) -> Pane {
+	let mut pane = Pane::new();
+	pane.ui_font *= zoom;
+	pane.app.ui.set_viewport(width, 800.0, 1.0);
+	pane.work = true;
+	pane.split_diffs = split_diffs;
+	pane.main(&[recorded_edit("a", "src/a.rs", "@@ -1 +1 @@\n-before\n+after"), answer("reply")]);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	open_review(&mut pane);
+	pane
+}
+
+fn open_review(pane: &mut Pane) {
+	let head = with_class(pane, "sf-work-head")[0];
+	let counter = pane.child(head, "sf-work-counter");
+	pane.click(counter);
+	settle_review(pane);
+}
+
+/// Whether the review draws side by side, as its toggle must say.
+fn review_split(pane: &Pane) -> bool {
+	let drawn = !all(pane, ".sf-wr-diff .sf-dr").is_empty();
+	let on = with_class(pane, "kd-lay-s")[0];
+	assert_eq!(pane.app.ui.has_class(on, "on"), drawn, "the toggle shows the layout drawn");
+	drawn
+}
+
+#[test]
+fn a_review_opens_in_the_edits_setting_where_it_fits() {
+	assert!(!review_split(&edits_review(false, 1600.0)), "Inline");
+	assert!(review_split(&edits_review(true, 1600.0)), "Split");
+	assert!(!review_split(&edits_review(true, 700.0)), "Split without the width for it");
+}
+
+/// Its layout is the reader's from then on: neither a resize nor picking
+/// the layout it already has lets the setting change it before it closes.
+#[test]
+fn an_open_review_keeps_its_layout_until_it_closes() {
+	let resize = |pane: &mut Pane, width: f32| {
+		pane.app.ui.set_viewport(width, 800.0, 1.0);
+		pane.sync();
+		settle_review(pane);
+	};
+	let mut pane = edits_review(true, 1600.0);
+	resize(&mut pane, 700.0);
+	assert!(review_split(&pane), "narrowed while open");
+
+	let mut pane = edits_review(true, 700.0);
+	let unified = with_class(&pane, "kd-lay-u")[0];
+	pane.click(unified);
+	settle_review(&mut pane);
+	resize(&mut pane, 1600.0);
+	assert!(!review_split(&pane), "Inline picked while it was Inline");
+	pane.key(stencil_ui::Key::Escape);
+	settle_review(&mut pane);
+	open_review(&mut pane);
+	assert!(review_split(&pane), "reopened at that width");
+}
+
+/// The width side by side takes is in code columns, which the interface's
+/// font size leaves alone.
+#[test]
+fn a_larger_interface_font_does_not_split_a_review() {
+	assert!(!review_split(&edits_review_at(true, 840.0, 1.0)));
+	assert!(!review_split(&edits_review_at(true, 840.0, 2.0)));
+}
+
 #[test]
 fn work_counter_previews_its_run_and_reviews_a_frozen_copy_without_unfolding() {
 	use stencil_ui::Key;
@@ -18573,6 +18701,20 @@ fn work_counter_previews_its_run_and_reviews_a_frozen_copy_without_unfolding() {
 	let card = with_class(&pane, "sf-wr-card")[0];
 	let width = pane.app.ui.rect_now(card).raw().w;
 	let zoom = with_class(&pane, "sf-wr-zoom")[0];
+	let zoom_icon = |pane: &Pane| {
+		use stencil_icons::IconHandle;
+		let kids: Vec<_> = pane
+			.app
+			.ui
+			.children(zoom)
+			.iter()
+			.copied()
+			.filter(|&c| pane.app.ui.node(c).pseudo.is_none())
+			.collect();
+		assert_eq!(kids.len(), 1, "zoom button holds one icon, not stacked duplicates");
+		IconHandle { root: kids[0] }.current(&pane.app.ui)
+	};
+	assert_eq!(zoom_icon(&pane), Some(tern_icons::Icon::Expand.any()));
 	pane.app.ui.focus(zoom);
 	pane.key(Key::Enter);
 	settle_review(&mut pane);
@@ -18580,9 +18722,11 @@ fn work_counter_previews_its_run_and_reviews_a_frozen_copy_without_unfolding() {
 		pane.app.ui.rect_now(card).raw().w > width,
 		"Zoom expands the review without leaving it"
 	);
+	assert_eq!(zoom_icon(&pane), Some(tern_icons::Icon::Shrink.any()));
 	pane.key(Key::Space);
 	settle_review(&mut pane);
 	assert_eq!(pane.app.ui.rect_now(card).raw().w, width, "Space restores the review");
+	assert_eq!(zoom_icon(&pane), Some(tern_icons::Icon::Expand.any()));
 	let position = |pane: &Pane| pane.app.ui.text_content(with_class(pane, "kd-hn")[0]);
 	let next = with_class(&pane, "sf-wr-next")[0];
 	assert_eq!(position(&pane), "1/3");
@@ -21121,6 +21265,34 @@ fn a_picker_preview_follows_the_child_marked_focused_over_the_omp_role() {
 }
 
 #[test]
+fn prefs_number_disables_both_steps_until_the_limits_are_valid() {
+	let sections = |min: i32, max: i32| {
+		json!([{"id": "s", "page": "a", "rows": [{
+			"id": "size", "label": "Size",
+			"control": {"k": "number", "value": 5, "unit": "px", "step": 2, "min": min, "max": max},
+		}]}])
+	};
+	let mut pane = Pane::new();
+	pane.main(&[json!({"id": "pf", "k": "prefs", "p": {
+		"title": "Settings", "page": "a", "pages": [{"id": "a", "label": "A"}],
+		"sections": sections(10, 0),
+	}})]);
+	assert_eq!(only_text(&pane, ".pf-step .v"), "5 px");
+	assert_eq!(all(&pane, ".pf-step button[disabled]").len(), 2);
+
+	pane.frame(json!([["set", "pf", {"sections": sections(5, 6)}]]));
+	pane.sync();
+	let [increase] = all(&pane, ".pf-step button[data-act=step]")[..] else {
+		panic!("only the increase button can step");
+	};
+	pane.click(increase);
+	pane.sync();
+	assert_eq!(pane.events(), [
+		json!({"ev": "change", "sf": "s1", "id": "pf", "item": "size", "value": 6.0})
+	]);
+}
+
+#[test]
 fn prefs_switch_rows_mark_the_query_as_it_is_typed() {
 	let sections = |on: bool| {
 		json!([{"id": "s", "page": "a", "rows": [{
@@ -21156,6 +21328,25 @@ fn prefs_switch_rows_mark_the_query_as_it_is_typed() {
 	pane.frame(json!([["set", "pf", {"query": ""}]]));
 	pane.sync();
 	assert_eq!(marks(&pane), [""; 0], "clearing the search clears its marks");
+}
+
+#[test]
+fn prefs_search_marks_original_characters_when_lowercase_shifts_byte_offsets() {
+	let mut pane = Pane::new();
+	pane.main(&[json!({"id": "pf", "k": "prefs", "p": {
+		"title": "Settings", "page": "a", "pages": [{"id": "a", "label": "A"}],
+		"query": "k", "sections": [{"id": "s", "page": "a", "rows": [{
+			"id": "units", "label": "\u{212a}İİ", "hint": "İX", "control": {"k": "switch", "on": false},
+		}]}],
+	}})]);
+	// The label and its lowercase form use seven bytes apiece.
+	assert_eq!(only_text(&pane, "mark.pf-hit"), "\u{212a}");
+	pane.frame(json!([["set", "pf", {"query": "i\u{307}i"}]]));
+	pane.sync();
+	assert_eq!(only_text(&pane, "mark.pf-hit"), "İİ");
+	pane.frame(json!([["set", "pf", {"query": "x"}]]));
+	pane.sync();
+	assert_eq!(only_text(&pane, "mark.pf-hit"), "X");
 }
 
 #[test]

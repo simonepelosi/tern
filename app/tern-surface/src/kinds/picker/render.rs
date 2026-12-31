@@ -662,6 +662,9 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 		} else {
 			ps.asked = None;
 		}
+		// Non-windowed rows are keyed by id, even across group headers.
+		// Keep the first position; a window must preserve absolute slots.
+		let mut seen = HashSet::default();
 		let mut entries = if let Some((at, size)) = window {
 			let mut entries = vec![Entry::Pending; size];
 			for (slot, o) in entries.iter_mut().skip(at).zip(order) {
@@ -681,7 +684,8 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 				.iter()
 				.filter_map(|o| match o {
 					Value::String(id) => (ps.items.contains_key(id)
-						&& !(folded && id.starts_with("fallback:")))
+						&& !(folded && id.starts_with("fallback:"))
+						&& seen.insert(id.as_str()))
 					.then(|| Entry::Item(id.clone())),
 					Value::Object(g) => {
 						let g = Props(g);
@@ -694,15 +698,12 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, _pass: Pass) {
 				})
 				.collect()
 		} else {
-			let mut ids: Vec<(usize, String)> = p
-				.arr("items")
+			p.arr("items")
 				.iter()
-				.enumerate()
-				.filter_map(|(i, v)| Some((i, v.get("id")?.as_str()?.to_owned())))
-				.filter(|(_, id)| ps.items.contains_key(id))
-				.collect();
-			ids.sort_by_key(|(i, _)| *i);
-			ids.into_iter().map(|(_, id)| Entry::Item(id)).collect()
+				.filter_map(|item| item.get("id")?.as_str())
+				.filter(|&id| ps.items.contains_key(id) && seen.insert(id))
+				.map(|id| Entry::Item(id.to_owned()))
+				.collect()
 		};
 		if ps.up {
 			entries.reverse();
@@ -1329,7 +1330,7 @@ fn draw_scopes(
 		let title = match &scope.reason {
 			Some(reason) => {
 				let reason = if reason.is_empty() {
-					format!("{plain} is unavailable")
+					tr!("picker.unavailable", label = plain.as_str())
 				} else {
 					reason.clone()
 				};

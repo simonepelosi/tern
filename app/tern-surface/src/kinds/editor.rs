@@ -544,6 +544,10 @@ struct Ed {
 	/// The text and caret expected once the program reads the input sent
 	/// to it ([`editing::Predict`]).
 	predict:    Predict,
+	/// A whole-field edit sent over a wake checkpoint. Unlike ordinary
+	/// typing this can replace any text and leave the caret anywhere.
+	/// `Some(true)` is a predicted submission, not a recoverable edit.
+	replay_end: Option<bool>,
 	/// What the user edited while the program's link was lost
 	/// ([`go_offline`]), drawn in place of the program's text until the
 	/// program shows it ([`resend`]).
@@ -581,6 +585,9 @@ struct Ed {
 	/// Where the caret is drawn: its offset from the text flow's padding
 	/// box (layout px, [`place_caret`]).
 	at:         Vec2,
+	/// The translation written on the caret for it: [`Self::at`] in the
+	/// flow's CSS px, which change with its zoom too.
+	shift:      Vec2,
 	/// Where the caret was last scrolled into view ([`scroll_to`]).
 	revealed:   Option<Revealed>,
 	/// The IME composition drawn at the caret ([`compose`]).
@@ -1253,13 +1260,37 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	}
 	let ui = &mut *cx.ui;
 	let p = Props(node.props());
-	// Edited while the program's link was lost: the draft draws in place of
-	// the program's text until the program shows it ([`resend`]).
-	let unsent = m
-		.get::<Ed>()
-		.and_then(|ed| ed.unsent.as_ref())
-		.map(|u| u.draft.clone());
-	let text = unsent
+	let ed = m.state::<Ed>();
+	// A wake replay draws in place of the checkpoint, but only while the
+	// program still reports that checkpoint. Match later typing against
+	// the real echo once it arrives, not against this local drawing.
+	let replay = if ed.replay_end.is_some() && focused && prompt {
+		let text = node.text();
+		let len = len16(text);
+		let cursor = utf16_boundary(text, p.count("cursor").unwrap_or(len).min(len));
+		ed.predict.first_over(text, cursor, ui.now)
+	} else {
+		None
+	};
+	if replay.is_none() {
+		ed.replay_end = None;
+	}
+	let unsent = ed.unsent.is_some();
+	let queued = cx
+		.st
+		.editing
+		.queued
+		.as_deref()
+		.filter(|(id, _)| id == node.id())
+		.map(|(_, e)| e);
+	let draft = ed
+		.unsent
+		.as_ref()
+		.map(|u| &u.draft)
+		.or(queued)
+		.or(replay)
+		.cloned();
+	let text = draft
 		.as_ref()
 		.map_or_else(|| node.text(), |d| d.text.as_str());
 	let readonly = p.flag("readonly");
@@ -1295,7 +1326,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	};
 	ui.toggle_class(el, "focused", focused);
 	ui.toggle_class(el, "readonly", readonly);
-	ui.toggle_class(el, "unsent", unsent.is_some());
+	ui.toggle_class(el, "unsent", unsent);
 	ui.set_attr(el, "role", "textbox");
 	ui.set_attr(el, "aria-multiline", if multi { "true" } else { "false" });
 	if readonly {
@@ -1320,13 +1351,13 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	} else {
 		ui.set_attr(el, "aria-placeholder", placeholder_text);
 	}
-	let cursor = unsent
+	let cursor = draft
 		.as_ref()
 		.map_or_else(|| p.count("cursor").unwrap_or(usize::MAX), |d| d.cursor);
-	let anchor = p.count("anchor").filter(|_| unsent.is_none());
+	let anchor = p.count("anchor").filter(|_| draft.is_none());
 	let len = len16(text);
 	// The program's decorations mark its own text, not a draft's.
-	let decor: Vec<_> = if unsent.is_some() {
+	let decor: Vec<_> = if draft.is_some() {
 		Vec::new()
 	} else {
 		p.arr("decor")
@@ -1383,7 +1414,7 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	// program focuses: input sent to this one went elsewhere.
 	if ed.masked() || !focused {
 		ed.clear_prediction();
-	} else {
+	} else if ed.replay_end.is_none() {
 		ed.predict.reconcile(text, cursor, ui.now);
 	}
 	if edited {
@@ -1827,6 +1858,11 @@ pub fn go_offline(m: &mut Mounted, now: f64) -> bool {
 	if ed.masked() || ed.predict.expired(now) {
 		return false;
 	}
+	// A submission clearing the prompt isn't an edit to resend over a
+	// draft the program still holds. Later typing is a real edit.
+	if ed.replay_end == Some(true) && !ed.predict.has_splices() {
+		return false;
+	}
 	let Some(draft) = ed.predict.newest().cloned() else {
 		return false;
 	};
@@ -1895,6 +1931,29 @@ pub fn resend(m: &mut Mounted, id: &str, program: &str, now: f64) -> Option<Valu
 	let len = len16(program);
 	let cursor = unsent.draft.cursor.min(len16(&unsent.draft.text));
 	Some(edit_event(id, program, (0, len), &unsent.draft.text, cursor))
+}
+
+/// Keep the replay in the normal echo queue, but draw it as a replacement
+/// (not a splice over the old caret, nor an offline draft to resend).
+pub fn replayed(m: &mut Mounted, draft: Option<String>, cursor: usize, typed: &[String]) {
+	let ed = m.state::<Ed>();
+	ed.clear_prediction();
+	ed.replay_end = Some(draft.is_none());
+	let text = draft.unwrap_or_default();
+	let cursor = byte_to_utf16(&text, cursor.min(text.len()));
+	ed.expect(Echo { text, cursor }, None);
+	for text in typed {
+		let Some(base) = ed.predict.newest() else {
+			break;
+		};
+		ed.expect_edit(base.typed(text), base.cursor, base.cursor, len16(text));
+	}
+}
+
+/// Submission or expiry retired the replay outside the render pass.
+pub fn replay_finished(m: &Mounted) -> bool {
+	m.get::<Ed>()
+		.is_some_and(|ed| ed.replay_end.is_some() && ed.predict.newest().is_none())
 }
 
 /// The host wrote `sent` to editor `m`'s program at its caret; whether the
@@ -2079,7 +2138,7 @@ pub fn host_text(ui: &Document, m: &mut Mounted) -> Option<HostText> {
 		},
 		_ => Vec::new(),
 	};
-	Some(HostText { text, live, selection, frame, caret, lines })
+	Some(HostText { element: m.el, text, live, selection, frame, caret, lines })
 }
 
 fn live_completion(before: &str, preceding: Option<char>) -> bool {
@@ -3337,11 +3396,10 @@ fn hook_scroll(cx: &mut Cx<'_>, id: &str, m: &Mounted) {
 		if ev.target != scroll {
 			return;
 		}
-		let zoom = st.zoom;
 		if let Some(m) = st.nodes.get(&key)
 			&& let Some(ed) = m.get::<Ed>()
 		{
-			place_thumb(ui, m.el, ed, zoom);
+			place_thumb(ui, m.el, ed);
 		}
 	});
 }
@@ -3350,8 +3408,8 @@ fn hook_scroll(cx: &mut Cx<'_>, id: &str, m: &Mounted) {
 /// (`.sf-ed-thumb.on`) while its capped text overflows, where the overlay
 /// scrollbar's thumb runs (the document's [`ScrollbarPolicy`]): a long text
 /// shows it holds more before anyone scrolls it, and the overlay's own thumb
-/// draws over it while that shows. `zoom` is the region's.
-fn place_thumb(ui: &mut Document, el: NodeId, ed: &Ed, zoom: f32) {
+/// draws over it while that shows.
+fn place_thumb(ui: &mut Document, el: NodeId, ed: &Ed) {
 	let (Some(scroll), Some(thumb)) = (ed.scroll, ed.thumb) else {
 		return;
 	};
@@ -3367,7 +3425,7 @@ fn place_thumb(ui: &mut Document, el: NodeId, ed: &Ed, zoom: f32) {
 	let size = (len * view.h / total).max(24.0).min(len);
 	let along = (ui.node(scroll).scroll[1] / (total - view.h)).clamp(0.0, 1.0);
 	let at = ui.offset_in(scroll, el);
-	let z = zoom.max(0.01);
+	let z = zoom(ui, el).max(0.01);
 	ui.style(thumb)
 		.set(P::Left, (at.x + view.w - inset - width) / z)
 		.set(P::Top, (at.y + inset + along * (len - size)) / z)
@@ -3777,7 +3835,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 			.map(|child| cx.ui.box_size(child).w)
 			.fold(0.0_f32, f32::max);
 		if width > 0.0 {
-			let pad = cx.st.css(width);
+			let pad = width / zoom(cx.ui, flow);
 			if ed.gutter_pad != Some(pad) {
 				ed.gutter_pad = Some(pad);
 				cx.ui.style(flow).set(P::PaddingLeft, pad);
@@ -3791,7 +3849,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	if moved {
 		cx.st.refit.push(node.id().to_owned());
 	} else {
-		place_caret(cx.ui, ed, cx.st.zoom);
+		place_caret(cx.ui, ed);
 	}
 }
 
@@ -3800,7 +3858,7 @@ pub fn fit(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 pub fn settle(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	scroll_to(cx, node, m);
 	if let Some(ed) = m.get::<Ed>() {
-		place_thumb(cx.ui, m.el, ed, cx.st.zoom);
+		place_thumb(cx.ui, m.el, ed);
 	}
 }
 
@@ -3811,7 +3869,7 @@ fn scroll_to(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted) {
 	let multi = node.kind() == Kind::Editor;
 	let top = Props(node.props()).count("topline").filter(|_| multi);
 	let ed = m.state::<Ed>();
-	place_gutters(cx.ui, ed, cx.st.zoom);
+	place_gutters(cx.ui, ed);
 	let (Some(scroll), Some(caret)) = (ed.scroll, ed.caret) else {
 		return;
 	};
@@ -3903,7 +3961,7 @@ fn line_pos(ui: &Document, flow: NodeId, d: &Drawn, runs: &[Run], start: usize) 
 }
 
 /// Aligns gutter entries with logical line starts, including wrapped lines.
-fn place_gutters(ui: &mut Document, ed: &Ed, zoom: f32) {
+fn place_gutters(ui: &mut Document, ed: &Ed) {
 	let (Some(flow), Some(d)) = (ed.text, ed.drawn.as_ref()) else {
 		return;
 	};
@@ -3915,6 +3973,7 @@ fn place_gutters(ui: &mut Document, ed: &Ed, zoom: f32) {
 	};
 	let origin = ui.rect_now(flow).raw();
 	let height = ui.client_size(flow).h;
+	let zoom = zoom(ui, flow);
 	let scale = if height > 0.0 { origin.h / height } else { 1.0 };
 	for i in 0..ui.children(flow).len() {
 		let gutter = ui.children(flow)[i];
@@ -3958,13 +4017,16 @@ fn line_start_byte(text: &str, line: usize) -> usize {
 	text.len()
 }
 
+/// The CSS zoom field `el` is drawn at: the region's, times that of a sheet
+/// scaled to its room (`forms_phone.rs`).
+fn zoom(ui: &Document, el: NodeId) -> f32 {
+	ui.node(el).style().computed.zoom()
+}
+
 /// Moves editor `ed`'s caret, drawn out of the text's lines at its flow's
 /// padding-box origin (`input.css`), to its place in the text
-/// ([`caret_place`]), else to the start of the flow's content. `zoom` is
-/// the region's ([`State::zoom`]).
-///
-/// [`State::zoom`]: crate::view::State::zoom
-fn place_caret(ui: &mut Document, ed: &mut Ed, zoom: f32) {
+/// ([`caret_place`]), else to the start of the flow's content.
+fn place_caret(ui: &mut Document, ed: &mut Ed) {
 	let (Some(flow), Some(caret)) = (ed.text, ed.caret) else {
 		return;
 	};
@@ -3982,11 +4044,12 @@ fn place_caret(ui: &mut Document, ed: &mut Ed, zoom: f32) {
 		Some(mid) => mid - Vec2::new(0.0, ui.box_size(caret).h * 0.5),
 		None => border + padding + Vec2::new(0.0, beam_inset(ui, flow, caret)),
 	};
-	let at = p - border;
-	if at != ed.at {
-		ed.at = at;
+	ed.at = p - border;
+	let shift = ed.at / zoom(ui, flow);
+	if shift != ed.shift {
+		ed.shift = shift;
 		ui.style(caret)
-			.set(P::Transform, Transform::translate(at.x / zoom, at.y / zoom));
+			.set(P::Transform, Transform::translate(shift.x, shift.y));
 	}
 }
 

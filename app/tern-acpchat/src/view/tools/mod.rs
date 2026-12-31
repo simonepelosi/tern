@@ -48,7 +48,7 @@ use super::{Action, Context};
 use crate::{
 	model::{Attachment, Tool, ToolStatus},
 	msg::Msg,
-	transcript::{Folds, Transcript},
+	transcript::{Folds, MAX_NESTING, Transcript},
 };
 
 /// What renderers read besides their call: the view context (it derefs to
@@ -61,6 +61,8 @@ pub struct Cx<'a> {
 	pub transcript: &'a Transcript,
 	/// The active view's folds, separate for native subagent transcripts.
 	pub folds:      &'a Folds,
+	/// How many cards enclose the call.
+	depth:          usize,
 }
 
 impl<'a> Deref for Cx<'a> {
@@ -72,14 +74,33 @@ impl<'a> Deref for Cx<'a> {
 }
 
 impl<'a> Cx<'a> {
-	/// The calls `tool`'s subagents made (Claude children by
+	/// The context of a view's outermost calls.
+	pub const fn new(view: &'a Context<'a>, transcript: &'a Transcript, folds: &'a Folds) -> Self {
+		Self { view, transcript, folds, depth: 0 }
+	}
+
+	/// The nodes of the calls `tool`'s subagents made (Claude children by
 	/// `parentToolUseId`, a Codex collab agent's thread), in arrival order.
-	pub fn children(&self, tool: &'a Tool) -> impl Iterator<Item = &'a Tool> + 'a {
-		let transcript = self.transcript;
-		tool
-			.children
-			.iter()
-			.filter_map(move |id| transcript.tool(id))
+	/// The innermost card that nests lists all its descendants, each call
+	/// before the ones it made; those draw none of their own.
+	/// [`Transcript::card_path`] names the same cards.
+	pub fn nested(&self, tool: &Tool) -> Vec<Node<Msg>> {
+		if self.depth == MAX_NESTING {
+			return Vec::new();
+		}
+		let inner = Cx { depth: self.depth + 1, ..*self };
+		let mut nodes = Vec::with_capacity(tool.children.len());
+		let mut left: Vec<&String> = tool.children.iter().rev().collect();
+		while let Some(id) = left.pop() {
+			let Some(call) = self.transcript.tool(id) else {
+				continue;
+			};
+			nodes.push(node(call, &inner));
+			if inner.depth == MAX_NESTING {
+				left.extend(call.children.iter().rev());
+			}
+		}
+		nodes
 	}
 
 	/// The user's fold of node `key`, if they toggled it.
@@ -220,9 +241,8 @@ pub fn node(tool: &Tool, cx: &Cx<'_>) -> Node<Msg> {
 	}
 	// Calls nested under a call that isn't an agent card (fast-agent's
 	// agents-as-tools) follow its body; `task` draws its own.
-	if tool.name != "task" && !tool.children.is_empty() {
-		let children = tool.children.iter().filter_map(|id| cx.transcript.tool(id));
-		card.body.extend(children.map(|child| node(child, cx)));
+	if tool.name != "task" {
+		card.body.extend(cx.nested(tool));
 	}
 	let streams = matches!(tool.name.as_str(), "edit" | "write") && !tool.status.settled();
 	card.open |= streams;
@@ -701,10 +721,15 @@ pub fn diff_text(old: Option<&str>, new: &str) -> String {
 		if !out.is_empty() {
 			out.push('\n');
 		}
+		// Starts are one-based, but a unified head names the line before an
+		// empty range.
 		let _ = write!(
 			out,
 			"@@ -{},{} +{},{} @@",
-			hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+			hunk.old_start - u32::from(hunk.old_lines == 0),
+			hunk.old_lines,
+			hunk.new_start - u32::from(hunk.new_lines == 0),
+			hunk.new_lines
 		);
 		for line in hunk.lines {
 			out.push('\n');
@@ -877,8 +902,8 @@ fn args_summary(args: &Value, max: usize) -> Option<String> {
 					format!("\"{escaped}\"")
 				}
 			},
-			Value::Array(a) => format!("[{} items]", a.len()),
-			Value::Object(o) => format!("{{{} keys}}", o.len()),
+			Value::Array(a) => stencil_i18n::tr!("view_tools_mod.items", count = a.len()),
+			Value::Object(o) => stencil_i18n::tr!("view_tools_mod.keys", count = o.len()),
 			other => other.to_string(),
 		}
 	}

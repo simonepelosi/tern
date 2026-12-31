@@ -613,6 +613,15 @@ pub(super) fn binding_wins(doc: &Document, mode: Mode, keys: &[Shortcut], action
 	})
 }
 
+/// Whether `keys` switch a Markdown file between its views, ahead of any
+/// editor chord they also name. Keyboard settings read this for their hints.
+pub(super) fn switches_markdown_view(keys: &[Shortcut]) -> bool {
+	let toggle = Action::Run(Command::ToggleSource);
+	wins(&keymap::current(), keys, &toggle, |other| {
+		*other == toggle || editor_claim(Mode::Rendered, other) == Some(true)
+	})
+}
+
 /// Claims determined by the target editor alone. An inactive split must
 /// not inherit a notebook, browser or terminal's local shortcuts.
 fn editor_claim(mode: Mode, action: &Action) -> Option<bool> {
@@ -1152,6 +1161,9 @@ pub(super) struct KeyContext {
 	/// The extra keys hold modifiers for the next character
 	/// ([`super::extrakeys::text`]).
 	extra_held:     bool,
+	/// Keys go to a plugin block though nothing has focus
+	/// ([`super::softkeys::unfocused_block`]).
+	unfocused:      bool,
 	/// What each pane's grid asks of the app.
 	panes:          stencil_hash::HashMap<u64, PaneKeys>,
 }
@@ -1248,6 +1260,27 @@ pub(super) fn refresh(app: &mut Tern) {
 		return;
 	}
 	let _span = tracing::trace_span!("keys_publish").entered();
+	// Losing focus need not cause a full stage sync. Give an active composer
+	// the next keystroke if nothing took the keys, before publishing its
+	// bindings. An open layer (Settings) keeps Escape, and text selected
+	// outside the pane keeps Ctrl+C; a plain press leaves an empty selection.
+	if app.ui.focused().is_none()
+		&& app.session.window_focused
+		&& app.ui.top_layer().is_none()
+		&& app
+			.ui
+			.input()
+			.selection()
+			.is_none_or(|sel| sel.anchor == sel.focus)
+		&& app
+			.session
+			.focus_id()
+			.and_then(|id| app.stage.grid(&app.ui, id))
+			.is_some_and(|grid| grid.at_composer())
+		&& !super::surface::web_focused(app)
+	{
+		super::stage::focus_grid(app);
+	}
 	publish(app);
 	// After publishing, which may have bumped the generation itself.
 	let after = Published { generation: app.ui.generation(), ..now };
@@ -1316,6 +1349,7 @@ pub(super) fn publish(app: &mut Tern) {
 		prefs: prefs::has_focus(app),
 		ended: !prefs::has_focus(app) && app.session.focused().is_some_and(|p| !p.alive()),
 		extra_held: super::extrakeys::holds_mods(app),
+		unfocused: super::softkeys::unfocused_block(app).is_some(),
 		panes,
 		keymap,
 	};
@@ -1735,7 +1769,10 @@ fn keydown_event(doc: &mut Document, ev: &mut Event) {
 	{
 		return;
 	}
-	if claims(doc, &press) {
+	// Tab moves no focus off a block that reads the keys without it.
+	let unfocused =
+		doc.focused().is_none() && KeyContext::current(doc).is_some_and(|ctx| ctx.unfocused);
+	if unfocused || claims(doc, &press) {
 		ev.prevent();
 		ev.stop();
 	}
@@ -1748,11 +1785,14 @@ fn keydown_event(doc: &mut Document, ev: &mut Event) {
 
 /// What the document keydown listener has the app do with `press`
 /// ([`keydown_event`]); views that pass keys on to the window run it too,
-/// having claimed them ([`claims`]).
+/// having claimed them ([`claims`]). What it leaves goes to the block that
+/// reads keys without focus ([`super::softkeys::hardware_key`]).
 pub(super) fn keydown_app(app: &mut Tern, press: &KeyPress, mods: Modifiers, time: f64) {
 	let _span = tracing::trace_span!("keymap_dispatch").entered();
 	if keydown_acts(app, press, mods, time) {
 		app.edited();
+	} else {
+		super::softkeys::hardware_key(app, press);
 	}
 }
 
@@ -1954,6 +1994,19 @@ fn pressed(app: &mut Tern, action: Action) {
 	run(app, action);
 }
 
+/// Sends a keymap's terminal bytes once earlier input to this pane has landed.
+pub(super) fn send_bytes(app: &mut Tern, id: u64, bytes: &[u8]) {
+	if let Some(handle) = app.stage.grid_handle(id) {
+		app.stage.lend_terms(&mut app.session);
+		stencil_termview::release_held(&mut app.ui, handle.root());
+		app.stage.reclaim_terms(&mut app.session);
+	}
+	super::composer::send_kept(app, id);
+	super::composer::sent(app, id, tern_surface::EditSent::Other);
+	super::broadcast::type_bytes(app, id, bytes);
+	super::grid_typed(app, id);
+}
+
 /// Runs a shortcut's action.
 pub(super) fn run(app: &mut Tern, action: Action) {
 	let _span = tracing::trace_span!("keymap_action").entered();
@@ -1980,19 +2033,10 @@ pub(super) fn run(app: &mut Tern, action: Action) {
 			command.run(app);
 		},
 		Action::Send(bytes) => {
-			if let Some(id) = app.session.focus_id() {
-				if let Some(handle) = app.stage.grid_handle(id) {
-					app.stage.lend_terms(&mut app.session);
-					stencil_termview::release_held(&mut app.ui, handle.root());
-					app.stage.reclaim_terms(&mut app.session);
-				}
-				super::composer::send_kept(app, id);
-				super::composer::sent(app, id, tern_surface::EditSent::Other);
-				super::broadcast::type_bytes(app, id, &bytes);
-				tabbar::typed(app);
-				super::summon::typed(app);
-				super::pip::typed(app, id);
-				super::park::dodge(app);
+			if let Some(id) = app.session.focus_id()
+				&& let Some(bytes) = super::window::queue_keybind(&mut app.ui, id, bytes)
+			{
+				send_bytes(app, id, &bytes);
 			}
 			app.render();
 		},
@@ -2518,6 +2562,53 @@ mod tests {
 
 		type_key(&mut app, &letter('e', ctrl(false)));
 		assert_eq!(mode(&app), Some(Mode::Source));
+	}
+
+	#[test]
+	fn markdown_file_menu_shows_only_a_shortcut_that_runs_use_selection_for_find() {
+		use stencil_code::MenuContext;
+
+		use crate::view::file;
+
+		let dir = tempfile::tempdir().expect("tmp");
+		let path = dir.path().join("notes.md");
+		std::fs::write(&path, "# Notes\n\nSome text.\n").expect("write");
+		let (mut app, block, _) = pc_markdown(dir.path(), &path);
+		let menu_keys = |app: &mut Tern| {
+			file::menu(app, block, 400.0, 300.0, &MenuContext::Text {
+				selection: true,
+				target:    None,
+				read_only: false,
+				block:     false,
+				diagram:   false,
+			});
+			app.ui.update(2000.0);
+			let label = stencil_i18n::tr!("files_carly.file_context_menu.use_selection_for_find");
+			let menu = app.ui.top_layer().expect("open menu");
+			let row = app
+				.ui
+				.query_all_in(menu, ".mi")
+				.expect("selector")
+				.into_iter()
+				.find(|&row| app.ui.text_content(row).starts_with(label.as_ref()))
+				.expect("Use Selection for Find remains available in the menu");
+			let shown = app
+				.ui
+				.children(row)
+				.iter()
+				.find(|&&node| app.ui.has_class(node, "sub"))
+				.map_or_default(|&node| app.ui.text_content(node));
+			crate::view::menus::close(app);
+			shown
+		};
+
+		assert_eq!(menu_keys(&mut app), "");
+		app.session.settings.keybinds.insert(
+			"f6".into(),
+			crate::settings::Binding::One("editor.use_selection_for_find".into()),
+		);
+		apply(&mut app);
+		assert_eq!(menu_keys(&mut app), "F6");
 	}
 
 	/// On PC keyboards kitty's paste key over a terminal pastes into a

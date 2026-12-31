@@ -1937,6 +1937,45 @@ mod tests {
 		let _ = fs::remove_dir_all(&integration);
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn fish_hints_single_commands_but_not_multiline_pastes() {
+		let Some(fish) = which_fish() else {
+			return;
+		};
+		let integration = scratch("fish-multiline-hints");
+		install(&integration).expect("install");
+		let home = scratch("fish-multiline-hints-home");
+		let config = home.join(".config/fish");
+		fs::create_dir_all(&config).expect("create config");
+		fs::write(
+			config.join("config.fish"),
+			concat!(
+				"set -g TERN_LENSES 1\n",
+				"function systemctl\n\techo \"SYSTEMD_PAGER=[$SYSTEMD_PAGER]\"\nend\n",
+				"function git\n\techo \"GIT_PAGER=[$GIT_PAGER]\"\nend\n",
+			),
+		)
+		.expect("write config");
+		let lines = [
+			"systemctl status warp-svc.service",
+			"\x1b[200~git log \\\n  --oneline\x1b[201~",
+			"\x1b[200~systemctl \\\n  status warp-svc.service\x1b[201~",
+			"\x1b[200~command -v warp-cli\nsystemctl status warp-svc.service\x1b[201~",
+			"\x1b[200~systemctl status\nsystemctl status\x1b[201~",
+			"\x1b[200~systemctl status \\\\\nsystemctl status\x1b[201~",
+			"\x1b[200~systemctl status # \\\nsystemctl status\x1b[201~",
+			"exit",
+		];
+		let output = run_prompted(&fish, &[], &home, &home, &integration, &lines);
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+		assert!(!output.contains("switch:"), "{output:?}");
+		assert_eq!(output.matches("GIT_PAGER=[cat]\r\n").count(), 1, "{output:?}");
+		assert_eq!(output.matches("SYSTEMD_PAGER=[cat]\r\n").count(), 2, "{output:?}");
+		assert_eq!(output.matches("SYSTEMD_PAGER=[]\r\n").count(), 7, "{output:?}");
+	}
+
 	/// A stand-in for `tern` in `home` (`home/tern`, for `TERN_ACP` and
 	/// `TERN_EXE`): records every call's relevant env vars and arguments to
 	/// `home/acp_calls` and creates a real `home/bin/claude` stand-in that
@@ -3067,6 +3106,105 @@ exit
 		}
 	}
 
+	/// The pager or progress variable each command of `cmds` was given (`unset`
+	/// for none), in order, in every shell installed here, with the lenses
+	/// `off`. `stubs` are the programs `cmds` run with the variable each one
+	/// prints.
+	fn run_hinted(
+		name: &str,
+		off: &str,
+		stubs: &[(&str, &str)],
+		cmds: &[&str],
+	) -> Vec<(&'static str, Vec<String>)> {
+		let integration = scratch(name);
+		install(&integration).expect("install");
+		let home = scratch(&format!("{name}-home"));
+		let write = |file: &str, vars: &str, stub: &dyn Fn(&str, &str) -> String| {
+			let script: String = stubs.iter().map(|&(prog, var)| stub(prog, var)).collect();
+			let path = home.join(file);
+			fs::create_dir_all(path.parent().expect("parent")).expect("create home");
+			fs::write(path, format!("{vars}\n{script}")).expect("write rc");
+		};
+		let input = format!("{}\nexit\n", cmds.join("\n"));
+		let lines = [cmds, &["exit"]].concat();
+		let mut runs = Vec::new();
+		for (shell, rc) in [("/bin/zsh", ".zshrc"), ("/bin/bash", ".bashrc")] {
+			if !Path::new(shell).exists() {
+				continue;
+			}
+			write(rc, &format!("TERN_LENSES=1 TERN_LENSES_OFF='{off}'"), &|prog, var| {
+				format!("{prog}() {{ echo \"HINT=[${{{var}-unset}}]\"; }}\n")
+			});
+			runs.push((shell, run_shell(shell, &[], &home, &home, &integration, &input, "enabled")));
+		}
+		if let Some(fish) = which_fish() {
+			// fish 4's prompt runs `jj` for its VCS part; keep it off the stub.
+			let vars = format!(
+				"set -gx TERN_LENSES 1\nset -gx TERN_LENSES_OFF '{off}'\nfunction fish_vcs_prompt; end"
+			);
+			write(".config/fish/config.fish", &vars, &|prog, var| {
+				format!(
+					"function {prog}; if set -q {var}; echo \"HINT=[${var}]\"; else; echo \
+					 \"HINT=[unset]\"; end; end\n"
+				)
+			});
+			runs.push(("fish", run_shell(&fish, &[], &home, &home, &integration, &input, "enabled")));
+		}
+		if let Some(nu) = which("nu") {
+			let vars = format!(
+				"$env.config.show_banner = false\n$env.TERN_LENSES = \"1\"\n$env.TERN_LENSES_OFF = \
+				 \"{off}\""
+			);
+			for config in [".config/nushell", "Library/Application Support/nushell"] {
+				write(&format!("{config}/config.nu"), &vars, &|prog, var| {
+					format!(
+						"def --wrapped {prog} [...args] {{ print $\"HINT=[($env.{var}? | default \
+						 'unset')]\" }}\n"
+					)
+				});
+				fs::write(home.join(config).join("env.nu"), "").expect("write env.nu");
+			}
+			let ready = "\x1b[?2004h";
+			runs
+				.push(("nu", run_prompted_at(&nu, &["-l"], &home, &home, &integration, &lines, ready)));
+		}
+		if let Some(pwsh) = which("pwsh") {
+			let vars = format!("$env:TERN_LENSES = '1'\n$env:TERN_LENSES_OFF = '{off}'");
+			write(".config/powershell/Microsoft.PowerShell_profile.ps1", &vars, &|prog, var| {
+				format!(
+					"function {prog} {{ Write-Output (\"HINT=[\" + $(if ($env:{var}) {{ $env:{var} }} \
+					 else {{ 'unset' }}) + \"]\") }}\n"
+				)
+			});
+			runs.push(("pwsh", run_prompted(&pwsh, &["-NoLogo"], &home, &home, &integration, &lines)));
+		}
+		if let Some(xonsh) = which("xonsh") {
+			let vars = format!("$TERN_LENSES = '1'\n$TERN_LENSES_OFF = '{off}'");
+			write(".xonshrc", &vars, &|prog, var| {
+				format!(
+					"aliases['{prog}'] = lambda args: print(f\"HINT=[{{__xonsh__.env.get('{var}', \
+					 'unset')}}]\")\n"
+				)
+			});
+			runs.push(("xonsh", run_prompted(&xonsh, &["-l"], &home, &home, &integration, &lines)));
+		}
+		let _ = fs::remove_dir_all(&home);
+		let _ = fs::remove_dir_all(&integration);
+		runs
+			.into_iter()
+			.map(|(shell, output)| {
+				assert!(!output.contains("shift count"), "{shell}: {output:?}");
+				let hints = output
+					.split("HINT=[")
+					.skip(1)
+					.filter_map(|rest| rest.split_once(']'))
+					.map(|(hint, _)| hint.to_owned())
+					.collect();
+				(shell, hints)
+			})
+			.collect()
+	}
+
 	#[test]
 	fn jj_hints_pager_only_for_lensed_subcommands() {
 		// `jj st`/`status`, `jj log`, and `jj diff` get `JJ_PAGER=cat` so user
@@ -3083,94 +3221,63 @@ exit
 			"jj evolog",
 			"jj -R",
 		];
-		let mut runs = Vec::new();
-		let integration = scratch("jj-pager");
-		install(&integration).expect("install");
-		let home = scratch("jj-pager-home");
-		fs::create_dir_all(&home).expect("create home");
-		let line_input = format!("{}\nexit\n", cmds.join("\n"));
-		for (shell, rc) in [("/bin/zsh", ".zshrc"), ("/bin/bash", ".bashrc")] {
-			if !Path::new(shell).exists() {
-				continue;
+		let expected = [&["cat"; 6][..], &["unset"; 3][..]].concat();
+		for (shell, hints) in run_hinted("jj-pager", "", &[("jj", "JJ_PAGER")], &cmds) {
+			assert_eq!(hints, expected, "{shell}");
+		}
+	}
+
+	#[test]
+	fn commands_keep_their_pager_with_their_lens_off() {
+		// Each command with the lens that reads it and the hint it gets while
+		// that lens is on; no lens reads `gh pr diff`.
+		let cases = [
+			("git diff --no-ext-diff", "git.diff", "cat"),
+			("git log", "git.log", "cat"),
+			("git -C . branch", "git.branch", "cat"),
+			("git grep x", "search.grep", "cat"),
+			("git ls-files", "git.files", "cat"),
+			("jj st", "jj.status", "cat"),
+			("jj log", "jj.log", "cat"),
+			("gh pr list", "gh.list", "cat"),
+			("gh pr view 1", "gh.view", "cat"),
+			("gh pr diff", "", "cat"),
+			("man ls", "docs.man", "cat"),
+			("journalctl", "docs.systemd", "cat"),
+			("bat a.txt", "view.file", "never"),
+			("psql -l", "view.sql", "cat"),
+			("ls", "files.ls", "1"),
+			("docker build .", "docker.build", "plain"),
+		];
+		let stubs = [
+			("git", "GIT_PAGER"),
+			("jj", "JJ_PAGER"),
+			("gh", "GH_PAGER"),
+			("man", "MANPAGER"),
+			("journalctl", "SYSTEMD_PAGER"),
+			("bat", "BAT_PAGING"),
+			("psql", "PSQL_PAGER"),
+			("ls", "CLICOLOR"),
+			("docker", "BUILDKIT_PROGRESS"),
+		];
+		let cmds = cases.map(|(cmd, ..)| cmd);
+		// Every lens on; one of each pair of siblings off; the others off.
+		for off in [
+			"",
+			"git.diff git.branch git.files jj.status gh.list docs.man view.file files.ls",
+			"git.log search.grep jj.log gh.view docs.systemd view.sql docker.build",
+		] {
+			let expected = cases.map(|(_, lens, hint)| {
+				if off.split_whitespace().any(|id| id == lens) {
+					"unset"
+				} else {
+					hint
+				}
+			});
+			for (shell, hints) in run_hinted("lens-off", off, &stubs, &cmds) {
+				assert_eq!(hints, expected, "{shell} with {off:?} off");
 			}
-			let script = "TERN_LENSES=1\njj() { echo \"JJ_PAGER=[${JJ_PAGER-unset}]\"; }\n";
-			fs::write(home.join(rc), script).expect("write rc");
-			runs.push((
-				shell,
-				run_shell(shell, &[], &home, &home, &integration, &line_input, "enabled"),
-			));
 		}
-		if let Some(fish) = which_fish() {
-			fs::create_dir_all(home.join(".config/fish")).expect("create");
-			// fish 4's prompt runs `jj` for its VCS part; keep it off the stub.
-			let script = "set -gx TERN_LENSES 1\nfunction fish_vcs_prompt; end\nfunction jj; if set \
-			              -q JJ_PAGER; echo \"JJ_PAGER=[$JJ_PAGER]\"; else; echo \
-			              \"JJ_PAGER=[unset]\"; end; end\n";
-			fs::write(home.join(".config/fish/config.fish"), script).expect("write fish");
-			runs.push((
-				"fish",
-				run_shell(&fish, &[], &home, &home, &integration, &line_input, "enabled"),
-			));
-		}
-		if let Some(nu) = which("nu") {
-			for config in [".config/nushell", "Library/Application Support/nushell"] {
-				let dir = home.join(config);
-				fs::create_dir_all(&dir).expect("create nu");
-				fs::write(dir.join("env.nu"), "").expect("write env.nu");
-				fs::write(
-					dir.join("config.nu"),
-					concat!(
-						"$env.config.show_banner = false\n",
-						"$env.TERN_LENSES = \"1\"\n",
-						"def jj [...args] { print $\"JJ_PAGER=[($env.JJ_PAGER? | default 'unset')]\" }\n",
-					),
-				)
-				.expect("write config.nu");
-			}
-			let mut lines: Vec<&str> = cmds.to_vec();
-			lines.push("exit");
-			runs.push((
-				"nu",
-				run_prompted_at(&nu, &["-l"], &home, &home, &integration, &lines, "\x1b[?2004h"),
-			));
-		}
-		if let Some(pwsh) = which("pwsh") {
-			let profile = home.join(".config/powershell");
-			fs::create_dir_all(&profile).expect("create pwsh");
-			fs::write(
-				profile.join("Microsoft.PowerShell_profile.ps1"),
-				concat!(
-					"$env:TERN_LENSES = '1'\n",
-					"function jj { Write-Output (\"JJ_PAGER=[\" + $(if ($env:JJ_PAGER) { $env:JJ_PAGER \
-					 } else { 'unset' }) + \"]\") }\n",
-				),
-			)
-			.expect("write pwsh");
-			let mut lines: Vec<&str> = cmds.to_vec();
-			lines.push("exit");
-			runs.push(("pwsh", run_prompted(&pwsh, &["-NoLogo"], &home, &home, &integration, &lines)));
-		}
-		if let Some(xonsh) = which("xonsh") {
-			fs::write(
-				home.join(".xonshrc"),
-				concat!(
-					"$TERN_LENSES = '1'\n",
-					"aliases['jj'] = lambda args: print(f\"JJ_PAGER=[{__xonsh__.env.get('JJ_PAGER', \
-					 'unset')}]\")\n",
-				),
-			)
-			.expect("write xonsh");
-			let mut lines: Vec<&str> = cmds.to_vec();
-			lines.push("exit");
-			runs.push(("xonsh", run_prompted(&xonsh, &["-l"], &home, &home, &integration, &lines)));
-		}
-		for (shell, output) in runs {
-			assert!(!output.contains("shift count"), "{shell}: {output:?}");
-			assert_eq!(output.matches("JJ_PAGER=[cat]").count(), 6, "{shell}: {output:?}");
-			assert_eq!(output.matches("JJ_PAGER=[unset]").count(), 3, "{shell}: {output:?}");
-		}
-		let _ = fs::remove_dir_all(&home);
-		let _ = fs::remove_dir_all(&integration);
 	}
 
 	#[test]
@@ -3313,6 +3420,38 @@ exit
 		let _ = fs::remove_dir_all(&home);
 		let _ = fs::remove_dir_all(&cwd);
 		let _ = fs::remove_dir_all(&integration);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn powershell_keeps_the_saved_title_until_the_resumed_program_sets_one() {
+		let dir = scratch("powershell-resume");
+		install(&dir).expect("install");
+		let file = dir.join("resume.args");
+		fs::write(&file, "cmd.exe\n/d\n/c\necho\nresumed\n").expect("resume file");
+		let output = std::process::Command::new("powershell.exe")
+			.args(["-NoProfile", "-NonInteractive", "-Command", POWERSHELL_COMMAND])
+			.env(POWERSHELL_SCRIPT, dir.join("powershell/kitty-integration.ps1"))
+			.env(crate::resume::RESUME_FILE_ENV, &file)
+			.env(FLAGS, "enabled")
+			.output()
+			.expect("run PowerShell");
+		let _ = fs::remove_dir_all(&dir);
+		let stdout = String::from_utf8_lossy(&output.stdout);
+		let (running, finished) = stdout
+			.split_once("\x1b]133;D;0\x07")
+			.expect("command succeeded");
+		assert!(running.contains("resumed\r\n"), "{stdout:?}");
+		let mut screen = crate::Screen::new(80, 24);
+		screen.feed(b"\x1b]2;Design notes\x07");
+		screen.feed(running.as_bytes());
+		assert!(screen.command_running());
+		assert_eq!(screen.command_line(), Some("cmd.exe /d /c echo resumed"));
+		assert_eq!(screen.title(), "Design notes");
+		screen.feed(b"\x1b]133;D;0\x07");
+		screen.feed(finished.as_bytes());
+		assert!(!screen.command_running());
+		assert_ne!(screen.title(), "Design notes", "back to the prompt directory");
 	}
 
 	#[test]

@@ -22,6 +22,10 @@ use crate::{
 /// How far (px) a landed jump may sit from its target: layout rounding.
 const LANDED: f32 = 1.0;
 
+/// The least width (columns) the Edits setting splits a review at: what an
+/// ordinary diff takes (`@container sf-diff`, content.css).
+const SPLIT_COLS: f32 = 112.0;
+
 /// A recorded change: `hunk` of file `file`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Spot {
@@ -134,7 +138,12 @@ pub(super) struct PatchPane {
 	follow:              Follow,
 	/// The scroll offset the last fit left.
 	fitted:              f32,
-	split:               bool,
+	/// Side by side or unified: what the header's toggle picked, else the
+	/// user's Edits setting ([`crate::Env::split_diffs`]) where side by side
+	/// fits as the review opens. It then stays, so a resize never moves the
+	/// reader. A phone, which has no toggle, always shows it unified. `None`
+	/// until the first fit.
+	split:               Option<bool>,
 }
 
 fn button(ui: &mut Document, parent: NodeId, class: &str, icon: Icon, label: &str) -> NodeId {
@@ -202,7 +211,7 @@ impl PatchPane {
 			current: Spot { file: 0, hunk: 0 },
 			follow: Follow::Scroll,
 			fitted: 0.0,
-			split: false,
+			split: None,
 		};
 		for b in pane.layout {
 			available(ui, b, total > 0);
@@ -231,9 +240,10 @@ impl PatchPane {
 	}
 
 	fn show_layout(&self, ui: &mut Document) {
-		ui.toggle_class(self.surface, "sf-wr-split", self.split);
+		let split = self.split == Some(true);
+		ui.toggle_class(self.surface, "sf-wr-split", split);
 		for (i, b) in self.layout.into_iter().enumerate() {
-			let on = (i == 1) == self.split;
+			let on = (i == 1) == split;
 			ui.toggle_class(b, "on", on);
 			ui.set_attr(b, "aria-pressed", if on { "true" } else { "false" });
 		}
@@ -367,6 +377,14 @@ impl PatchPane {
 		if self.parts.is_empty() || page <= 0.0 {
 			return false;
 		}
+		// A phone hides the toggle: halves of its width hold no line.
+		if cx.env.phone && self.split != Some(false) {
+			if self.split.is_some() {
+				self.follow = Follow::Due;
+			}
+			self.split = Some(false);
+			self.show_layout(cx.ui);
+		}
 		let y = if matches!(self.follow, Follow::Due) {
 			self.top(cx.ui, self.current)
 		} else {
@@ -390,8 +408,16 @@ impl PatchPane {
 			}
 			part.diff = Some(diff);
 		}
+		let split = self.split.unwrap_or_else(|| {
+			// Both in window px: the interface zoom is in the cell already.
+			let fits = cx.ui.client_size(self.viewport).w > SPLIT_COLS * cx.env.cell.w;
+			let split = cx.env.split_diffs && fits;
+			self.split = Some(split);
+			self.show_layout(cx.ui);
+			split
+		});
 		for diff in self.parts.iter_mut().filter_map(|p| p.diff.as_mut()) {
-			diff.fit(cx, self.split);
+			diff.fit(cx, split);
 		}
 		self.settle(cx.ui)
 	}
@@ -435,8 +461,8 @@ impl PatchPane {
 		let hit = |node: NodeId| ui.inclusive_ancestors(target).any(|n| n == node);
 		if let Some(i) = self.layout.iter().position(|&b| hit(b)) {
 			let split = i == 1;
-			if self.total > 0 && self.split != split {
-				self.split = split;
+			if self.total > 0 && self.split != Some(split) {
+				self.split = Some(split);
 				self.show_layout(ui);
 				self.follow = Follow::Due;
 			}

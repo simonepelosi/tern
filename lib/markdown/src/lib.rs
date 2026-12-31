@@ -449,6 +449,15 @@ pub fn tab_label(n: usize) -> String {
 	stencil_i18n::tr!("block.tab", n = n)
 }
 
+/// Digits past the first in the last number of an ordered list of `items`
+/// counting from `start`; `None` when every number has one digit. The reader
+/// and the editor both widen a list by them: its numbers hang beside the
+/// items in a gutter that fits one digit.
+pub fn extra_digits(start: u64, items: usize) -> Option<u32> {
+	let last = start.saturating_add((items as u64).saturating_sub(1));
+	last.checked_ilog10().filter(|&extra| extra > 0)
+}
+
 /// The summary of a fold written without one: `Details`, localized.
 pub fn details_label() -> String {
 	stencil_i18n::tr!("block.details").into_owned()

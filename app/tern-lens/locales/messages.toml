@@ -10843,6 +10843,10 @@ vi = "tổng"
 zh-Hans = "总计"
 zh-Hant = "總計"
 
+[forge.added]
+en = "{count} added"
+vi = "{count} đã thêm"
+
 [forge.author]
 en = "Author"
 ar = "المؤلف"
@@ -11113,6 +11117,14 @@ vi = "Xung đột"
 zh-Hans = "冲突"
 zh-Hant = "衝突"
 
+[forge.copied]
+en = "{count} copied"
+vi = "{count} đã sao chép"
+
+[forge.deleted]
+en = "{count} deleted"
+vi = "{count} đã xóa"
+
 [forge.description]
 en = "Description"
 ar = "الوصف"
@@ -11157,6 +11169,26 @@ ur = "تفصیل"
 vi = "Mô tả"
 zh-Hans = "描述"
 zh-Hant = "描述"
+
+[forge.failing]
+en = "{count} failing"
+vi = "{count} không đạt"
+
+[forge.modified]
+en = "{count} modified"
+vi = "{count} đã sửa đổi"
+
+[forge.passed]
+en = "{count} passed"
+vi = "{count} đạt"
+
+[forge.pending]
+en = "{count} pending"
+vi = "{count} đang chờ"
+
+[forge.renamed]
+en = "{count} renamed"
+vi = "{count} đã đổi tên"
 
 [forge.time]
 en = "Time"
@@ -11968,6 +12000,18 @@ vi = "WIP trên {branch}"
 zh-Hans = "{branch} 上的 WIP"
 zh-Hant = "{branch} 上的 WIP"
 
+[git_tree.added]
+en = "added"
+vi = "đã thêm"
+
+[git_tree.added_by_them]
+en = "added by them"
+vi = "bên họ đã thêm"
+
+[git_tree.added_by_us]
+en = "added by us"
+vi = "bên mình đã thêm"
+
 [git_tree.ahead]
 en = "ahead {count}"
 ar = "متقدم بمقدار {count}"
@@ -12103,6 +12147,18 @@ vi = "Tệp nhị phân"
 zh-Hans = "二进制文件"
 zh-Hant = "二進位檔案"
 
+[git_tree.both_added]
+en = "both added"
+vi = "cả hai bên đều thêm"
+
+[git_tree.both_deleted]
+en = "both deleted"
+vi = "cả hai bên đều xóa"
+
+[git_tree.both_modified]
+en = "both modified"
+vi = "cả hai bên đều sửa đổi"
+
 [git_tree.change]
 en = "Change"
 ar = "تغيير"
@@ -12192,6 +12248,22 @@ ur = "تضادات"
 vi = "Xung đột"
 zh-Hans = "冲突"
 zh-Hant = "衝突"
+
+[git_tree.copied]
+en = "copied"
+vi = "đã sao chép"
+
+[git_tree.deleted]
+en = "deleted"
+vi = "đã xóa"
+
+[git_tree.deleted_by_them]
+en = "deleted by them"
+vi = "bên họ đã xóa"
+
+[git_tree.deleted_by_us]
+en = "deleted by us"
+vi = "bên mình đã xóa"
 
 [git_tree.detached]
 en = "detached"
@@ -12418,6 +12490,10 @@ vi = "Bị bỏ qua"
 zh-Hans = "已忽略"
 zh-Hant = "已忽略"
 
+[git_tree.modified]
+en = "modified"
+vi = "đã sửa đổi"
+
 [git_tree.name]
 en = "Name"
 ar = "الاسم"
@@ -12552,6 +12628,10 @@ ur = "وجہ"
 vi = "Lý do"
 zh-Hans = "原因"
 zh-Hant = "原因"
+
+[git_tree.renamed]
+en = "renamed"
+vi = "đã đổi tên"
 
 [git_tree.staged_section]
 en = "Staged"
@@ -12688,6 +12768,10 @@ vi = "Đến"
 zh-Hans = "目标"
 zh-Hant = "目標"
 
+[git_tree.typechange]
+en = "typechange"
+vi = "đã đổi loại"
+
 [git_tree.unstaged_section]
 en = "Unstaged"
 ar = "غير مجهّزة"
@@ -12822,6 +12906,10 @@ ur = "تازہ ترین"
 vi = "đã cập nhật"
 zh-Hans = "已是最新"
 zh-Hant = "已是最新"
+
+[git_tree.updated]
+en = "updated"
+vi = "đã cập nhật"
 
 [git_tree.upstream_gone]
 en = "upstream gone"
@@ -13318,6 +13406,14 @@ vi = "Chung"
 zh-Hans = "常规"
 zh-Hant = "一般"
 
+[js.major]
+en = "{count} major"
+vi = "{count} bản chính"
+
+[js.minor]
+en = "{count} minor"
+vi = "{count} bản phụ"
+
 [js.no_problems]
 en = "No problems"
 ar = "لا توجد مشكلات"
@@ -13542,6 +13638,10 @@ ur = "{count} کامیاب"
 vi = "{count} đạt"
 zh-Hans = "{count} 项通过"
 zh-Hant = "{count} 項通過"
+
+[js.patch]
+en = "{count} patch"
+vi = "{count} bản vá"
 
 [js.removed]
 en = "Removed"
@@ -14443,6 +14543,10 @@ vi = "lỗi"
 zh-Hans = "错误"
 zh-Hant = "錯誤"
 
+[net.file]
+en = "File"
+vi = "Tệp"
+
 [net.from]
 en = "from "
 ar = "من "
@@ -14758,6 +14862,10 @@ vi = "Độ trễ"
 zh-Hans = "延迟"
 zh-Hant = "延遲"
 
+[net.length]
+en = "Length"
+vi = "Độ dài"
+
 [net.loss]
 en = "Loss"
 ar = "الفقد"
@@ -14802,6 +14910,10 @@ ur = "ضیاع"
 vi = "Mất mát"
 zh-Hans = "丢包率"
 zh-Hant = "丟包率"
+
+[net.lost]
+en = "{seq}lost"
+vi = "{seq}mất gói"
 
 [net.max]
 en = "Max"
@@ -15073,6 +15185,10 @@ vi = "{received} trong {sent}"
 zh-Hans = "{received} / {sent}"
 zh-Hant = "{received} / {sent}"
 
+[net.query_time]
+en = "Query time"
+vi = "Thời gian truy vấn"
+
 [net.received]
 en = "Received"
 ar = "المستلم"
@@ -15297,6 +15413,14 @@ ur = "سرور"
 vi = "Máy chủ"
 zh-Hans = "服务器"
 zh-Hant = "伺服器"
+
+[net.size]
+en = "Size"
+vi = "Kích thước"
+
+[net.speed]
+en = "Speed"
+vi = "Tốc độ"
 
 [net.stddev]
 en = "StdDev"
@@ -15612,6 +15736,10 @@ ur = "قدر"
 vi = "Giá trị"
 zh-Hans = "值"
 zh-Hant = "值"
+
+[net.when]
+en = "When"
+vi = "Thời điểm"
 
 [net.worst]
 en = "Worst"
@@ -16468,6 +16596,14 @@ vi = "{separator}{count} đã biên dịch"
 zh-Hans = "{separator}已编译 {count} 项"
 zh-Hant = "{separator}已編譯 {count} 項"
 
+[rust.compiled_label]
+en = "Compiled"
+vi = "Đã biên dịch"
+
+[rust.compiling]
+en = "Compiling"
+vi = "Đang biên dịch"
+
 [rust.details]
 en = "details: `{report}`"
 ar = "التفاصيل: `{report}`"
@@ -16647,6 +16783,10 @@ ur = "ناکام"
 vi = "Thất bại"
 zh-Hans = "失败"
 zh-Hant = "失敗"
+
+[rust.finished]
+en = "Finished"
+vi = "Đã hoàn tất"
 
 [rust.future_rust_rejects_code]
 en = "{packages} {verb} code a future Rust will reject"
@@ -17233,6 +17373,10 @@ vi = "Công thức"
 zh-Hans = "配方"
 zh-Hant = "配方"
 
+[system.host]
+en = "Host"
+vi = "Máy chủ"
+
 [system.installed]
 en = "Installed"
 ar = "مثبّت"
@@ -17277,6 +17421,10 @@ ur = "انسٹال شدہ"
 vi = "Đã cài đặt"
 zh-Hans = "已安装"
 zh-Hant = "已安裝"
+
+[system.kernel]
+en = "Kernel"
+vi = "Nhân"
 
 [system.latest]
 en = "Latest"
@@ -17368,6 +17516,10 @@ vi = "Cục bộ"
 zh-Hans = "本地"
 zh-Hant = "本地"
 
+[system.machine]
+en = "Machine"
+vi = "Máy"
+
 [system.memory]
 en = "Memory"
 ar = "الذاكرة"
@@ -17457,6 +17609,10 @@ ur = "نام"
 vi = "Tên"
 zh-Hans = "名称"
 zh-Hant = "名稱"
+
+[system.pages]
+en = "{count, plural, one {# page} other {# pages}}"
+vi = "{count, plural, other {# trang}}"
 
 [system.pid]
 en = "PID"
@@ -17592,6 +17748,10 @@ ur = "پروٹوکول"
 vi = "Giao thức"
 zh-Hans = "协议"
 zh-Hant = "協議"
+
+[system.release]
+en = "Release"
+vi = "Bản phát hành"
 
 [system.remote]
 en = "Remote"
@@ -17862,6 +18022,10 @@ ur = "صارفین"
 vi = "Người dùng"
 zh-Hans = "用户"
 zh-Hant = "使用者"
+
+[system.version]
+en = "Version"
+vi = "Phiên bản"
 
 [system.versions]
 en = "Versions"

@@ -615,23 +615,28 @@ fn swipe_deferred(app: &mut Tern, way: Way, phase: ScrollPhase, progress: f32) {
 		},
 		ScrollPhase::Ended | ScrollPhase::Canceled => {
 			let committed = phase == ScrollPhase::Ended;
-			let to = match app.peek.gesture.take() {
+			let (from, to) = match app.peek.gesture.take() {
 				Some((from, way)) => {
 					let commit = app.ui.host_config().tuning.swipe.commit;
-					settle(from, way, progress, committed, commit)
+					(from, settle(from, way, progress, committed, commit))
 				},
-				// A discrete three-finger swipe: one level.
+				// A discrete three-finger swipe: one level, if there is one.
 				None if committed => {
-					if way == Way::Deeper && app.session.tab().is_none() && level == Level::Closed {
+					let to = level.stepped(way.sign());
+					if to == level || (app.session.tab().is_none() && level == Level::Closed) {
 						return;
 					}
 					if level == Level::Closed {
 						open_views(app);
 					}
-					level.stepped(way.sign())
+					(level, to)
 				},
 				None => return,
 			};
+			// Also short of the engine's commit, where the swipe is `Canceled`.
+			if to != from {
+				super::termlinks::interrupt(app);
+			}
 			go(app, to, true);
 		},
 		_ => {},

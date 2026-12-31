@@ -126,7 +126,9 @@ process.
 Host halves log to `tern-daemon.log` (to the window's `tern.log` when the
 window runs its panes without a daemon); window halves log to `tern.log`. A
 file moves to `<name>.1.log` at 16 MiB. The palette's **Open logs and app
-state** writes out buffered lines and opens the log folder.
+state** writes out buffered lines and opens the log folder; in the iOS and
+Android apps, **Share logs…** sends copies of `tern.log` and `tern.1.log`,
+without the addresses of links, to the share sheet.
 
 Tern's own reports about plugins are written at the default filter. Search
 for these messages:

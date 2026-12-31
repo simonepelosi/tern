@@ -258,8 +258,7 @@ impl HeadDom {
 			aria.push_str(&stat);
 		}
 		if !self.spot.value.is_empty() {
-			aria.push_str(" · Spotlight ");
-			aria.push_str(&self.spot.value);
+			aria.push_str(&tr!("fold.spotlight", value = self.spot.value.as_str()));
 		}
 		ui.set_attr(self.label, "aria-label", aria);
 		self.drawn_header = Some(header);

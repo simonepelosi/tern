@@ -2113,6 +2113,10 @@ vi = "{count, plural, other {# bảng kiểu đã thay đổi}} · +{added} −{
 zh-Hans = "{count, plural, other {# 个样式表已更改}} · +{added} −{removed}"
 zh-Hant = "{count, plural, other {# 個樣式表已更改}} · +{added} −{removed}"
 
+[changes.same_text]
+en = "Same text as the original"
+vi = "Cùng văn bản với bản gốc"
+
 [console.all_levels]
 en = "All levels"
 ar = "كل المستويات"

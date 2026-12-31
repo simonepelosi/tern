@@ -465,6 +465,50 @@ fn adopt(doc: &mut Document, holder: NodeId, target: NodeId) {
 	doc.remove(holder);
 }
 
+/// A row's check column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckSlot {
+	/// No column: nothing in the level is checkable, the row has no label to
+	/// align, or its lead stands there.
+	Absent,
+	/// The column without a mark.
+	Empty,
+	/// The column with the check mark.
+	Marked,
+}
+
+/// Mounts a row's leading slots, so every label of a level shares one text
+/// edge: the check's column, then the lead's in a level with `leads`.
+fn lead_slots(
+	doc: &mut Document,
+	node: NodeId,
+	check: CheckSlot,
+	leads: bool,
+	lead: Option<NodeId>,
+) {
+	if check != CheckSlot::Absent {
+		let mark = doc.create(Tag::Span);
+		doc.add_class(mark, "mi-ck");
+		doc.set_attr(mark, "aria-hidden", "true");
+		doc.set_attr(mark, "part", "mark");
+		doc.append(node, mark);
+		if check == CheckSlot::Marked {
+			let glyph = super::Glyphs::of(doc).check;
+			super::decorative_icon(doc, glyph, mark);
+		}
+	}
+	if leads || lead.is_some() {
+		let slot = doc.create(Tag::Span);
+		doc.add_class(slot, "mi-lead");
+		doc.set_attr(slot, "aria-hidden", "true");
+		doc.set_attr(slot, "part", "lead");
+		doc.append(node, slot);
+		if let Some(lead) = lead {
+			adopt(doc, lead, slot);
+		}
+	}
+}
+
 /// Emits `action` from the menu's root, where the caller's edge binding is.
 fn signal(doc: &mut Document, top: &MenuTop, action: PopupAction) {
 	doc.emit(top.root, action);
@@ -483,10 +527,12 @@ fn build(
 		MenuItemSpec::Row(row) | MenuItemSpec::Submenu { row, .. } => row.checked.is_some(),
 		_ => false,
 	});
-	// When any row has a leading visual, every row keeps its column so labels
-	// share one text edge.
+	// When any item has a leading visual, every labeled row keeps its column so
+	// labels share one text edge. Visuals only control rows have stand in the
+	// check's column if there is one: a control never has a check itself.
 	let leads = items.iter().any(|i| match i {
 		MenuItemSpec::Row(row) | MenuItemSpec::Submenu { row, .. } => row.lead.is_some(),
+		MenuItemSpec::Control { row, labeled: true, .. } => !checks && row.lead.is_some(),
 		_ => false,
 	});
 	let mut entries = Vec::new();
@@ -550,16 +596,13 @@ fn build(
 				doc.set_attr(node, "title", reason);
 			}
 			doc.append(root, node);
-			if let Some(lead) = lead {
-				let before = doc.children(node).len();
-				adopt(doc, lead, node);
-				let added: Vec<NodeId> = doc.children(node)[before..].to_vec();
-				for n in added {
-					if !doc.node(n).is_text() {
-						doc.set_attr(n, "aria-hidden", "true");
-					}
-				}
-			}
+			// Unlabeled controls take the whole row: no label to align.
+			let check = if checks && labeled && (leads || lead.is_none()) {
+				CheckSlot::Empty
+			} else {
+				CheckSlot::Absent
+			};
+			lead_slots(doc, node, check, leads && labeled, lead);
 			if let Some(detail) = detail {
 				doc.add_class(node, "rich");
 				super::menu_row_text(doc, node, &label, Some(&detail), &super::MenuTextClasses {
@@ -590,7 +633,6 @@ fn build(
 			rows.push(node);
 			continue;
 		}
-		let item_row = true;
 		let node = doc.create(Tag::Button);
 		doc.add_class(node, "mi");
 		doc.set_attr(node, "part", "row");
@@ -614,36 +656,12 @@ fn build(
 		if let Some(reason) = title.filter(|t| !t.is_empty()) {
 			doc.set_attr(node, "title", reason);
 		}
-		if item_row && checks {
-			let mark = doc.create(Tag::Span);
-			doc.add_class(mark, "mi-ck");
-			doc.set_attr(mark, "aria-hidden", "true");
-			doc.set_attr(mark, "part", "mark");
-			doc.append(node, mark);
-			if matches!(checked, Some(true)) {
-				let glyph = super::Glyphs::of(doc).check;
-				super::decorative_icon(doc, glyph, mark);
-			}
-		}
-		if item_row && (lead.is_some() || leads) {
-			let slot = doc.create(Tag::Span);
-			doc.add_class(slot, "mi-lead");
-			doc.set_attr(slot, "aria-hidden", "true");
-			doc.set_attr(slot, "part", "lead");
-			doc.append(node, slot);
-			if let Some(lead) = lead {
-				adopt(doc, lead, slot);
-			}
-		} else if let Some(lead) = lead {
-			let before = doc.children(node).len();
-			adopt(doc, lead, node);
-			let added: Vec<NodeId> = doc.children(node)[before..].to_vec();
-			for n in added {
-				if !doc.node(n).is_text() {
-					doc.set_attr(n, "aria-hidden", "true");
-				}
-			}
-		}
+		let check = match checked {
+			_ if !checks => CheckSlot::Absent,
+			Some(true) => CheckSlot::Marked,
+			_ => CheckSlot::Empty,
+		};
+		lead_slots(doc, node, check, leads, lead);
 		if let Some(detail) = detail {
 			doc.add_class(node, "rich");
 			super::menu_row_text(doc, node, &label, Some(&detail), &super::MenuTextClasses {

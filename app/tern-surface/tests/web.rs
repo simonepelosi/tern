@@ -6,6 +6,7 @@
 //! follows the page; nothing outlives the node.
 
 use serde_json::{Value, json};
+use stencil_term::{Config, Screen};
 use stencil_ui::{
 	ImageKey, Modifiers, NodeId,
 	gfx::{ImageData, ImageFormat},
@@ -136,6 +137,14 @@ fn opened(pane: &mut Pane) -> Vec<String> {
 			_ => None,
 		})
 		.collect()
+}
+
+/// The host takes the pane's screen anew from a snapshot, as a window does
+/// whose link fell behind or came back, and syncs.
+fn resnapshot(pane: &mut Pane) {
+	let config = Config { surfaces: true, ..Config::default() };
+	pane.screen = Screen::restore(&pane.screen.save(), config).expect("restores");
+	pane.sync();
 }
 
 /// Clicks the page's frame and syncs.
@@ -477,4 +486,86 @@ fn removing_the_node_or_the_view_removes_the_web_view_its_still_and_its_deadline
 		pending.is_none_or(|due| due < now + web::IDLE_MS),
 		"no idle deadline outlives the view: {pending:?}"
 	);
+}
+
+#[test]
+fn a_page_goes_on_when_its_screen_comes_anew_from_a_snapshot() {
+	let mut pane = pane(json!({"url": URL}));
+	report(&mut pane, WebEvent::Progress(1.0));
+	report(&mut pane, WebEvent::Url("https://example.com/docs/next".into()));
+	click(&mut pane);
+	let page = page(&pane);
+	pane.app.ui.take_web_requests(page);
+
+	resnapshot(&mut pane);
+	assert_eq!(self::page(&pane), page, "the same web view");
+	assert_eq!(pane.app.ui.web_slots().count(), 1);
+	assert!(!pane.app.ui.take_web_requests(page).load, "nothing loads again");
+	assert_eq!(shows(&pane).as_deref(), Some("https://example.com/docs/next"));
+	assert!(keyed(&pane) && is(&pane, "focused") && is(&pane, "live"));
+	assert!(layer(&mut pane).rect.is_some(), "it shows in the redrawn node");
+
+	// The redrawn node hears the page, gives up its keyboard and idles.
+	report(&mut pane, WebEvent::Title("Next".into()));
+	assert_eq!(text(&pane, ".sf-web-title"), "Next");
+	assert!(pane.view.blur_web(&mut pane.app.ui));
+	resnapshot(&mut pane);
+	pass(&mut pane, web::IDLE_MS);
+	assert_eq!(shows(&pane), None, "idle after its time");
+	resnapshot(&mut pane);
+	assert_eq!(shows(&pane), None, "a resting page stays resting");
+	click(&mut pane);
+	assert_eq!(shows(&pane).as_deref(), Some("https://example.com/docs/next"));
+}
+
+#[test]
+fn a_snapshot_with_another_address_points_the_page_there_and_one_without_the_node_ends_it() {
+	let mut pane = pane(json!({"url": URL}));
+	let page = page(&pane);
+	pane.frame(json!([["set", "w", {"url": "https://example.org/other"}]]));
+	resnapshot(&mut pane);
+	assert_eq!(self::page(&pane), page);
+	assert_eq!(shows(&pane).as_deref(), Some("https://example.org/other"));
+
+	pane.frame(json!([["del", "w"]]));
+	resnapshot(&mut pane);
+	assert_eq!(pane.app.ui.web_slots().count(), 0);
+	assert!(!pane.app.ui.contains(page), "its element goes with it");
+}
+
+#[test]
+fn a_program_started_anew_starts_its_page_anew() {
+	let mut pane = pane(json!({"url": URL}));
+	let page = page(&pane);
+	pane.screen = self::pane(json!({"url": URL})).screen;
+	pane.sync();
+	assert_ne!(self::page(&pane), page);
+	assert_eq!(pane.app.ui.web_slots().count(), 1);
+}
+
+#[test]
+fn a_page_out_of_the_window_after_a_snapshot_goes_and_comes_back_where_it_was() {
+	let mut pane = Pane::new();
+	let mut blocks = vec![json!({"id": "w", "k": "web", "p": {"url": URL}})];
+	blocks.extend(
+		(0..200).map(
+			|i| json!({"id": format!("line{i}"), "k": "text", "p": {"text": format!("line {i}")}}),
+		),
+	);
+	pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": blocks}]]));
+	pane.sync_range(0.0, 300.0);
+	report(&mut pane, WebEvent::Url("https://example.com/docs/next".into()));
+	let height = pane.view.height(&mut pane.app.ui);
+
+	let config = Config { surfaces: true, ..Config::default() };
+	pane.screen = Screen::restore(&pane.screen.save(), config).expect("restores");
+	for _ in 0..3 {
+		pane.sync_range(height - 100.0, height);
+	}
+	assert!(pane.el("w").is_none(), "out of main's window");
+	assert_eq!(pane.app.ui.web_slots().count(), 0, "no web view waits for good");
+	for _ in 0..3 {
+		pane.sync_range(0.0, 300.0);
+	}
+	assert_eq!(shows(&pane).as_deref(), Some("https://example.com/docs/next"));
 }

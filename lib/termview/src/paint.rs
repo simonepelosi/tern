@@ -32,7 +32,8 @@ use std::{borrow::Cow, cell::OnceCell, ops::Range};
 use stencil_kit::caret::CaretShape;
 use stencil_math::Vec2;
 use stencil_term::{
-	Attrs, Color, ExtraCursorColor, Multicell, PLACEHOLDER_CHAR, Palette, Run, Underline,
+	Attrs, Color, CursorColors, ExtraCursorColor, Multicell, PLACEHOLDER_CHAR, Palette, Run,
+	Underline,
 };
 use stencil_ui::{
 	ComputedStyle, NodeId, PaintCx, Painted,
@@ -50,7 +51,8 @@ use crate::{
 	contrast::selection_tint,
 	images::{Layer, Picture},
 	look::{
-		Back, Inks, Look, Tone, cell_starts, cell_text, char_cols, in_word, joins, look, run_at,
+		Back, Inks, Look, Tone, cell_starts, cell_text, cell_tones, char_cols, cursor_tones, in_word,
+		joins, look, run_at,
 	},
 	powerline,
 	shape::{self, Plates},
@@ -129,6 +131,8 @@ pub struct Frame {
 	/// Their colors: `[0]` the text under one, `[1]` the cursor; the
 	/// cursor's own where the program set none.
 	pub extra_colors:  [ExtraCursorColor; 2],
+	/// The colors the program gave the cursor.
+	pub cursor_colors: CursorColors,
 }
 
 /// The computed inputs a grid's cell measurements and shaping can read.
@@ -903,6 +907,7 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 		gaps,
 		extra_cursors,
 		extra_colors,
+		cursor_colors,
 		..
 	} = frame;
 	let origin = Vec2::new(ox, oy);
@@ -1249,8 +1254,11 @@ fn paint(frame: &mut Frame, cx: &mut PaintCx<'_>, window_y: f32) {
 				ExtraCursorColor::Rgb(rgb) => Rgba::from(rgb),
 				ExtraCursorColor::Indexed(i) => inks.tone(Tone::of(Color::Indexed(i), true, palette)),
 			};
-			let fill = resolve(extra_colors[1], inks.cursor, cell_fg);
-			let ink = resolve(extra_colors[0], inks.cursor_ink, cell_bg);
+			let [fill, ink] =
+				cursor_tones(*cursor_colors, || cell_tones(runs, col, palette, bold_bright));
+			let own = |tone: Option<Tone>, theme| tone.map_or(theme, |tone| inks.tone(tone));
+			let fill = resolve(extra_colors[1], own(fill, inks.cursor), cell_fg);
+			let ink = resolve(extra_colors[0], own(ink, inks.cursor_ink), cell_bg);
 			let x0 = ox + f32::from(col) * m.w;
 			let (y0, y1) = (snap(top), snap(top + m.h));
 			let cell = gfx::Rect::new(snap(x0), y0, snap(x0 + m.w) - snap(x0), y1 - y0);

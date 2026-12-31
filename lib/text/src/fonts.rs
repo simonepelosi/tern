@@ -43,7 +43,7 @@ use crate::{
 pub type FaceId = u32;
 
 /// Weight axis tag.
-const WGHT: Tag = Tag::new(b"wght");
+pub const WGHT: Tag = Tag::new(b"wght");
 /// Width axis tag.
 const WDTH: Tag = Tag::new(b"wdth");
 /// Optical size axis tag.
@@ -549,6 +549,20 @@ impl Face {
 			printable_ascii: None,
 			cmap: HashMap::default(),
 		})
+	}
+
+	/// The `wght` axis position text of CSS `weight` draws at; `None` for a
+	/// face without that axis.
+	pub fn wght_at(&self, weight: f32) -> Option<f32> {
+		let (lo, hi) = self.wght?;
+		let position = if self.apple_ui {
+			apple_wght(weight)
+		} else if let Some((lo, hi)) = normalize_axis_bounds(self.weight.0, self.weight.1) {
+			weight.clamp(lo, hi)
+		} else {
+			weight
+		};
+		Some(position.clamp(lo, hi))
 	}
 
 	/// Glyph for `ch`, 0 when the face lacks it.
@@ -1143,11 +1157,12 @@ pub struct FontSystem {
 	chains_generation:        u64,
 	/// Explicitly registered family faces in registration order.
 	registered_faces:         Vec<FaceId>,
-	/// Registered fallback by (base character, primary face,
-	/// presentation).
-	registered_fallbacks:     HashMap<(char, FaceId, Presentation), Option<FaceId>>,
-	/// Cascade fallback: (codepoint, primary face, presentation) → face.
-	fallbacks:                HashMap<(u32, FaceId, Presentation), Option<FaceId>>,
+	/// Registered fallback by (base character, primary face, presentation,
+	/// weight).
+	registered_fallbacks:     HashMap<(char, FaceId, Presentation, u16), Option<FaceId>>,
+	/// Cascade fallback: (codepoint, primary face, presentation, weight) →
+	/// face.
+	fallbacks:                HashMap<(u32, FaceId, Presentation, u16), Option<FaceId>>,
 	/// The [`Self::fallback_revision`] `fallbacks` was last populated at.
 	fallback_rev:             u64,
 	/// Registrations that changed what the cascade answers, and device
@@ -1691,7 +1706,7 @@ impl FontSystem {
 			} else {
 				let mut chain = Vec::new();
 				self.resolve_chain(style, &mut chain);
-				backend::drawable_fallback(self, chain[0].face, ch)?
+				backend::drawable_fallback(self, chain[0].face, ch, whole_weight(chain[0].weight))?
 			}
 		};
 		Some((id, &self.faces[id as usize]))
@@ -2105,8 +2120,8 @@ impl FontSystem {
 	/// character, or the backend's cascade from the primary face for that
 	/// presentation, when it suits the cluster better than the chain (a VS16
 	/// heart takes the emoji font over a text font in the chain); else the
-	/// best chain face; else the primary face (`.notdef`). A cascade face
-	/// draws at the primary face's weight.
+	/// best chain face; else the primary face (`.notdef`). A cascade face is
+	/// picked for, and draws at, the weight the primary face draws at.
 	pub(crate) fn face_for_cluster(
 		&mut self,
 		chain: &[Resolved],
@@ -2155,6 +2170,7 @@ impl FontSystem {
 		registered_fallback: bool,
 	) -> Resolved {
 		let primary = chain[0];
+		let weight = whole_weight(primary.weight);
 		let mut best: Option<(Resolved, u8)> = None;
 		for &found in chain {
 			let Some(score) = self.suitability(found.face, cluster, presentation, strict) else {
@@ -2177,13 +2193,13 @@ impl FontSystem {
 		}
 		if registered_fallback
 			&& !private_use(ch)
-			&& let Some(face) = self.registered_fallback(primary.face, ch, presentation)
+			&& let Some(face) = self.registered_fallback(primary.face, ch, presentation, weight)
 			&& self.suitability(face, cluster, presentation, strict) > best.map(|(_, score)| score)
 		{
 			let synthetic = slants && !self.faces[face as usize].italic;
 			return Resolved { face, synthetic, weight: primary.weight };
 		}
-		if let Some(face) = self.fallback(primary.face, ch, presentation)
+		if let Some(face) = self.fallback(primary.face, ch, presentation, weight)
 			&& self.suitability(face, cluster, presentation, strict) > best.map(|(_, score)| score)
 		{
 			let synthetic = slants && !self.faces[face as usize].italic;
@@ -2197,13 +2213,14 @@ impl FontSystem {
 		primary: FaceId,
 		ch: char,
 		presentation: Presentation,
+		weight: u16,
 	) -> Option<FaceId> {
-		let key = (ch, primary, presentation);
+		let key = (ch, primary, presentation, weight);
 		if let Some(found) = self.registered_fallbacks.get(&key) {
 			return *found;
 		}
 		let base = &self.faces[primary as usize];
-		let (width, italic, weight) = (base.width, base.italic, base.weight.0);
+		let (width, italic, weight) = (base.width, base.italic, f32::from(weight));
 		let color = presentation == Presentation::Emoji;
 		let mut best = None;
 		for &id in &self.registered_faces {
@@ -2260,24 +2277,31 @@ impl FontSystem {
 		Some(u8::from(matches) * 2 + u8::from(covers))
 	}
 
-	/// Fallback face for `ch` in `presentation` after `primary`, cached: the
-	/// private-use fallback for a private-use character it maps, else the
-	/// backend's cascade.
-	fn fallback(&mut self, primary: FaceId, ch: char, presentation: Presentation) -> Option<FaceId> {
+	/// Fallback face for `ch` in `presentation` after `primary` in text of
+	/// CSS `weight`, cached: the private-use fallback for a private-use
+	/// character it maps, else the backend's cascade. The primary face alone
+	/// does not tell the weight: a variable one draws them all.
+	fn fallback(
+		&mut self,
+		primary: FaceId,
+		ch: char,
+		presentation: Presentation,
+		weight: u16,
+	) -> Option<FaceId> {
 		let rev = self.fallback_revision();
 		if self.fallback_rev != rev {
 			self.fallbacks.clear();
 			self.fallback_rev = rev;
 		}
-		let key = (ch as u32, primary, presentation);
+		let key = (ch as u32, primary, presentation, weight);
 		if let Some(found) = self.fallbacks.get(&key) {
 			return *found;
 		}
 		let found = self
 			.symbols_for(ch)
-			.or_else(|| backend::fallback(self, primary, ch, presentation));
+			.or_else(|| backend::fallback(self, primary, ch, presentation, weight));
 		#[cfg(portable)]
-		if found.is_none() && !self.installed.waits_for(ch, presentation) {
+		if found.is_none() && !self.installed.waits_for(ch, presentation, weight) {
 			self.tell_missing(ch, presentation);
 		}
 		self.fallbacks.insert(key, found);
@@ -2508,7 +2532,7 @@ impl FontSystem {
 		} else {
 			width
 		};
-		let key = (weight.round().clamp(0.0, 1000.0) as u16, italic, width.to_bits());
+		let key = (whole_weight(weight), italic, width.to_bits());
 		let installed = backend::installed_generation();
 		if let Some(&(found, at)) = self.system.get(name).and_then(|entries| entries.get(&key))
 			&& at == installed
@@ -2533,16 +2557,7 @@ impl FontSystem {
 	pub(crate) fn instance(&mut self, matched: Resolved, style: &TextStyle) -> u32 {
 		let Resolved { face, weight, synthetic } = matched;
 		let f = &self.faces[face as usize];
-		let wght = f.wght.map(|(lo, hi)| {
-			let w = if f.apple_ui {
-				apple_wght(weight)
-			} else if let Some((w_lo, w_hi)) = normalize_axis_bounds(f.weight.0, f.weight.1) {
-				weight.clamp(w_lo, w_hi)
-			} else {
-				weight
-			};
-			w.clamp(lo, hi)
-		});
+		let wght = f.wght_at(weight);
 		let wdth = f.wdth.map(|(lo, hi)| style.width.clamp(lo, hi));
 		// Even when disabled, pin the default so a platform scaler cannot
 		// infer optical size from the requested raster size.
@@ -2662,6 +2677,11 @@ impl FontSystem {
 				(self.sized.len() - 1) as u32
 			})
 	}
+}
+
+/// CSS `weight` as face lookups are cached by.
+const fn whole_weight(weight: f32) -> u16 {
+	weight.round().clamp(0.0, 1000.0) as u16
 }
 
 /// Lowercase family name without surrounding quotes/whitespace.

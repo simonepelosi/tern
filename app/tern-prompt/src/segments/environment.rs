@@ -649,8 +649,9 @@ fn running_tags(data: &str) -> Option<String> {
 	} else if let Some(tags) = rest[run..].trim_start_matches(' ').strip_prefix('#') {
 		tags
 	} else {
-		// zsh backtracks into the start for a `#` in it.
-		let hash = rest[1..run].rfind('#')? + 1;
+		// zsh backtracks into the start, leaving at least one character before
+		// `#`.
+		let hash = rest[..run].rfind('#').filter(|&at| at > 0)?;
 		&rest[hash + 1..]
 	};
 	Some(tags.trim_matches(' ').to_owned())
@@ -1117,6 +1118,13 @@ mod tests {
 			None
 		);
 		assert_eq!(running_tags(""), None);
+	}
+
+	#[test]
+	fn timewarrior_backtracks_past_whole_characters() {
+		assert_eq!(running_tags("inc é x"), None);
+		assert_eq!(running_tags("inc #tag x"), None, "an interval needs a start");
+		assert_eq!(running_tags("inc é#réunion x").as_deref(), Some("réunion x"));
 	}
 
 	#[test]

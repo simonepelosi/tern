@@ -2,8 +2,8 @@
    the machine's meters and the table's controls in one
    bar, the column headers, the virtual table (kit .tree-row rows, only the
    window in view mounted) and the selection's details at the foot. Columns
-   keep fixed widths shared by the headers and the cells, so they line up from
-   the right edge; narrow panes drop columns by container query. The phone
+   keep widths shared by the headers and the cells, so they line up from the
+   right edge; narrow panes drop columns by container query. The phone
    shell adds its chrome under `.tn-procs.ph` (the end of this sheet). The
    block follows the font size (view/zoom.rs). */
 @layer defaults;
@@ -255,6 +255,11 @@
 		color: var(--t3);
 		white-space: nowrap;
 		transition: color 0.15s var(--ease);
+		.bl {
+			min-width: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
 		.ico {
 			width: 10px;
 			height: 10px;
@@ -313,11 +318,30 @@
 			box-shadow: none;
 		}
 	}
-	/* the indent is the chevron's margin (`--depth` levels, per row), not kit's `--d` padding; the hover plate and the
-   selection (the tint and bar on .on::before) are the kit row's */
+	/* the labels as the sorted column draws them, never seen: mod.rs `watch_labels` measures each into `--pr-w-*` */
+	.pr-probe {
+		position: absolute;
+		left: 0;
+		top: 0;
+		display: flex;
+		align-items: flex-start;
+		visibility: hidden;
+		white-space: nowrap;
+		font-size: 11.5px;
+		font-weight: 500;
+		pointer-events: none;
+		user-select: none;
+		-webkit-user-select: none;
+	}
+	.pr-w {
+		flex: none;
+	}
+	/* the indent is the chevron's margin (`--depth` levels, per row), not kit's `--d` padding: at 0 that padding and the
+   plate's inset add up to the headers' 10px. The hover plate and the selection (the tint and bar on .on::before) are
+   the kit row's */
 	.pr-row {
+		--d: 0;
 		gap: 7px;
-		padding: 0 10px;
 		cursor: default;
 		background-position: 17px 0;
 		background-size: calc(var(--depth, 0) * 14px) 100%;
@@ -381,7 +405,7 @@
 		}
 	}
 
-	/* cells (and their headers): fixed widths, numbers right-aligned, tabular */
+	/* cells (and their headers): numbers right-aligned, tabular */
 	.pr-c {
 		position: relative;
 		flex: none;
@@ -402,33 +426,47 @@
 			color: var(--t3);
 		}
 	}
+	/* a column fits its values (--min) and its header's label (--w, as
+   measured) beside the sort chevron and gap (13px), up to a share of the row
+   that leaves the names room */
+	.pr-c,
+	.pr-h:not(.name) {
+		width: max(var(--min), min(var(--w, 0px) + 13px, 12%));
+	}
 	.pr-c.pid,
 	.pr-h.pid {
-		width: 60px;
+		--min: 60px;
+		--w: var(--pr-w-pid);
 	}
 	.pr-c.user,
 	.pr-h.user {
-		width: 80px;
+		--min: 80px;
+		--w: var(--pr-w-user);
 	}
 	.pr-c.cpu,
 	.pr-h.cpu {
-		width: 62px;
+		--min: 62px;
+		--w: var(--pr-w-cpu);
 	}
 	.pr-c.memory,
 	.pr-h.memory {
-		width: 72px;
+		--min: 72px;
+		--w: var(--pr-w-memory);
 	}
 	.pr-c.gpu,
 	.pr-h.gpu {
-		width: 56px;
+		--min: 56px;
+		--w: var(--pr-w-gpu);
 	}
 	.pr-c.threads,
 	.pr-h.threads {
-		width: 56px;
+		--min: 56px;
+		--w: var(--pr-w-threads);
 	}
 	.pr-c.disk,
 	.pr-h.disk {
-		width: 80px;
+		--min: 80px;
+		--w: var(--pr-w-disk);
 	}
 	/* CPU and memory carry a bar of their share behind the number */
 	.pr-c {

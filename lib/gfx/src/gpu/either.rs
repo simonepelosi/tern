@@ -154,6 +154,16 @@ pub struct EitherDevice<A, B> {
 	faults: Arc<Faults>,
 }
 
+#[cfg(windows)]
+impl<A, B> EitherDevice<A, B> {
+	pub(in crate::gpu) fn a(&self) -> Option<&A> {
+		match &self.raw {
+			Either::A(device) => Some(device),
+			Either::B(_) => None,
+		}
+	}
+}
+
 /// A command recorder of either backend, skipping passes or draws handed a
 /// resource from the other backend.
 #[derive(Debug)]

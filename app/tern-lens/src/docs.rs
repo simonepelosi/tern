@@ -709,9 +709,11 @@ fn usage(t: &str) -> Option<&str> {
 	word.eq_ignore_ascii_case("usage").then(|| rest.trim())
 }
 
-/// A help section heading: unindented, short, ending with `:` (`Options:`,
-/// `Commands:`, `Exit status:`).
+/// A short, unindented help heading. Some CLIs omit the colon on command lists.
 fn help_heading(t: &str) -> bool {
+	if t.eq_ignore_ascii_case("COMMANDS") || t.eq_ignore_ascii_case("SUBCOMMANDS") {
+		return true;
+	}
 	t.ends_with(':')
 		&& t.len() <= 40
 		&& t.starts_with(|c: char| c.is_alphabetic())
@@ -1608,6 +1610,34 @@ mod tests {
 				.iter()
 				.any(|r| r[0] == "patch <pkg>" && r[1] == "Prepare a package for patching")
 		);
+	}
+
+	#[test]
+	fn help_commands_without_a_colon() {
+		let ansi = concat!(
+			"FLAGS\n",
+			"  --auto      Auto-approve permissions\n",
+			"  --continue  Continue the last session\n\n",
+			"SUBCOMMANDS\n",
+			"  upgrade, update    Upgrade OpenCode\n",
+			"  session            Manage sessions\n",
+		);
+		let node = run("docs.help", help, ansi).expect("help view");
+		let index = heads(&node)
+			.iter()
+			.position(|head| *head == "SUBCOMMANDS")
+			.unwrap();
+		let section = find(&node, "section")[index];
+		let expected = [["upgrade, update", "Upgrade OpenCode"], ["session", "Manage sessions"]];
+		assert_eq!(rows(find(section, "table")[0]), expected);
+	}
+
+	#[test]
+	fn help_with_only_commands() {
+		let ansi = "commands\n  init  Create a project\n  run   Run a project\n";
+		let node = run("docs.help", help, ansi).expect("help view");
+		let expected = [["init", "Create a project"], ["run", "Run a project"]];
+		assert_eq!(rows(find(&node, "table")[0]), expected);
 	}
 
 	#[test]

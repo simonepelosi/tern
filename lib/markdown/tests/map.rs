@@ -30,6 +30,8 @@ const CORPUS: &[&str] = &[
 	"Setext\n===\n\nTwo\nlines\n---\n\n* [ ] task\n* [x] done\n  - nested\n\n1. one\n\n2. two\n",
 	"> [!NOTE]\n> Callout *body*\n\n```mermaid\ngraph TD\nA-->B\n```\n\n    indented\n\n    more\n",
 	":::warning Breaking *change*\nFirst.\n\n```sh\n:::\n```\n\nSecond.\n:::\n\nafter\n",
+	":::::tabs\n::::columns\nlead\n\n:::column Inner\nbody\n:::\n::::\n\n:::tab \
+	 **Outer**\n:::\n:::::",
 	"::::tabs\n:::tab One\n# a\n\nbody\n:::\n:::tab Two\n\n- x\n\n  \
 	 y\n::::\n\n:::column\nl\n:::\n\n:::column Right\nr\n:::\n",
 	"> [!tip] Obsidian *title*\n> body\n\n:::details\nfolded\n\n:::insight\nnested\n:::\n\nPill \
@@ -507,6 +509,19 @@ fn copy<'s>(src: &'s str, from: &str, to: &str) -> &'s str {
 	let offset = |at: usize| u32::try_from(at).expect("short source");
 	let range = map.copied(src, offset(a)..offset(b));
 	&src[range.start as usize..range.end as usize]
+}
+
+#[test]
+fn text_before_the_first_pane_keeps_its_copy_and_caret_positions() {
+	for pane in ["tab", "column", "card"] {
+		let src = format!("# Skip\n\n:::{pane}s\n开头\n\n:::{pane} Title\nbody\n:::\n:::");
+		let opts = Options { skip_title: true, ..Options::default() };
+		let (doc, map) = parse_mapped(&src, &opts, &Definitions::default());
+		check(&src, &doc, &map).expect("map follows drawing order");
+		assert_eq!(copy(&src, "开头", "开头"), "开头");
+		let at = u32::try_from(src.find('头').expect("lead")).expect("short source");
+		assert_eq!(map.locate(&src, at).map(|pos| map.offset(pos)), Some(at));
+	}
 }
 
 #[test]

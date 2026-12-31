@@ -76,6 +76,22 @@ enum Motion {
 	Pop,
 }
 
+/// A block's [`crumbs`] and [`pop`].
+pub type Levels = (fn(&Tern, u64) -> Vec<Crumb>, fn(&mut Tern, u64, usize));
+
+/// How a block without levels of its own goes back: as a file's page, to
+/// the pane it was opened over (an HTML file's browser block, a notebook).
+const COVERING: Levels = (super::file::phone_crumbs, super::file::phone_pop);
+
+/// The [`super::block::Factory::phone`] of pane `pane`'s block, else
+/// [`COVERING`].
+fn levels_of(app: &Tern, pane: u64) -> Levels {
+	app.session
+		.pane(pane)
+		.and_then(|p| super::block::factory(&app.session, p)?.phone)
+		.unwrap_or(COVERING)
+}
+
 /// The levels above where pane `pane` is, root first; empty at its root.
 pub fn crumbs(app: &Tern, pane: u64) -> Vec<Crumb> {
 	match app.session.pane(pane).map(|p| &p.body) {
@@ -85,11 +101,7 @@ pub fn crumbs(app: &Tern, pane: u64) -> Vec<Crumb> {
 		Some(Body::Sqlite(_)) => super::sqlite::phone::phone_crumbs(app, pane),
 		Some(Body::Profile(_)) => super::profiler::phone_crumbs(app, pane),
 		Some(Body::File(_)) => super::file::phone_crumbs(app, pane),
-		_ => app
-			.session
-			.pane(pane)
-			.and_then(|p| super::block::factory(&app.session, p)?.phone)
-			.map_or_else(Vec::new, |(crumbs, _)| crumbs(app, pane)),
+		_ => levels_of(app, pane).0(app, pane),
 	}
 }
 
@@ -105,16 +117,7 @@ pub fn pop(app: &mut Tern, pane: u64, levels: usize) {
 		Some(Body::Sqlite(_)) => super::sqlite::phone::phone_pop,
 		Some(Body::Profile(_)) => super::profiler::phone_pop,
 		Some(Body::File(_)) => super::file::phone_pop,
-		_ => {
-			let Some((_, pop)) = app
-				.session
-				.pane(pane)
-				.and_then(|p| super::block::factory(&app.session, p)?.phone)
-			else {
-				return;
-			};
-			pop
-		},
+		_ => levels_of(app, pane).1,
 	};
 	pop(app, pane, levels);
 }

@@ -361,7 +361,8 @@ pub(crate) fn tick(ui: &mut UiDocument, dt: &mut FrontState, now: f64) -> bool {
 	let Some(file) = p.active.and_then(|i| p.files.get_mut(i)) else {
 		return false;
 	};
-	let busy = file.code.tick(ui, now, true);
+	let window = ui.window_focused();
+	let busy = file.code.tick(ui, now, window);
 	if file
 		.code
 		.with_view(ui, |_, view| view.laid_out())

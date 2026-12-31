@@ -223,11 +223,7 @@ fn parse_type3(dict: &Dict, color_space: &ColorSpace, xref: &XRef) -> Result<Sha
 fn parse_shading_function(obj: &Object, xref: &XRef) -> Result<PdfFunction> {
 	let resolved = xref.resolve(obj)?;
 	if let Object::Array(arr) = resolved.as_ref() {
-		let mut funcs = Vec::with_capacity(arr.len());
-		for item in arr {
-			funcs.push(PdfFunction::parse(item, xref)?);
-		}
-		PdfFunction::from_array(funcs)
+		PdfFunction::parse_array(arr, xref)
 	} else {
 		PdfFunction::parse(obj, xref)
 	}

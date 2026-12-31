@@ -62,6 +62,9 @@ struct Mirror {
 	/// Its pane sleeps ([`wire::Reply::Hibernated`]) and no live screen came
 	/// since: syncing it again waits until the window shows it.
 	asleep:  bool,
+	/// Image blobs its screen asked for that have not come, each with the
+	/// connection asked ([`Pull::generation`]).
+	blobs:   Vec<(u64, String)>,
 }
 
 impl Mirror {
@@ -77,6 +80,7 @@ impl Mirror {
 			held:    false,
 			outline: false,
 			asleep:  false,
+			blobs:   Vec::new(),
 		}
 	}
 }
@@ -231,9 +235,10 @@ impl Pull {
 		self.drop_page(pane);
 		let outline = !self.needs_whole(pane);
 		let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
-		// A live screen: the pane is awake again.
+		// A live screen: the pane is awake again, and asks for its images.
 		mirror.asleep = false;
 		mirror.outline = outline;
+		mirror.blobs.clear();
 		outline
 	}
 
@@ -262,8 +267,40 @@ impl Pull {
 	pub(super) fn outlined(&mut self, pane: u64, out: &mut Vec<Request>) {
 		if let Some(mirror) = self.mirrors.get_mut(&pane) {
 			mirror.outline = true;
+			mirror.blobs.clear();
 			self.drop_page(pane);
 			self.pump(out);
+		}
+	}
+
+	/// Pane `pane`'s screen lacks image blobs `ids`.
+	pub(super) fn want_blobs(&mut self, pane: u64, ids: Vec<String>, out: &mut Vec<Request>) {
+		if let Some(mirror) = self.mirrors.get_mut(&pane) {
+			let asked = ids.iter().map(|id| (self.generation, id.clone()));
+			mirror.blobs.extend(asked);
+		}
+		out.push(Request::Blobs { pane, ids });
+	}
+
+	/// Image blob `id` came for pane `pane`.
+	pub(super) fn blob(&mut self, pane: u64, id: &str) {
+		if let Some(mirror) = self.mirrors.get_mut(&pane) {
+			mirror.blobs.retain(|(_, wanted)| wanted != id);
+		}
+	}
+
+	/// Pane `pane` keeps the screen it had: image blobs that one asked an
+	/// earlier connection for, and never got, are asked of this one.
+	pub(super) fn kept(&mut self, pane: u64, out: &mut Vec<Request>) {
+		let Some(mirror) = self.mirrors.get_mut(&pane) else {
+			return;
+		};
+		let lost = mirror
+			.blobs
+			.extract_if(.., |(asked, _)| *asked != self.generation);
+		let ids: Vec<String> = lost.map(|(_, id)| id).collect();
+		if !ids.is_empty() {
+			self.want_blobs(pane, ids, out);
 		}
 	}
 
@@ -285,10 +322,11 @@ impl Pull {
 			self.panes.push(pane);
 		}
 		// Neither the cursor nor outstanding scrollback pages from the
-		// retired live terminal can be used with a frozen screen.
-		self
-			.mirrors
-			.insert(pane, Mirror { phase: Phase::Synced, asleep: true, ..Mirror::due() });
+		// retired live terminal can be used with a frozen screen. The window
+		// may keep the one it has, and what that asked for ([`Self::kept`]).
+		let mirror = self.mirrors.entry(pane).or_insert_with(Mirror::due);
+		let blobs = std::mem::take(&mut mirror.blobs);
+		*mirror = Mirror { phase: Phase::Synced, asleep: true, blobs, ..Mirror::due() };
 		if self.page.take_if(|(of, _)| *of == pane).is_some() {
 			// No history reply is due to release the one shared page slot.
 			self.pump(out);
@@ -323,14 +361,25 @@ impl Pull {
 		self.pump(out);
 	}
 
+	/// A new sleeping screen asks for its own images. The daemon never
+	/// answers requests for blobs it no longer has.
+	pub(super) fn replace_cold_screen(&mut self, pane: u64) {
+		if let Some(mirror) = self.mirrors.get_mut(&pane)
+			&& mirror.asleep
+		{
+			mirror.blobs.clear();
+		}
+	}
+
 	/// The window dropped sleeping pane `pane`'s mirror: it is synced afresh
 	/// (no output to resume from) once the window shows the pane again.
 	pub(super) fn evict_hibernated(&mut self, pane: u64) {
-		let Some(mirror) = self.mirrors.get_mut(&pane) else {
+		let Some(mirror) = self.mirrors.get_mut(&pane).filter(|m| m.asleep) else {
 			return;
 		};
-		// Leave a newer live mirror or a sync already in flight alone.
-		if mirror.asleep && mirror.phase == Phase::Synced {
+		mirror.blobs.clear();
+		// Leave a sync already in flight alone.
+		if mirror.phase == Phase::Synced {
 			mirror.phase = Phase::Due;
 		}
 	}
@@ -380,6 +429,7 @@ impl Pull {
 			if replayed {
 				let prev_numbering = mirror.cursor.map_or(0, |c| c.numbering);
 				mirror.cursor = Some(SyncCursor::new(epoch, seq, prev_numbering));
+				self.kept(pane, out);
 			} else {
 				// A fresh screen: its scrollback starts over, and a page in
 				// flight is not coming (the daemon renumbered the scrollback

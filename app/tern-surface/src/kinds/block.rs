@@ -349,6 +349,7 @@ fn chrome(ui: &mut UiDocument, m: &mut Mounted, p: Props<'_>) {
 		.map_or_else(|| format!("lens.{lens}"), str::to_owned);
 	let icon = icons::for_role(&role);
 	ui.set_attr(el, "data-role", role);
+	ui.patch_attr(el, "data-cwd", p.str("cwd"));
 	let running = p.str("state") == Some("running");
 	ui.set_attr(el, "data-state", if running { "running" } else { "done" });
 	let exit = p

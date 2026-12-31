@@ -4,11 +4,13 @@
 use super::*;
 
 impl Grid {
-	/// Sets the field's `spellcheck`: on at a surface field's caret while
-	/// [`Options::autocorrect`] is, off where the cells take commands.
-	pub(super) fn spellcheck(&self, ui: &mut Document) {
+	/// Sets how the field takes text. Its `spellcheck`: on at a surface field's
+	/// caret while [`Options::autocorrect`] is, off where the cells take
+	/// commands, which is also where held keys repeat.
+	pub(super) fn sync_text_traits(&self, ui: &mut Document) {
 		let on = self.at_surface_field() && self.options.autocorrect;
 		ui.set_attr(self.typing.input, "spellcheck", if on { "true" } else { "false" });
+		ui.set_key_repeat(self.typing.input, !self.at_surface_field());
 	}
 
 	/// The IME composition under way in the field (`None`: none). At a
@@ -104,7 +106,7 @@ impl Grid {
 			self.set_composer_classes(ui, next.vim);
 		}
 		if (old.composer.is_some() || old.field.is_some()) != self.at_surface_field() {
-			self.spellcheck(ui);
+			self.sync_text_traits(ui);
 		}
 		if old.at != next.at {
 			// Only crossing between the cells and a surface moves the
@@ -242,6 +244,11 @@ impl Grid {
 			.with(P::Height, at.h);
 		if let Some(size) = self.cursor.font {
 			style = style.with(P::FontSize, size);
+		}
+		for (name, tone) in look::CURSOR_VARS.into_iter().zip(self.cursor.tones) {
+			if let Some(tone) = tone {
+				style = style.with_var(name, &tone.css());
+			}
 		}
 		ui.set_style(self.cursor.el, style);
 	}

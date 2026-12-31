@@ -339,8 +339,33 @@ impl CodeView {
 	}
 
 	/// Whether ghost text is currently visible.
-	pub const fn has_ghost(&self) -> bool {
-		self.ghost.active.is_some()
+	pub fn has_ghost(&self) -> bool {
+		self.ghost_attached()
+	}
+
+	/// Whether the active ghost text still belongs to a single empty caret at
+	/// its anchor.
+	pub(crate) fn ghost_attached(&self) -> bool {
+		let Some(ghost) = self.ghost.active.as_ref() else {
+			return false;
+		};
+		self.sels.len() == 1
+			&& self.sels.primary().is_empty()
+			&& self.sels.primary().head == ghost.anchor
+	}
+
+	/// Drops ghost text whose caret moved away without going through
+	/// [`Self::set_selections`] (direct jumps, diagnostic navigation, Select
+	/// All).
+	pub(crate) fn drop_ghost_if_detached(&mut self) {
+		if self.ghost.active.is_some() && !self.ghost_attached() {
+			self.drop_ghost_quiet();
+		}
+	}
+
+	/// Whether an IME composition (preedit) is active.
+	pub const fn has_preedit(&self) -> bool {
+		self.input.preedit.is_some()
 	}
 
 	/// Dismisses active ghost text; returns `true` when there was one.
@@ -391,6 +416,10 @@ impl CodeView {
 		if doc.read_only() {
 			return None;
 		}
+		if !self.ghost_attached() {
+			self.drop_ghost_if_detached();
+			return None;
+		}
 		let ghost = self.ghost.active.take()?;
 		let text = apply_eol(ghost.text(), eol_str(doc.meta.stored.newline));
 		let anchor = ghost.anchor.min(doc.text.len());
@@ -415,6 +444,10 @@ impl CodeView {
 	) -> Option<Transaction> {
 		self.catch_up(doc);
 		if doc.read_only() {
+			return None;
+		}
+		if !self.ghost_attached() {
+			self.drop_ghost_if_detached();
 			return None;
 		}
 		let ghost = self.ghost.active.as_ref()?;
@@ -457,7 +490,7 @@ impl CodeView {
 		doc: &Document,
 		line: usize,
 	) -> Option<(usize, &str)> {
-		if self.input.preedit.is_some() || self.inline_ai.is_some() {
+		if self.input.preedit.is_some() || self.inline_ai.is_some() || !self.ghost_attached() {
 			return None;
 		}
 		let ghost = self.ghost.active.as_ref()?;
@@ -474,7 +507,7 @@ impl CodeView {
 	/// Phantom continuation rows for the active ghost text:
 	/// `(line_after_anchor, continuation_line_count)`.
 	pub(crate) fn ghost_phantom_rows(&self) -> Option<(usize, u32)> {
-		if self.input.preedit.is_some() || self.inline_ai.is_some() {
+		if self.input.preedit.is_some() || self.inline_ai.is_some() || !self.ghost_attached() {
 			return None;
 		}
 		let ghost = self.ghost.active.as_ref()?;

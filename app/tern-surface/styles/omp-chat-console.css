@@ -1679,13 +1679,20 @@
 	}
 	/* the line keeps its place under a bud (omp-composer.css wraps it round the bud), the bud's
 	   room over the box in its margin */
-	html:not(.tn-phone)
-		:scope:not(.sf-compact)
+	:scope:not(.sf-compact)
 		.sf-col[data-role^='omp.editor']:has(
 			> [data-role='omp.composer.line'] > [data-role='omp.composer.mode']
 		)
 		> .sf-meter[data-role='omp.composer.context'] {
 		margin-top: calc(var(--bud-h) - 11.5px);
+	}
+	/* Settings › Context line off: the box keeps the bud's room itself */
+	html.tn-no-context :scope:not(.sf-compact)
+		.sf-col[data-role^='omp.editor']:has(
+			> [data-role='omp.composer.line'] > [data-role='omp.composer.mode']
+		)
+		> [data-role='omp.composer.line'] {
+		margin-top: var(--bud-h);
 	}
 	:scope:not(.sf-compact)
 		.sf-col[data-role='omp.editor.btw']:has(
@@ -3771,6 +3778,7 @@
 		}
 		/* the options: the console's rows, ❯ in the gutter where the head's text starts */
 		> .sf-list[data-role='omp.hook-select.options'] {
+			min-height: calc(1.4em + 4px);
 			padding: 4px 0;
 			.sf-item {
 				min-height: 0;

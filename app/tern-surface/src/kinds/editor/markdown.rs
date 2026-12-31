@@ -358,7 +358,7 @@ impl Preview {
 				for line in text[start..at.end].split('\n') {
 					let end = start + line.len();
 					let under = start + col;
-					if under < prefix_end(map, start, end) && text.as_bytes()[under] == b' ' {
+					if under < map.content_start(start..end) && text.as_bytes()[under] == b' ' {
 						self.looks.push((under..under + 1, Look::INDENT));
 					}
 					start = end + 1;
@@ -536,7 +536,7 @@ fn quote_bars(text: &str, map: &SourceMap, at: Range<usize>) -> Vec<usize> {
 	let mut start = at.start;
 	for line in text[at].split('\n') {
 		let end = start + line.len();
-		let prefix = start..prefix_end(map, start, end);
+		let prefix = start..map.content_start(start..end);
 		out.extend(
 			text[prefix.clone()]
 				.match_indices('>')
@@ -545,28 +545,6 @@ fn quote_bars(text: &str, map: &SourceMap, at: Range<usize>) -> Vec<usize> {
 		start = end + 1;
 	}
 	out
-}
-
-/// Where the line `start..end`'s container prefix ends: past the markers
-/// and the unparsed gaps (a blank quote line) from its start, at its first
-/// drawn run.
-fn prefix_end(map: &SourceMap, start: usize, end: usize) -> usize {
-	let mut i = map.runs.partition_point(|r| (r.src.end as usize) <= start);
-	let mut at = start;
-	while at < end {
-		match map.runs.get(i) {
-			Some(r) if (r.src.start as usize) <= at => {
-				if r.kind != RunKind::Marker {
-					return at;
-				}
-				at = r.src.end as usize;
-				i += 1;
-			},
-			Some(r) => at = (r.src.start as usize).min(end),
-			None => return end,
-		}
-	}
-	end
 }
 
 #[cfg(test)]
@@ -703,6 +681,18 @@ mod tests {
 				.count(),
 			1
 		);
+	}
+
+	#[test]
+	fn a_quote_before_a_tab_title_keeps_its_literal_greater_than() {
+		let text = ":::tabs\n> a > b\n\n:::tab Title\nbody\n:::\n:::\n";
+		let bars: Vec<_> = Preview::parse(text)
+			.looks(text.len(), None)
+			.into_iter()
+			.filter(|(_, look)| look.contains(Look::BAR))
+			.map(|(r, _)| r.start)
+			.collect();
+		assert_eq!(bars, [8]);
 	}
 
 	#[test]

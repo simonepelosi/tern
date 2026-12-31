@@ -102,28 +102,31 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 }
 
 /// Replaces `holder`'s children with `icon` (decorative), or empties it.
-/// When it already holds just an icon, keep its element and, for the same
-/// glyph, its painter as well.
+/// When it already holds an icon, keep its element and, for the same glyph,
+/// its painter as well.
 pub fn set_icon(ui: &mut Document, holder: NodeId, icon: Option<Icon>) {
-	#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-	struct IconSlot;
-	if ui
+	let keep = icon.and_then(|_| {
+		ui.children(holder)
+			.iter()
+			.copied()
+			.find(|&c| ui.node(c).pseudo.is_none() && (IconHandle { root: c }).current(ui).is_some())
+	});
+	let stale: Vec<_> = ui
 		.children(holder)
 		.iter()
-		.any(|&c| IconHandle { root: c }.current(ui).is_none())
-	{
-		for c in ui.children(holder).to_vec() {
-			if (IconHandle { root: c }).current(ui).is_none() {
-				ui.remove(c);
-			}
-		}
+		.copied()
+		.filter(|&c| ui.node(c).pseudo.is_none() && Some(c) != keep)
+		.collect();
+	for c in stale {
+		ui.remove(c);
 	}
-	ui.reconcile_children(
-		holder,
-		icon.map(|ic| (holder, IconSlot, ic)),
-		|doc, parent, _, &ic| append_icon(doc, parent, ic),
-		|doc, svg, _, &ic| patch_icon_node(doc, svg, ic),
-	);
+	match (icon, keep) {
+		(Some(ic), Some(svg)) => patch_icon_node(ui, svg, ic),
+		(Some(ic), None) => {
+			append_icon(ui, holder, ic);
+		},
+		(None, _) => {},
+	}
 }
 
 /// Patches an already-mounted icon `<svg>` node in place to display `icon`.
@@ -201,6 +204,21 @@ mod tests {
 				Some("true")
 			);
 		}
+		set_icon(&mut ui, holder, None);
+		assert!(ui.children(holder).is_empty());
+	}
+
+	#[test]
+	fn set_icon_replaces_and_clears_an_appended_icon_in_place() {
+		let mut ui = Document::new();
+		let holder = ui.body();
+		let svg = append_icon(&mut ui, holder, Icon::Expand);
+		set_icon(&mut ui, holder, Some(Icon::Shrink));
+		assert_eq!(ui.children(holder), &[svg]);
+		assert_eq!(IconHandle { root: svg }.current(&ui), Some(Icon::Shrink.any()));
+		set_icon(&mut ui, holder, Some(Icon::Expand));
+		assert_eq!(ui.children(holder), &[svg]);
+		assert_eq!(IconHandle { root: svg }.current(&ui), Some(Icon::Expand.any()));
 		set_icon(&mut ui, holder, None);
 		assert!(ui.children(holder).is_empty());
 	}

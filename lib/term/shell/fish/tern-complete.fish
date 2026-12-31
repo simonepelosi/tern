@@ -15,7 +15,8 @@
 # (`"more":true` when there are others) and `"find":true`: for one cut short,
 # `cmp;find;<id>;{"f":…}` asks for those of all the candidates that the filter
 # `f` finds, answered with `ESC _ cmp;found;<json> ESC \` while the wait goes
-# on.
+# on. Whenever the widget stops reading, `ESC _ cmp;end;<id> ESC \` tells the
+# terminal so.
 #
 # fish's `read` cannot wait with a timeout, so the answer is read by `sh`,
 # `stty` and `dd`. Tab is taken over at the first prompt, once the user's
@@ -264,6 +265,7 @@ function __tern_complete --description "Tab: completion in Tern's native list"
 			set answer "$answer$chunk"
 		end
 	end
+	printf '\e_cmp;end;%s\e\\\\' $id >/dev/tty
 	if test -n "$shown"
 		printf '\e[%dD\e[K' (string length --visible -- $shown) >/dev/tty
 		commandline -f repaint

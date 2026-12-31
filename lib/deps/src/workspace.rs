@@ -86,7 +86,7 @@ impl Workspace {
 			.map(|(_, v)| v.clone());
 		let excluded = |dir: &str| ws.exclude.iter().any(|e| covers(e, dir));
 		let mut queue = vec![String::new()];
-		queue.extend(expand(&root, &ws.members, "Cargo.toml"));
+		queue.extend(expand(&root, &ws.members, "Cargo.toml")?);
 		path_deps(&mut queue, "", &ws.deps);
 		let mut seen = BTreeSet::new();
 		let mut members = Vec::new();
@@ -192,7 +192,7 @@ impl Workspace {
 		if let Some(doc) = read_yaml(&yarnrc) {
 			catalogs.extend(yaml_catalogs(&doc, &yarnrc));
 		}
-		let mut dirs = expand(root, &globs, "package.json");
+		let mut dirs = expand(root, &globs, "package.json")?;
 		if package.is_file() {
 			dirs.insert(String::new());
 		}
@@ -318,15 +318,19 @@ fn segments(path: &str) -> Vec<&str> {
 /// glob and by no `!` one. Globs have `*`, `?`, `[…]` within a segment,
 /// `**` across segments and `{a,b}` alternatives; wildcards skip hidden
 /// folders and `node_modules`.
-fn expand(root: &Path, globs: &[String], file: &str) -> BTreeSet<String> {
+fn expand(root: &Path, globs: &[String], file: &str) -> Option<BTreeSet<String>> {
 	let mut found = BTreeSet::new();
 	let mut negated = Vec::new();
 	for glob in globs {
 		let glob = glob.trim();
 		match glob.strip_prefix('!') {
-			Some(neg) => negated.extend(braces(neg)),
+			// Missing a negative pattern would silently admit excluded packages.
+			Some(neg) => negated.extend(braces(neg)?),
 			None => {
-				for alt in braces(glob) {
+				let Some(names) = braces(glob) else {
+					continue;
+				};
+				for alt in names {
 					walk(root, "", &segments(&alt), file, &mut found);
 				}
 			},
@@ -337,7 +341,7 @@ fn expand(root: &Path, globs: &[String], file: &str) -> BTreeSet<String> {
 			.iter()
 			.any(|neg| path_match(&segments(neg), &segments(dir)))
 	});
-	found
+	Some(found)
 }
 
 /// Collects into `out` the folders under `root`'s `rel` that `segs`
@@ -410,21 +414,37 @@ fn wildmatch(pattern: &str, name: &str) -> bool {
 	wild(&pattern, &name)
 }
 
-fn wild(pattern: &[char], name: &[char]) -> bool {
-	match pattern.split_first() {
-		None => name.is_empty(),
-		Some(('*', rest)) => (0..=name.len()).any(|i| wild(rest, &name[i..])),
-		Some(('?', rest)) => name
-			.split_first()
-			.is_some_and(|(_, after)| wild(rest, after)),
-		Some(('[', rest)) => match (class(rest), name.split_first()) {
-			(Some((set, after)), Some((&c, name_after))) => set(c) && wild(after, name_after),
-			(Some(_), None) => false,
-			// No closing `]`: a literal `[`.
-			(None, _) => name.first() == Some(&'[') && wild(rest, &name[1..]),
-		},
-		Some((c, rest)) => name.first() == Some(c) && wild(rest, &name[1..]),
+fn wild(mut pattern: &[char], mut name: &[char]) -> bool {
+	// Only the most recent star needs to absorb more characters. Going
+	// back to an earlier star would try the same suffixes again.
+	let mut star = None;
+	while let Some((&c, tail)) = name.split_first() {
+		let next = match pattern.split_first() {
+			Some(('*', rest)) => {
+				star = Some((rest, name));
+				pattern = rest;
+				continue;
+			},
+			Some(('?', rest)) => Some(rest),
+			Some(('[', rest)) => match class(rest) {
+				Some((set, after)) => set(c).then_some(after),
+				None => (c == '[').then_some(rest),
+			},
+			Some((&literal, rest)) if literal == c => Some(rest),
+			_ => None,
+		};
+		if let Some(rest) = next {
+			pattern = rest;
+			name = tail;
+		} else if let Some((rest, [_, remaining @ ..])) = star {
+			pattern = rest;
+			name = remaining;
+			star = Some((rest, remaining));
+		} else {
+			return false;
+		}
 	}
+	pattern.iter().all(|&c| c == '*')
 }
 
 /// A `[…]` class (`pattern` follows the `[`): what it takes and the
@@ -455,9 +475,33 @@ fn class(pattern: &[char]) -> Option<(impl Fn(char) -> bool + '_, &[char])> {
 }
 
 /// `{a,b}` alternatives expanded, nested ones too (`{apps,packages}/*`).
-fn braces(glob: &str) -> Vec<String> {
+fn braces(glob: &str) -> Option<Vec<String>> {
+	// Reject the entire pattern rather than returning an arbitrary prefix
+	// of the workspace. Limit intermediate strings as well as final names.
+	let mut bytes = 1usize << 20;
+	let mut out = Vec::new();
+	let mut pending = vec![glob.to_owned()];
+	while let Some(pattern) = pending.pop() {
+		let left = 1024 - pending.len() - out.len();
+		let Some(cuts) = alternatives(&pattern, left).ok()? else {
+			out.push(pattern);
+			continue;
+		};
+		let head = &pattern[..cuts[0]];
+		let tail = &pattern[cuts[cuts.len() - 1] + 1..];
+		for &[a, b] in cuts.array_windows().rev() {
+			let part = &pattern[a + 1..b];
+			let len = head.len() + part.len() + tail.len();
+			bytes = bytes.checked_sub(len)?;
+			pending.push(format!("{head}{part}{tail}"));
+		}
+	}
+	Some(out)
+}
+
+fn alternatives(glob: &str, left: usize) -> Result<Option<Vec<usize>>, ()> {
 	let Some(open) = glob.find('{') else {
-		return vec![glob.to_owned()];
+		return Ok(None);
 	};
 	let mut depth = 0;
 	let mut commas = Vec::new();
@@ -472,22 +516,19 @@ fn braces(glob: &str) -> Vec<String> {
 					break;
 				}
 			},
-			',' if depth == 1 => commas.push(open + i),
+			',' if depth == 1 && commas.len() < left => commas.push(open + i),
 			_ => {},
 		}
 	}
 	let Some(close) = close.filter(|_| !commas.is_empty()) else {
-		// No alternatives: the braces are literal.
-		return vec![glob.to_owned()];
+		return Ok(None);
 	};
-	let (head, tail) = (&glob[..open], &glob[close + 1..]);
-	let mut cuts = vec![open];
-	cuts.extend(&commas);
-	cuts.push(close);
-	cuts
-		.array_windows()
-		.flat_map(|&[a, b]| braces(&format!("{head}{}{tail}", &glob[a + 1..b])))
-		.collect()
+	if commas.len() >= left {
+		return Err(());
+	}
+	commas.insert(0, open);
+	commas.push(close);
+	Ok(Some(commas))
 }
 
 /// A YAML file's first document.
@@ -769,6 +810,29 @@ mod tests {
 	}
 
 	#[test]
+	fn excessive_workspace_globs_do_not_leak_members() {
+		let t = Tree::new("limits", &[("a/package.json", "{}"), ("b/package.json", "{}")]);
+		let large = format!("{{a,{}}}", "x".repeat(1 << 20));
+		let found = expand(&t.0, &[large, "b".into()], "package.json").unwrap();
+		assert_eq!(found, BTreeSet::from(["b".to_owned()]));
+		let neg = format!("!{{a,{}}}", "x,".repeat(1024));
+		assert!(expand(&t.0, &["*".into(), neg], "package.json").is_none());
+	}
+
+	#[test]
+	fn workspace_patterns_do_not_return_partial_products() {
+		let names = braces(&"{a,b}".repeat(10)).unwrap();
+		assert_eq!(names.len(), 1024);
+		assert_eq!(names[0], "aaaaaaaaaa");
+		assert_eq!(names[1023], "bbbbbbbbbb");
+		assert!(braces(&"{a,b}".repeat(11)).is_none());
+		let unmatched = format!("{{{}", "a,".repeat(1100));
+		assert_eq!(braces(&unmatched).unwrap(), [unmatched]);
+		assert!(!wildmatch(&format!("{}b", "*a".repeat(25)), &"a".repeat(40)));
+		assert!(wildmatch("*a*[0-9]?", "data-set-7β"));
+	}
+
+	#[test]
 	fn globs() {
 		for (pattern, name, hit) in [
 			("*", "anything", true),
@@ -787,8 +851,12 @@ mod tests {
 		assert!(path_match(&["**", "test", "**"], &["a", "test"]));
 		assert!(path_match(&["packages", "*"], &["packages", "x"]));
 		assert!(!path_match(&["packages", "*"], &["packages", "x", "y"]));
-		assert_eq!(braces("{apps,packages/{a,b}}/*"), ["apps/*", "packages/a/*", "packages/b/*"]);
-		assert_eq!(braces("lit{eral}"), ["lit{eral}"]);
+		assert_eq!(braces("{apps,packages/{a,b}}/*").unwrap(), [
+			"apps/*",
+			"packages/a/*",
+			"packages/b/*"
+		]);
+		assert_eq!(braces("lit{eral}").unwrap(), ["lit{eral}"]);
 		assert_eq!(clean("crates/a/../../libs/./x"), "libs/x");
 		assert_eq!(clean("../x"), "../x");
 		assert!(covers("vendor/*", "vendor/mio"));

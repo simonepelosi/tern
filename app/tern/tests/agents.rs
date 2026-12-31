@@ -182,3 +182,87 @@ done
 	assert_eq!(text(".wgc-title"), ["Atlas"]);
 	assert_eq!(text(".wgc-usage-wp"), ["41%", "18%"]);
 }
+
+/// With `TERN_CONFIG_DIR` set, a chat installs its adapter and keeps its
+/// prompt history there, not in the platform's state directory. The scripted
+/// npm writes only the adapter's manifest, and the scripted node is the agent.
+#[cfg(unix)]
+#[test]
+fn a_chat_keeps_its_adapter_and_history_in_a_relocated_config_dir() {
+	use std::{fs, os::unix::fs::PermissionsExt as _, time::Duration};
+
+	let dir = tempfile::tempdir().unwrap();
+	let [bin, home, config] = ["bin", "home", "config"].map(|name| {
+		let path = dir.path().join(name);
+		fs::create_dir(&path).unwrap();
+		path
+	});
+	let script = |name: &str, text: &str| {
+		let path = bin.join(name);
+		fs::write(&path, text).unwrap();
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+	};
+	script(
+		"npm",
+		r#"#!/bin/sh
+package="$3/node_modules/@agentclientprotocol/claude-agent-acp"
+mkdir -p "$package"
+echo '{"bin":"agent.js"}' > "$package/package.json"
+: > "$package/agent.js"
+"#,
+	);
+	script(
+		"node",
+		r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+   *'"method":"initialize"'*) result='{"protocolVersion":1,"agentCapabilities":{}}' ;;
+   *'"method":"session/new"'*) result='{"sessionId":"case-1"}' ;;
+   *'"method":"session/prompt"'*) result='{"stopReason":"end_turn"}' ;;
+   *) continue ;;
+  esac
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#,
+	);
+	let command = format!(
+		"env -u XDG_STATE_HOME -u XDG_CACHE_HOME HOME='{}' TERN_CONFIG_DIR='{}' \
+		 PATH='{}:/usr/bin:/bin' '{}' acp claude",
+		home.display(),
+		config.display(),
+		bin.display(),
+		checkout::tern().display()
+	);
+	let mut window = session(dir.path());
+	for line in [
+		"ready",
+		&format!("agent-command {command:?}"),
+		"block agent",
+		"expect-node [data-role='omp.editor']:not(.readonly)",
+		"type \"remember me\"",
+		"key Enter",
+	] {
+		run(&mut window, line);
+	}
+	// The chat process writes the history after the window sent the key.
+	let state = stencil_os::user::Env::new(&|key| (key == "HOME").then(|| home.clone().into()))
+		.state_dir("Tern")
+		.unwrap();
+	let written = |root: &Path| root.join("acp/history").exists();
+	for _ in 0..100 {
+		if written(&config) || written(&state) {
+			break;
+		}
+		run(&mut window, "wait 50");
+		std::thread::sleep(Duration::from_millis(50));
+	}
+	assert!(config.join("agents/claude/installed.json").is_file(), "the adapter is elsewhere");
+	assert_eq!(
+		fs::read_to_string(config.join("acp/history")).expect("the prompt history"),
+		"\"remember me\"\n"
+	);
+	for name in ["agents", "acp"] {
+		assert!(!state.join(name).exists(), "{name} is in {}", state.display());
+	}
+}

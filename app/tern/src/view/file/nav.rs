@@ -284,6 +284,8 @@ pub fn step(app: &mut Tern, forward: bool) -> bool {
 			let line = doc.text.byte_to_line(at);
 			let col = doc.text.byte_to_point(at).col;
 			code.with_view(&mut app.ui, |ui, code| code.goto(ui, &doc, line + 1, Some(col + 1)));
+			drop(doc);
+			super::code_host::selection_changed(app, id);
 		}
 	}
 	app.files.jumps.jumping = false;

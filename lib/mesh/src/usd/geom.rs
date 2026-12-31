@@ -28,6 +28,10 @@ mod standin;
 /// Most vertices a stage expands to (instancing multiplies the input).
 const MAX_VERTICES: usize = 1 << 25;
 
+/// Nested prototype draws keep an entire instancer and its geometry on
+/// the stack, even when all the targets are shallow prims.
+const MAX_PROTOTYPE_DEPTH: usize = 16;
+
 /// The geometry drawn so far.
 pub(super) struct Geo {
 	/// Positions relative to `origin`.
@@ -335,15 +339,17 @@ enum Purpose {
 
 /// What a prim inherits from its parent.
 #[derive(Clone)]
-struct Ctx {
+struct Ctx<'a> {
 	/// The parent's world transform.
 	world:     DMat4,
 	/// The inherited purpose.
 	purpose:   Purpose,
 	/// Below an instance.
 	instance:  bool,
-	/// Namespace depth of the parent.
-	depth:     u32,
+	/// Traversal depth, including jumps to prototypes.
+	depth:     usize,
+	/// The instancer's path and context outside this prototype.
+	instancer: Option<(&'a [Name], &'a Self)>,
 	/// The inherited `skel:skeleton`.
 	skeleton:  Option<Rc<[Name]>>,
 	/// The inherited `skel:animationSource`.
@@ -420,6 +426,7 @@ pub(super) fn build(stage: &mut Stage<'_, '_>) -> Mesh {
 		purpose:   Purpose::Default,
 		instance:  false,
 		depth:     0,
+		instancer: None,
 		skeleton:  None,
 		animation: None,
 		draw_mode: DrawMode::Default,
@@ -560,7 +567,7 @@ impl Scene<'_, '_, '_> {
 
 	/// Draws the children of the prim `index` indexes.
 	fn walk(&mut self, index: &Index, path: &mut Vec<Name>, ctx: &Ctx, levels: &mut Vec<Level>) {
-		if path.len() >= MAX_DEPTH {
+		if path.len() >= MAX_DEPTH || ctx.depth >= MAX_DEPTH {
 			self.skipped += 1;
 			return;
 		}
@@ -568,7 +575,10 @@ impl Scene<'_, '_, '_> {
 		let names = self.stage.child_names(index);
 		let mut kids = Vec::with_capacity(names.len());
 		for name in names {
-			if let Some(kid) = self.stage.child(index, name, ctx.depth + 1, instance) {
+			if let Some(kid) = self
+				.stage
+				.child(index, name, path.len() as u32 + 1, instance)
+			{
 				kids.push((name, kid));
 			}
 		}
@@ -662,6 +672,7 @@ impl Scene<'_, '_, '_> {
 			purpose,
 			instance: parent.instance,
 			depth: parent.depth + 1,
+			instancer: parent.instancer,
 			skeleton,
 			animation,
 			draw_mode,
@@ -710,7 +721,7 @@ impl Scene<'_, '_, '_> {
 					self.camera = Some((ctx.world, fov as f32));
 				}
 			},
-			"PointInstancer" => self.instancer(index, ctx),
+			"PointInstancer" => self.instancer(index, path, ctx),
 			"Volume" | "OpenVDBAsset" | "Field3DAsset" => self.skipped += 1,
 			_ => {},
 		}
@@ -1226,7 +1237,10 @@ impl Scene<'_, '_, '_> {
 		let mut uv = [None, None];
 		let instance = ctx.instance || self.stage.bool_meta(mesh, "instanceable");
 		for name in self.stage.child_names(mesh) {
-			let Some(subset) = self.stage.child(mesh, name, ctx.depth + 1, instance) else {
+			let Some(subset) = self
+				.stage
+				.child(mesh, name, path.len() as u32 + 1, instance)
+			else {
 				continue;
 			};
 			if self.stage.type_name(&subset) != "GeomSubset"
@@ -1808,7 +1822,15 @@ impl Scene<'_, '_, '_> {
 	/// A `PointInstancer`: each prototype drawn once in its own space, then
 	/// copied per instance (position, orientation, scale; `invisibleIds`
 	/// and `inactiveIds` left out).
-	fn instancer(&mut self, index: &Index, ctx: &Ctx) {
+	fn instancer(&mut self, index: &Index, path: &[Name], ctx: &Ctx) {
+		// Visiting an ancestor can draw a stand-in before reaching this
+		// instancer. Only an actual second expansion is a cycle.
+		if std::iter::successors(ctx.instancer, |(_, c)| c.instancer)
+			.any(|(active, _)| active == path)
+		{
+			self.skipped += 1;
+			return;
+		}
 		let prototypes: Vec<Vec<Name>> = self
 			.stage
 			.targets(index, "prototypes", false)
@@ -1864,7 +1886,7 @@ impl Scene<'_, '_, '_> {
 				continue;
 			};
 			if pieces[p].is_none() {
-				let piece = self.prototype(&prototypes[p], ctx);
+				let piece = self.prototype(&prototypes[p], path, ctx);
 				pieces[p] = Some(piece);
 			}
 			let Some(Some(piece)) = &pieces[p] else {
@@ -1891,13 +1913,19 @@ impl Scene<'_, '_, '_> {
 
 	/// Draws the prototype at `path` (its own transform included, its
 	/// ancestors' not) into a separate piece.
-	fn prototype(&mut self, path: &[Name], ctx: &Ctx) -> Option<Piece> {
+	fn prototype(&mut self, path: &[Name], instancer: &[Name], ctx: &Ctx) -> Option<Piece> {
+		if ctx.depth >= MAX_DEPTH
+			|| std::iter::successors(ctx.instancer, |(_, c)| c.instancer).count()
+				>= MAX_PROTOTYPE_DEPTH
+		{
+			self.skipped += 1;
+			return None;
+		}
 		let index = self.stage.prim_at(path)?;
 		let saved_geo = std::mem::replace(&mut self.geo, Geo::new(Some(DVec3::ZERO)));
 		let saved_root = std::mem::replace(&mut self.root, DMat4::IDENTITY);
 		let mut levels = self.levels_of(path.split_last().map_or_default(|(_, p)| p));
-		let proto =
-			Ctx { world: DMat4::IDENTITY, depth: path.len().saturating_sub(1) as u32, ..ctx.clone() };
+		let proto = Ctx { world: DMat4::IDENTITY, instancer: Some((instancer, ctx)), ..ctx.clone() };
 		let mut walk_path = path.to_vec();
 		self.visit(&index, &mut walk_path, &proto, false, true, &mut levels);
 		self.root = saved_root;

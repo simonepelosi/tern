@@ -35,7 +35,7 @@
 use std::{cell::RefCell, num::NonZeroU8, rc::Rc};
 
 use stencil_math::Size;
-use stencil_term::{Config, Run, Screen, SelectionMode};
+use stencil_term::{CellUrl, Config, Run, Screen, SelectionMode};
 use stencil_ui::{
 	Document, InlineStyle, NodeId, PaintedText, Tag,
 	css::{Length, Property as P},
@@ -45,6 +45,7 @@ use stencil_ui::{
 use crate::{
 	Metrics,
 	paint::{Frame, Row, Source},
+	pathlink::{self, Found, MAX_ROWS},
 	pointer::shown_scale,
 };
 
@@ -57,6 +58,24 @@ const HISTORY: usize = 100_000;
 /// The most empty lines in a row fed output shows; longer runs (a filtered
 /// build log's separators) collapse to this many.
 pub const BLANK_RUN: u8 = 2;
+
+/// A path under the pointer, as the terminal printed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputPath {
+	/// The unescaped path, without line or column.
+	pub written:  String,
+	/// One-based position in the file, when printed.
+	pub position: (Option<u32>, Option<u32>),
+}
+
+/// Alternatives under one cell; the host checks them in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputPaths {
+	/// The path to try first, including any quoted or space-containing name.
+	pub first:    OutputPath,
+	/// The single token to try if the first path does not exist.
+	pub fallback: Option<OutputPath>,
+}
 
 /// One mounted mini terminal (see the module docs).
 pub struct Mini {
@@ -354,10 +373,53 @@ impl Mini {
 		self.inner.borrow().screen.scrollback_text()
 	}
 
-	/// The hyperlink (OSC 8) under px (`x`, `y`) of the element, if any.
-	pub fn link_at(&mut self, x: f32, y: f32) -> Option<String> {
-		let mut inner = self.inner.borrow_mut();
-		let m = inner.metrics()?;
+	/// The OSC 8 or printed URL under local px (`x`, `y`), including in
+	/// scrollback.
+	pub fn url_at(&self, x: f32, y: f32) -> Option<CellUrl> {
+		let inner = self.inner.borrow();
+		let (row, col) = inner.cell_at(x, y)?;
+		inner.screen.url_at_range(row, col)
+	}
+
+	/// Paths under local px (`x`, `y`). A plain click does not take a bare word.
+	pub fn paths_at(&self, x: f32, y: f32, plain: bool) -> Option<OutputPaths> {
+		let inner = self.inner.borrow();
+		let screen = &inner.screen;
+		let (row, col) = inner.cell_at(x, y)?;
+		let mut first = row;
+		while row - first + 1 < i64::from(MAX_ROWS) && screen.wrapped_at_range(first - 1) {
+			first -= 1;
+		}
+		let mut last = row;
+		while last - first + 1 < i64::from(MAX_ROWS) && screen.wrapped_at_range(last) {
+			last += 1;
+		}
+		let mut text = pathlink::Row::default();
+		text.read_at_range(screen, first, u16::try_from(last - first + 1).ok()?);
+		let cell = u32::try_from(row - first).ok()? * u32::from(screen.cols()) + u32::from(col);
+		let i = text.index(cell)?;
+		let path = |found: Found| OutputPath {
+			written:  text.chars[found.path].iter().collect(),
+			position: (found.line, found.col),
+		};
+		let token = text.token(i, plain);
+		if let Some(wider) = pathlink::expanded(&text.chars).find(|found| found.span.contains(&i)) {
+			Some(OutputPaths { first: path(wider), fallback: token.map(path) })
+		} else {
+			Some(OutputPaths { first: path(token?), fallback: None })
+		}
+	}
+}
+
+impl Inner {
+	/// The cell size, once set.
+	const fn metrics(&self) -> Option<Metrics> {
+		self.metrics
+	}
+
+	/// The range row and column under local output coordinates.
+	fn cell_at(&self, x: f32, y: f32) -> Option<(i64, u16)> {
+		let m = self.metrics()?;
 		if x < 0.0 || y < 0.0 || m.w <= 0.0 || m.h <= 0.0 {
 			return None;
 		}
@@ -367,23 +429,10 @@ impl Mini {
 			reason = "non-negative pixel offsets"
 		)]
 		let (line, col) = ((y / m.h) as usize, (x / m.w) as u16);
-		if line >= inner.lines() {
+		if line >= self.lines() || col >= self.screen.cols() {
 			return None;
 		}
-		let runs = inner.extract(line, 1).pop()?;
-		let run = runs
-			.iter()
-			.find(|r| (r.col..r.col + r.cols).contains(&col))?;
-		(run.link != 0)
-			.then(|| inner.screen.hyperlink(run.link).map(str::to_owned))
-			.flatten()
-	}
-}
-
-impl Inner {
-	/// The cell size, once set.
-	const fn metrics(&self) -> Option<Metrics> {
-		self.metrics
+		Some((i64::try_from(line).ok()? - i64::try_from(self.screen.history_len()).ok()?, col))
 	}
 
 	/// [`Mini::lines`].
@@ -715,9 +764,30 @@ mod tests {
 	fn link_at_past_output() {
 		let (_app, mut mini) = mounted();
 		mini.feed(b"\x1b]8;;https://stencil.so\x1b\\link\x1b]8;;\x1b\\\r\n");
-		assert_eq!(mini.link_at(5.0, 5.0).as_deref(), Some("https://stencil.so"));
-		assert_eq!(mini.link_at(5.0, 20.0 * 30.0), None);
+		assert_eq!(
+			mini.url_at(5.0, 5.0),
+			Some(CellUrl { url: "https://stencil.so".into(), hyperlink: true })
+		);
+		assert_eq!(mini.url_at(5.0, 20.0 * 30.0), None);
 		assert!(mini.inner.borrow_mut().extract(1_000, 5).is_empty());
+	}
+
+	#[test]
+	fn links_in_scrollback_join_soft_wrapped_cells() {
+		let (_app, mut mini) = mounted();
+		mini.fit(12, 3, |_| unreachable!());
+		mini.feed(b"https://stencil.so/example\r\n./src/long-name.rs:12:4\r\n");
+		for _ in 0..30 {
+			mini.feed(b"later\r\n");
+		}
+		assert_eq!(
+			mini.url_at(55.0, 5.0),
+			Some(CellUrl { url: "https://stencil.so/example".into(), hyperlink: false })
+		);
+		assert_eq!(
+			mini.paths_at(15.0, 85.0, true).map(|paths| paths.first),
+			Some(OutputPath { written: "./src/long-name.rs".into(), position: (Some(12), Some(4)) })
+		);
 	}
 
 	/// The cells of `mini` as the document's selection reads them.

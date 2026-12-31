@@ -1,10 +1,10 @@
-# Click to copy inline code in an omp chat: a plain click on a code span (no drag, no modifier) copies its text; the span flashes as a copied selection does and a small glass "Copied" chip rests above its trailing end for 1.4s (omp-inline-code-copy), in light and dark (omp-inline-code-copy-dark).
+# Click to copy inline code in an omp chat: a plain click on a code span (no drag, no modifier) copies its text; the span flashes as a copied selection does and a small glass "Copied" chip rests above its start for 1.4s (omp-inline-code-copy), in light and dark (omp-inline-code-copy-dark).
 size 1315 912
 ready
 appearance light
 surface-play "goldens/fixtures/omp-chat.jsonl" until 3
 wait 300
-click ".sf-md .md code.copyable"
+click ".sf-md .md #h-2-no-paid-api-twscrape-twitter-mcp code.copyable"
 freeze-anims
 motion-at 300
 shot omp-inline-code-copy
@@ -12,7 +12,7 @@ thaw
 wait 1600
 appearance dark
 wait 300
-click ".sf-md .md code.copyable"
+click ".sf-md .md #h-2-no-paid-api-twscrape-twitter-mcp code.copyable"
 freeze-anims
 motion-at 300
 shot omp-inline-code-copy-dark

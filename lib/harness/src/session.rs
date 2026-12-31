@@ -554,7 +554,8 @@ impl<A: Harness> Session<A> {
 	/// commands).
 	///
 	/// # Errors
-	/// A bad `STENCIL_GPU`, no GPU, or the app does not boot.
+	/// A bad `STENCIL_GPU`, no GPU, a GPU whose driver refuses the renderer's
+	/// pipelines, or the app does not boot.
 	pub fn new(args: Vec<String>) -> Result<Self, String> {
 		let options =
 			stencil_window::gpu_options(gfx::GpuOptions::default()).map_err(|e| e.to_string())?;
@@ -563,7 +564,7 @@ impl<A: Harness> Session<A> {
 		// copies a first scroll needs, built off this thread (`Gpu::warm`),
 		// and the effects a window would build after its first frame: every
 		// headless frame draws them.
-		gpu.warm();
+		gpu.warm().map_err(|e| e.to_string())?;
 		gpu.warm_background();
 		let launch = platform::split_launch(args);
 		let cwd = std::env::current_dir().unwrap_or_default();

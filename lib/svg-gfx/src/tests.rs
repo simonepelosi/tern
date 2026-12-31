@@ -236,6 +236,31 @@ fn clips_masks_and_patterns_keep_the_tree() {
 }
 
 #[test]
+fn overflowing_and_empty_mask_regions_hide_the_source() {
+	let draw = |region| {
+		let svg = parsed(&format!(
+			r#"<svg width="16" height="16">
+				<mask id="m" maskUnits="userSpaceOnUse" {region}>
+					<rect width="16" height="16" fill="white"/>
+				</mask>
+				<rect width="16" height="16" fill-opacity="0.5" mask="url(#m)"/>
+			</svg>"#
+		));
+		layers_and_alphas(&svg, None)
+	};
+	for region in
+		[r#"x="3e38" y="0" width="3e38" height="16""#, r#"x="0" y="3e38" width="16" height="3e38""#]
+	{
+		let (layers, paints) = draw(region);
+		assert!(layers > 0, "{region}");
+		assert_eq!(paints, [0.5]);
+	}
+	let (layers, paints) = draw(r#"x="0" y="0" width="0" height="16""#);
+	assert!(layers > 0);
+	assert_eq!(paints, [0.5]);
+}
+
+#[test]
 fn geometry_masks_patterns_and_clips_remain_vector() {
 	let svg = parsed(
 		r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><pattern id="p" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0 0H3V4H0Z"/></pattern><clipPath id="c"><circle cx="20" cy="20" r="18"/></clipPath><mask id="m"><rect width="40" height="40" fill="white"/></mask></defs><g clip-path="url(#c)" mask="url(#m)"><path d="M0 0H40V40H0Z" fill="url(#p)"/></g></svg>"#,

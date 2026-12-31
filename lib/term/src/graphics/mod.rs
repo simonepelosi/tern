@@ -627,6 +627,12 @@ impl Graphics {
 			&& cmd.format == 0
 	}
 
+	/// Whether the last upload started was an animation frame's (`a=f`); it may
+	/// already have ended.
+	fn is_loading_frame(&self) -> bool {
+		self.loading.start_command.action == Some(Action::Frame)
+	}
+
 	/// The action of a command, filling in the default for a chunk that carries
 	/// no `a` key: a chunk of an animation frame upload continues that upload,
 	/// everything else is a transmission.
@@ -635,7 +641,7 @@ impl Graphics {
 			return action;
 		}
 		if (self.loading.loading_for.is_some() || self.is_orphaned_continuation(cmd))
-			&& self.loading.start_command.action == Some(Action::Frame)
+			&& self.is_loading_frame()
 		{
 			return Action::Frame;
 		}
@@ -664,8 +670,9 @@ impl Graphics {
 		// What `handle_add` takes the command for: the start of an upload,
 		// or a chunk continuing the one in progress.
 		let direct = cmd.transmission.unwrap_or(Transmission::Direct) == Transmission::Direct;
-		let first =
-			!(direct && (self.loading.loading_for.is_some() || self.is_orphaned_continuation(cmd)));
+		let first = !(direct
+			&& !self.is_loading_frame()
+			&& (self.loading.loading_for.is_some() || self.is_orphaned_continuation(cmd)));
 		let added = self.handle_add(cmd, data, iid, is_query, reply);
 		// An upload from a file, a temporary file or shared memory is relayed
 		// as a direct one is: the host has read (and for the last two,
@@ -724,7 +731,7 @@ impl Graphics {
 		is_query: bool,
 		reply: &mut Reply,
 	) -> Option<u64> {
-		if self.is_orphaned_continuation(cmd) {
+		if !self.is_loading_frame() && self.is_orphaned_continuation(cmd) {
 			self.loading.aborted = cmd.more;
 			reply.fail(
 				Code::EIlseq,
@@ -734,7 +741,8 @@ impl Graphics {
 		}
 		let starts_upload = !(cmd.transmission.unwrap_or(Transmission::Direct)
 			== Transmission::Direct
-			&& self.loading.loading_for.is_some());
+			&& self.loading.loading_for.is_some()
+			&& !self.is_loading_frame());
 		// A continuation chunk keeps the keys of the command that started the
 		// upload; only `m` and the payload are its own.
 		let continuation;
@@ -895,9 +903,11 @@ impl Graphics {
 		let required = storage_for(width, height, is_opaque);
 		let image = self.images.get_mut(&image_id).expect("the image exists");
 		let frame_id = image.next_frame_id();
+		let old_gap = image.root_frame.gap;
 		image.width = width;
 		image.height = height;
 		image.root_frame = Frame { id: frame_id, data: pixels, is_opaque, gap: 0, transient };
+		image.animation_duration = image.animation_duration.saturating_sub(old_gap);
 		if !is_query {
 			image.used_storage = required;
 			self.used_storage += required;
@@ -1525,9 +1535,10 @@ impl Graphics {
 		// that describe the frame come from the command that started the
 		// upload, exactly as for a chunked image transmission.
 		let transmission = cmd.transmission.unwrap_or(Transmission::Direct);
-		let orphaned = self.is_orphaned_continuation(cmd);
-		let continuation =
-			transmission == Transmission::Direct && (self.loading.loading_for.is_some() || orphaned);
+		let orphaned = self.is_loading_frame() && self.is_orphaned_continuation(cmd);
+		let continuation = transmission == Transmission::Direct
+			&& self.is_loading_frame()
+			&& (self.loading.loading_for.is_some() || orphaned);
 		let command: Command;
 		let cmd = if continuation {
 			let mut start = self.loading.start_command.clone();
@@ -1540,6 +1551,7 @@ impl Graphics {
 			command = start;
 			&command
 		} else {
+			self.loading.release_buffers();
 			cmd
 		};
 		if orphaned {
@@ -2090,8 +2102,10 @@ impl Graphics {
 				continue;
 			}
 			let mut stopped = false;
+			let total_frames = image.frame_count() + 1;
+			let mut visited = 0u32;
 			loop {
-				let next = (image.current_frame_index + 1) % (image.frame_count() + 1);
+				let next = (image.current_frame_index + 1) % total_frames;
 				if next == 0 {
 					if image.animation_state == AnimationState::Loading {
 						stopped = true;
@@ -2105,6 +2119,12 @@ impl Graphics {
 				}
 				image.current_frame_index = next;
 				if image.current_frame().gap != 0 {
+					break;
+				}
+				visited += 1;
+				if visited >= total_frames {
+					image.animation_duration = 0;
+					stopped = true;
 					break;
 				}
 			}
@@ -4285,5 +4305,109 @@ mod tests {
 		assert!(game.visible_placements().is_empty());
 		// The virtual placement survives all of that.
 		assert_eq!(game.image_count(), 1);
+	}
+
+	#[test]
+	fn frame_upload_interrupted_by_transmit_does_not_hang_animation() {
+		// Exact Screen-level repro from #1091: must not hang in
+		// `graphics_animate`.
+		let mut screen = crate::Screen::new(80, 24);
+		screen.feed(
+			concat!(
+				"\x1b_Ga=T,i=1,f=32,s=1,v=1;AAAAAA==\x1b\\",
+				"\x1b_Ga=f,i=1,f=32,s=1,v=1,z=-1;AAAAAA==\x1b\\",
+				"\x1b_Ga=a,i=1,r=1,z=100,s=3\x1b\\",
+				"\x1b_Ga=f,i=1,f=32,s=1,v=1,m=1;AAA=\x1b\\",
+				"\x1b_Ga=t,m=0;AAA=\x1b\\",
+			)
+			.as_bytes(),
+		);
+		let _ = screen.graphics_animate(1000.0);
+
+		// Verify Graphics invariants directly: root_frame.gap,
+		// animation_duration, and used_storage stay consistent and animate()
+		// returns cleanly.
+		let mut g = Graphics::new();
+		let c = ctx();
+		let _ = send(&mut g, &c, "a=T,i=1,f=32,s=1,v=1", &[0, 0, 0, 0]);
+		let _ = send(&mut g, &c, "a=f,i=1,f=32,s=1,v=1,z=-1", &[0, 0, 0, 0]);
+		let _ = send(&mut g, &c, "a=a,i=1,r=1,z=100,s=3", &[]);
+		let storage_before = g.used_storage;
+		let _ = g.handle_command(b"a=f,i=1,f=32,s=1,v=1,m=1;AAA=", &c);
+		let _ = g.handle_command(b"a=t,m=0;AAA=", &c);
+		let img = g
+			.images
+			.values_mut()
+			.find(|i| i.client_id == 1)
+			.expect("image 1 remains");
+		img.is_drawn = true;
+		assert_eq!(img.root_frame.gap, 100);
+		assert_eq!(img.animation_duration, 100);
+		assert_eq!(g.used_storage, storage_before);
+		assert_eq!(g.animate(1000.0), Some(1100.0));
+	}
+
+	#[test]
+	fn animate_terminates_when_all_frame_gaps_are_zero() {
+		let mut g = Graphics::new();
+		let c = ctx();
+		let _ = send(&mut g, &c, "a=T,i=1,f=32,s=1,v=1", &[0, 0, 0, 0]);
+		let _ = send(&mut g, &c, "a=f,i=1,f=32,s=1,v=1,z=-1", &[0, 0, 0, 0]);
+		let _ = send(&mut g, &c, "a=a,i=1,s=3", &[]);
+		// Simulate stale/desynced `animation_duration` with all zero gaps.
+		let img = g.images.values_mut().next().expect("image exists");
+		img.is_drawn = true;
+		img.animation_duration = 100;
+		assert_eq!(g.animate(1000.0), None);
+		assert_eq!(g.images.values().next().unwrap().animation_duration, 0);
+	}
+
+	#[test]
+	fn store_root_frame_subtracts_gap_set_between_transmit_chunks() {
+		let mut g = Graphics::new();
+		let c = ctx();
+		let _ = g.handle_command(b"a=t,i=1,f=32,s=1,v=1,m=1;AAA=", &c);
+		let _ = g.handle_command(b"a=a,i=1,r=1,z=100", &c);
+		let _ = g.handle_command(b"m=0;AAA=", &c);
+		let img = g
+			.images
+			.values()
+			.find(|i| i.client_id == 1)
+			.expect("image 1 loaded");
+		assert!(img.root_frame_data_loaded);
+		assert_eq!(img.root_frame.gap, 0);
+		assert_eq!(img.animation_duration, 0);
+	}
+
+	#[test]
+	fn transmit_interrupted_by_frame_upload_updates_target_image_only() {
+		let mut g = Graphics::new();
+		let c = ctx();
+		let _ = send(&mut g, &c, "a=T,i=2,f=32,s=1,v=1", &[0, 0, 0, 0]);
+		// Start a chunked transmit for image 1, then interrupt with an invalid
+		// a=f to verify the abandoned transmit buffer is released immediately.
+		let _ = g.handle_command(b"a=t,i=1,f=32,s=1,v=1,m=1;AAA=", &c);
+		assert!(!g.loading.buf.is_empty());
+		let _ = g.handle_command(b"a=f,i=999,f=32,s=1,v=1;AAAAAA==", &c);
+		assert!(g.loading.buf.is_empty());
+		assert!(g.loading.loading_for.is_none());
+
+		// Start another chunked transmit for image 1, then interrupt with a valid
+		// complete a=f targeting image 2: the frame must land on image 2 while
+		// image 1 remains unloaded.
+		let _ = g.handle_command(b"a=t,i=1,f=32,s=1,v=1,m=1;AAA=", &c);
+		let _ = g.handle_command(b"a=f,i=2,f=32,s=1,v=1;AAAAAA==", &c);
+		let img2 = g
+			.images
+			.values()
+			.find(|i| i.client_id == 2)
+			.expect("image 2 exists");
+		assert_eq!(img2.frames.len(), 1);
+		assert!(
+			g.images
+				.values()
+				.find(|i| i.client_id == 1)
+				.is_none_or(|i| !i.root_frame_data_loaded)
+		);
 	}
 }

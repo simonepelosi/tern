@@ -44,6 +44,12 @@ use crate::{
 /// `no_window`.
 pub const DRIVES_PAGES: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
 
+/// Whether this build's browser blocks show pages: Android's web view is a
+/// stub (`stencil_platform`'s Android host), so an HTML file opens as its
+/// source there. So it does in the web client, a browser tab whose frame
+/// cannot load a host's `file:` address.
+pub const SHOWS_PAGES: bool = !cfg!(any(target_os = "android", wasm));
+
 /// Where [`Session::open_browser_by`] puts a browser block by another block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dock {

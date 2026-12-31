@@ -817,3 +817,86 @@ window = "window.luau"
 		"the failure toasts: {shown:?}"
 	);
 }
+
+/// A `reopen` wrapper keeps Tern's flags; a replacement gets only the
+/// resume option and session.
+#[cfg(unix)]
+#[test]
+fn a_reopen_wrapper_keeps_the_flags_but_a_replacement_does_not() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	const FILTER: &str = r#"
+		tern.on("reopen", function(ev)
+			if ev.session == "copilot:replaced" then
+				return "open-other"
+			end
+			return "sandbox -k " .. ev.command
+		end)
+	"#;
+	if stencil_os::user::is_elevated() {
+		return; // An elevated daemon takes no resume reports.
+	}
+	let dir = tempfile::tempdir().expect("a directory");
+	// A login shell whose first run is a chat, and whose next keeps the line
+	// it is typed.
+	let script = r#"#!/bin/sh
+here=$(dirname "$0")
+if [ -e "$here/ran" ]; then
+	printf '\033]133;A\007$ \033]133;B\007'
+	IFS= read -r line
+	printf '%s\n' "$line" > "$here/typed.tmp" && mv "$here/typed.tmp" "$here/typed"
+	exec sleep 30
+fi
+: > "$here/ran"
+b64() { printf %s "$1" | base64 | tr -d '\n'; }
+session="copilot:${here##*/}"
+printf '\033]133;A\007$ \033]133;B\007copilot\r\n\033]133;C;cmdline=copilot\007'
+printf '\033]1337;SetUserVar=tern_acp_session=%s\007' "$(b64 "$session")"
+argv="$(b64 tern),$(b64 acp),$(b64 --deny-tool),$(b64 "shell(it's)"),$(b64 --resume),$(b64 "$session")"
+body="pid=$$:time=$(date +%s):argv=$argv:cwd=$(b64 "$here")"
+mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
+printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac"
+echo chat-up
+exec sleep 30
+"#;
+	let mut daemon = Daemon::start("reopen", config_dir(None, &[("wrap", FILTER)]));
+	let (client, welcome) = connect(&daemon.socket);
+	let wrapped = welcome.ids + 1;
+	let replaced = wrapped + 1;
+	for (id, name) in [(wrapped, "wrapped"), (replaced, "replaced")] {
+		let folder = dir.path().join(name);
+		std::fs::create_dir(&folder).expect("the chat's folder");
+		let shell = folder.join("sh");
+		std::fs::write(&shell, script).expect("the shell");
+		std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+		let program = shell.to_str().expect("UTF-8");
+		let _term = client.spawn(pane(id, program, &["-l"]), Config::default());
+		eventually("the chat", || {
+			let text = client
+				.capture(id, CaptureFormat::Text, stencil_term::Capture::default())
+				.expect("a capture");
+			text.contains("chat-up").then_some(())
+		});
+	}
+	client.publish(json!({"panes": [{"id": wrapped}, {"id": replaced}]}).to_string());
+	let state = state_of(&daemon.socket);
+	eventually("the state file", || state.exists().then_some(()));
+	client.detach();
+	daemon.stop_and_restart();
+
+	let _window = connect(&daemon.socket);
+	let typed = |name| {
+		eventually("the reopen typed into the shell", || {
+			std::fs::read_to_string(dir.path().join(name).join("typed")).ok()
+		})
+	};
+	let wrapped = typed("wrapped");
+	assert!(wrapped.starts_with("sandbox -k "), "{wrapped}");
+	assert!(
+		wrapped
+			.trim_end()
+			.ends_with(r"acp '--deny-tool' 'shell(it'\''s)' --resume 'copilot:wrapped'"),
+		"{wrapped}"
+	);
+	assert_eq!(typed("replaced").trim_end(), "open-other --resume 'copilot:replaced'");
+}

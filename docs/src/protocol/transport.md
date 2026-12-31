@@ -126,9 +126,10 @@ ESC _ tsp;b;mime=image/png;<base64> ESC \
   the first chunk).
 - Blobs are content-addressed, shared by the pane's surfaces, and kept on
   disk by Tern, so a restored screen shows its images without a resend, and
-  an `image` node naming a blob this pane never received draws it from the
-  disk copy when another pane sent it. Ask which you still need to send with
-  the `blobs` query ([Handshake](handshake.md#other-queries)).
+  a node naming a blob this pane never received (such as an `image`, `avatar`
+  or `attachment`) draws it from the disk copy when another pane sent it. Ask
+  which you still need to send with the `blobs` query
+  ([Handshake](handshake.md#other-queries)).
 
 ### Through Tern's blob cache
 

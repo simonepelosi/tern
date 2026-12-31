@@ -21,6 +21,8 @@ impl Canvas {
 	) {
 		let View { px: [w, h], scale, device: device_scale, clear, clip, window, drawable } = view;
 		let key = view_key(&view);
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		self.rouse();
 		self.replay.reset();
 		self.leaves.begin(me.is_some() && drawable.is_none());
 		self.timings.created = 0;
@@ -65,7 +67,8 @@ impl Canvas {
 		self.targets.sense = None;
 		let root = Tex::Frame;
 		let c = clear.clamp().premultiply();
-		self.frame.frame_dims = view.frame_dims(sh);
+		let held = self.frame.frame_target.as_ref().map(|t| [t.w, t.h]);
+		self.frame.frame_dims = view.frame_dims(sh, held);
 		if drawable.is_none() {
 			self.ensure_frame(sh, device, view);
 		}

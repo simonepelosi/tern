@@ -21,13 +21,14 @@ use bytes::Bytes;
 use prost::Message;
 use serde::{Serialize, Serializer};
 use stencil_color::Rgb8;
+use stencil_hash::HashMap;
 use stencil_term::{
 	CaptureFormat, Key, Mods, MouseAction, MouseButton, PromptConfig, PromptStyle, SurfaceEnv,
 	Theme, Values,
 };
 
 use super::{
-	identity::{Hop, Identity, MAX_HOPS, Method},
+	identity::{Actor, Hop, Identity, MAX_HOPS, Method},
 	legacy,
 };
 use crate::{

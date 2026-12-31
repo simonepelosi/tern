@@ -25,25 +25,158 @@ const SPARK: usize = 120;
 const BAR: usize = 12;
 /// Partial blocks for a bar's last cell, by eighths.
 const EIGHTHS: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
-/// `curl` options whose output isn't the transfer itself.
-const CURL_DECLINE: &[&str] = &[
-	"-w",
-	"--write-out",
-	"--trace",
-	"--trace-ascii",
-	"-h",
-	"--help",
-	"-V",
-	"--version",
-	"-M",
-	"--manual",
+/// `curl` short options that take an argument: the rest of their word, or
+/// the next argument, is that option's value.
+const CURL_VALUED_SHORT: &str = "ACDEFHKPQTUXYbcdemortuwxyz";
+/// `curl` long options that take an argument in the next word (unless `=` gives
+/// it).
+const CURL_VALUED_LONG: &[&str] = &[
+	"abstract-unix-socket",
+	"alt-svc",
+	"aws-sigv4",
+	"cacert",
+	"capath",
+	"cert",
+	"cert-type",
+	"ciphers",
+	"config",
+	"connect-timeout",
+	"connect-to",
+	"continue-at",
+	"cookie",
+	"cookie-jar",
+	"create-file-mode",
+	"crlfile",
+	"curves",
+	"data",
+	"data-ascii",
+	"data-binary",
+	"data-raw",
+	"data-urlencode",
+	"delegation",
+	"dns-interface",
+	"dns-ipv4-addr",
+	"dns-ipv6-addr",
+	"dns-servers",
+	"doh-url",
+	"dump-header",
+	"ech",
+	"egd-file",
+	"engine",
+	"etag-compare",
+	"etag-save",
+	"expect100-timeout",
+	"form",
+	"form-string",
+	"ftp-account",
+	"ftp-alternative-to-user",
+	"ftp-method",
+	"ftp-port",
+	"ftp-ssl-ccc-mode",
+	"happy-eyeballs-timeout-ms",
+	"haproxy-clientip",
+	"header",
+	"hostpubmd5",
+	"hostpubsha256",
+	"hsts",
+	"interface",
+	"ip-tos",
+	"ipfs-gateway",
+	"json",
+	"keepalive-cnt",
+	"keepalive-time",
+	"key",
+	"key-type",
+	"knownhosts",
+	"krb",
+	"libcurl",
+	"limit-rate",
+	"local-port",
+	"login-options",
+	"mail-auth",
+	"mail-from",
+	"mail-rcpt",
+	"max-filesize",
+	"max-redirs",
+	"max-time",
+	"netrc-file",
+	"noproxy",
+	"oauth2-bearer",
+	"output",
+	"output-dir",
+	"parallel-max",
+	"parallel-max-host",
+	"pass",
+	"pinnedpubkey",
+	"preproxy",
+	"proto",
+	"proto-default",
+	"proto-redir",
+	"proxy",
+	"proxy-cacert",
+	"proxy-capath",
+	"proxy-cert",
+	"proxy-cert-type",
+	"proxy-ciphers",
+	"proxy-crlfile",
+	"proxy-header",
+	"proxy-key",
+	"proxy-key-type",
+	"proxy-pass",
+	"proxy-pinnedpubkey",
+	"proxy-service-name",
+	"proxy-tls13-ciphers",
+	"proxy-tlsauthtype",
+	"proxy-tlspassword",
+	"proxy-tlsuser",
+	"proxy-user",
+	"proxy1.0",
+	"pubkey",
+	"quote",
+	"random-file",
+	"range",
+	"rate",
+	"referer",
+	"request",
+	"request-target",
+	"resolve",
+	"retry",
+	"retry-delay",
+	"retry-max-time",
+	"sasl-authzid",
+	"service-name",
+	"sigalgs",
+	"socks4",
+	"socks4a",
+	"socks5",
+	"socks5-gssapi-service",
+	"socks5-hostname",
+	"speed-limit",
+	"speed-time",
+	"ssl-sessions",
+	"stderr",
+	"telnet-option",
+	"tftp-blksize",
+	"time-cond",
+	"tls-max",
+	"tls13-ciphers",
+	"tlsauthtype",
+	"tlspassword",
+	"tlsuser",
+	"trace",
+	"trace-ascii",
+	"trace-config",
+	"unix-socket",
+	"upload-file",
+	"upload-flags",
+	"url",
+	"url-query",
+	"user",
+	"user-agent",
+	"variable",
+	"vlan-priority",
+	"write-out",
 ];
-/// `curl` options that save the body to a file (its terminal output is the
-/// progress meter).
-const CURL_SAVE: &[&str] =
-	&["-o", "--output", "-O", "--remote-name", "--remote-name-all", "--output-dir"];
-/// `curl` options that print response headers before the body.
-const CURL_HEADERS: &[&str] = &["-i", "--include", "-I", "--head", "--show-headers"];
 /// httpie/xh options that leave the terminal (downloads, offline request dumps)
 /// or print help.
 const HTTPIE_DECLINE: &[&str] = &["-d", "--download", "--offline", "--help", "--version"];
@@ -151,22 +284,252 @@ fn has_operand(cmd: &Command<'_>) -> bool {
 	cmd.args.iter().any(|a| !a.starts_with('-'))
 }
 
+/// What an option's `--no-` or `--expand-` prefix changes.
+#[derive(Clone, Copy)]
+enum Prefix {
+	Plain,
+	No,
+	Expand,
+}
+
+/// One URL/output binding slot of curl's `getout` list: URLs and outputs pair
+/// up independently, each filling its next unfilled slot.
+#[derive(Default)]
+struct Getout {
+	url_set: bool,
+	out_set: bool,
+	to_file: bool,
+}
+
+/// One curl operation, with its own output switches and `getout` list.
+#[derive(Default)]
+struct Operation {
+	headers:         bool,
+	dump_stdout:     bool,
+	remote_name_all: bool,
+	config:          bool,
+	url_get:         usize,
+	url_out:         usize,
+	nodes:           Vec<Getout>,
+}
+
+impl Operation {
+	/// A new `getout` node starts with the current remote-name default.
+	fn new_node(&self) -> Getout {
+		Getout { to_file: self.remote_name_all, ..Getout::default() }
+	}
+
+	/// Next `getout` node whose URL isn't set yet, appending one if needed.
+	fn add_url(&mut self) {
+		while self.url_get < self.nodes.len() && self.nodes[self.url_get].url_set {
+			self.url_get += 1;
+		}
+		if self.url_get == self.nodes.len() {
+			let node = self.new_node();
+			self.nodes.push(node);
+		}
+		self.nodes[self.url_get].url_set = true;
+	}
+
+	/// Next `getout` node without an output set yet, appending one if needed.
+	fn next_out_node(&mut self) -> &mut Getout {
+		while self.url_out < self.nodes.len() && self.nodes[self.url_out].out_set {
+			self.url_out += 1;
+		}
+		if self.url_out == self.nodes.len() {
+			let node = self.new_node();
+			self.nodes.push(node);
+		}
+		&mut self.nodes[self.url_out]
+	}
+}
+
+/// What a `curl` command line does with its output, read by skipping option
+/// values and splitting bundles the way `curl` itself does.
+#[derive(Default)]
+struct CurlOpts {
+	decline:    bool,
+	verbose:    bool,
+	operations: Vec<Operation>,
+}
+
+impl CurlOpts {
+	fn read(args: &[String]) -> Self {
+		let mut opts = Self { operations: vec![Operation::default()], ..Self::default() };
+		let mut stillflags = true;
+		let mut i = 0;
+		while let Some(arg) = args.get(i).map(String::as_str) {
+			if stillflags && arg == "--" {
+				stillflags = false;
+			} else if stillflags && let Some(word) = arg.strip_prefix("--") {
+				let (word, prefix) = if let Some(rest) = word.strip_prefix("no-") {
+					(rest, Prefix::No)
+				} else if let Some(rest) = word.strip_prefix("expand-") {
+					(rest, Prefix::Expand)
+				} else {
+					(word, Prefix::Plain)
+				};
+				let (name, inline) = match word.split_once('=') {
+					Some((name, value)) => (name, Some(value)),
+					None => (word, None),
+				};
+				let valued = CURL_VALUED_LONG.contains(&name);
+				if matches!(prefix, Prefix::No) && valued {
+					opts.decline = true;
+				} else if valued {
+					let val = if let Some(v) = inline {
+						Some(v)
+					} else {
+						i += 1;
+						args.get(i).map(String::as_str)
+					};
+					if val.is_none() {
+						opts.decline = true;
+					}
+					opts.long(name, val, prefix);
+				} else {
+					opts.long(name, None, prefix);
+				}
+			} else if stillflags && arg.starts_with('-') && arg.len() > 1 {
+				let mut rest = &arg[1..];
+				while let Some(c) = rest.chars().next() {
+					rest = &rest[c.len_utf8()..];
+					// `:` is short `--next`; curl ignores the rest of this word.
+					if c == ':' {
+						opts.next_operation();
+						break;
+					}
+					if CURL_VALUED_SHORT.contains(c) {
+						let val = if rest.is_empty() {
+							i += 1;
+							args.get(i).map(String::as_str)
+						} else {
+							Some(rest)
+						};
+						opts.short(c, val);
+						break;
+					}
+					opts.short(c, None);
+				}
+			} else {
+				opts.current().add_url();
+			}
+			i += 1;
+		}
+		for op in &mut opts.operations {
+			if op.config && !op.nodes.iter().any(|node| node.url_set) {
+				op.add_url();
+			}
+		}
+		opts
+	}
+
+	fn current(&mut self) -> &mut Operation {
+		self.operations.last_mut().expect("curl has one operation")
+	}
+
+	fn next_operation(&mut self) {
+		self.operations.push(Operation::default());
+	}
+
+	fn parse_output(&mut self, val: Option<&str>) {
+		let Some(val) = val else {
+			self.decline = true;
+			return;
+		};
+		let node = self.current().next_out_node();
+		node.out_set = true;
+		node.to_file = val != "-";
+	}
+
+	fn parse_remote_name(&mut self, toggle: bool) {
+		if !toggle && !self.current().remote_name_all {
+			return;
+		}
+		let node = self.current().next_out_node();
+		node.out_set = true;
+		node.to_file = toggle;
+	}
+
+	fn short(&mut self, c: char, val: Option<&str>) {
+		match c {
+			'w' | 'h' | 'V' | 'M' => self.decline = true,
+			'v' => self.verbose = true,
+			'o' => self.parse_output(val),
+			'O' => self.parse_remote_name(true),
+			'i' | 'I' => self.current().headers = true,
+			'D' => self.current().dump_stdout = val == Some("-"),
+			'K' => {
+				self.current().config = true;
+				if val.is_none() {
+					self.decline = true;
+				}
+			},
+			_ => {},
+		}
+	}
+
+	fn long(&mut self, name: &str, val: Option<&str>, prefix: Prefix) {
+		let toggle = !matches!(prefix, Prefix::No);
+		let expand = matches!(prefix, Prefix::Expand);
+		match name {
+			"write-out" | "trace" | "trace-ascii" | "help" | "version" => self.decline = true,
+			"manual" if toggle => self.decline = true,
+			"verbose" => self.verbose = toggle,
+			"output" => {
+				if expand && val.is_some_and(|v| v.contains("{{")) {
+					self.decline = true;
+				}
+				self.parse_output(val);
+			},
+			"url" => self.current().add_url(),
+			"remote-name" => self.parse_remote_name(toggle),
+			"remote-name-all" => self.current().remote_name_all = toggle,
+			"include" | "head" | "show-headers" => self.current().headers = toggle,
+			"dump-header" => self.current().dump_stdout = val == Some("-"),
+			"config" => self.current().config = true,
+			"next" if toggle => self.next_operation(),
+			_ => {},
+		}
+	}
+}
+
 /// The view for a `curl` invocation, or `None` when its output isn't a
 /// transfer.
 fn curl(cmd: &Command<'_>) -> Option<View> {
-	if cmd.flag(CURL_DECLINE) || !has_operand(cmd) {
+	let opts = CurlOpts::read(&cmd.args);
+	if opts.decline {
 		return None;
 	}
-	let to_stdout = cmd.value(&["-o", "--output"]) == Some("-");
-	Some(if cmd.flag(&["-v", "--verbose"]) {
-		curl_verbose
-	} else if cmd.flag(CURL_SAVE) && !to_stdout {
-		curl_download
-	} else if cmd.flag(CURL_HEADERS) || cmd.value(&["-D", "--dump-header"]) == Some("-") {
-		http_include
+	if !opts
+		.operations
+		.iter()
+		.any(|op| op.nodes.iter().any(|node| node.url_set))
+	{
+		return None;
+	}
+	let any_dump_stdout = opts.operations.iter().any(|op| op.dump_stdout);
+	let all_files = opts
+		.operations
+		.iter()
+		.flat_map(|op| &op.nodes)
+		.filter(|node| node.url_set)
+		.all(|node| node.to_file);
+	let any_headers = opts
+		.operations
+		.iter()
+		.any(|op| op.headers && op.nodes.iter().any(|node| node.url_set && !node.to_file));
+	if opts.verbose {
+		Some(curl_verbose)
+	} else if any_dump_stdout {
+		Some(http_include)
+	} else if all_files {
+		Some(curl_download)
+	} else if any_headers {
+		Some(http_include)
 	} else {
-		http_body
-	})
+		Some(http_body)
+	}
 }
 
 /// The view for an httpie/xh invocation: headers and body unless it prints the
@@ -331,7 +694,7 @@ impl Ping {
 			(format!("{seq}{}", ms(t)), t)
 		} else {
 			self.lost += 1;
-			(format!("{seq}lost"), 0.0)
+			(stencil_i18n::tr!("net.lost", seq = seq), 0.0)
 		};
 		if self.samples.len() == SPARK {
 			self.samples.pop_front();
@@ -916,14 +1279,14 @@ fn wget(lines: &[OutputLine], _status: Option<i32>, _ctx: &Ctx) -> Option<Node> 
 			]));
 		}
 		let items: Vec<_> = [
-			("File", d.file),
-			("Type", d.kind),
-			("Length", d.length),
-			("Speed", d.speed),
-			("Time", d.took),
+			(stencil_i18n::tr!("net.file"), d.file, true),
+			(stencil_i18n::tr!("net.type"), d.kind, false),
+			(stencil_i18n::tr!("net.length"), d.length, false),
+			(stencil_i18n::tr!("net.speed"), d.speed, false),
+			(stencil_i18n::tr!("net.time"), d.took, false),
 		]
 		.into_iter()
-		.filter_map(|(k, v)| Some((label(k), vec![span(v?, if k == "File" { "path" } else { "" })])))
+		.filter_map(|(k, v, path)| Some((label(k), vec![span(v?, if path { "path" } else { "" })])))
 		.collect();
 		if !items.is_empty() {
 			c.push(build::kv(items));
@@ -1054,14 +1417,14 @@ fn dig_view(texts: &[&str]) -> Option<Node> {
 			if let Some(s) = after(rest, "status: ") {
 				rcode = s.split(',').next();
 			}
-			for (key, name) in [
-				("Query time: ", "Query time"),
-				("SERVER: ", "Server"),
-				("WHEN: ", "When"),
-				("MSG SIZE  rcvd: ", "Size"),
+			for (key, name, style) in [
+				("Query time: ", stencil_i18n::tr!("net.query_time"), ""),
+				("SERVER: ", stencil_i18n::tr!("net.server"), "code"),
+				("WHEN: ", stencil_i18n::tr!("net.when"), ""),
+				("MSG SIZE  rcvd: ", stencil_i18n::tr!("net.size"), ""),
 			] {
 				if let Some(v) = rest.strip_prefix(key) {
-					stats.push((label(name), vec![span(v, if name == "Server" { "code" } else { "" })]));
+					stats.push((label(name), vec![span(v, style)]));
 				}
 			}
 			if rest.contains("timed out") || rest.contains("error") || rest.contains("no servers") {
@@ -1117,8 +1480,7 @@ fn dig_view(texts: &[&str]) -> Option<Node> {
 		.iter()
 		.filter(|(t, r)| *t != "QUESTION" && !r.is_empty())
 	{
-		let mut name = title.to_ascii_lowercase();
-		name[..1].make_ascii_uppercase();
+		let name = build::sentence_case(title);
 		let mut rows = vec![records_table(recs, true)];
 		if recs.len() > MAX_ROWS {
 			rows.push(build::overflow(recs.len() - MAX_ROWS));
@@ -1747,6 +2109,262 @@ mod tests {
 	}
 
 	#[test]
+	fn curl_bundled_and_attached_options() {
+		let json_body = "{\"ok\": true}\n";
+		// `-dhello` posts data, its letters aren't bundled `-h`/`-e` flags.
+		let v = view("curl -sdhello https://example.com", json_body);
+		assert_eq!(testing::find(&v, "tree").len(), 1);
+		// `-so -` writes the body to stdout even though `-o` is present.
+		let to_stdout = view("curl -so - https://example.com", json_body);
+		assert_eq!(testing::find(&to_stdout, "tree").len(), 1);
+		assert!(testing::find(&to_stdout, "progress").is_empty());
+		// `-sD-` dumps headers to stdout before the body.
+		let dump = view(
+			"curl -sD- https://example.com",
+			include_str!("../tests/fixtures/net/curl_i_json.txt"),
+		);
+		assert_eq!(badges(&dump), [("200".to_owned(), "success".to_owned())]);
+		// A digit inside a bundle doesn't hide `-v`.
+		let verbose =
+			view("curl -4sv https://example.com", include_str!("../tests/fixtures/net/curl_v.txt"));
+		assert!(testing::find(&verbose, "section").len() >= 3);
+		// `:` is short `--next`: options after it in the same word are ignored by
+		// curl (`-:h` doesn't print help, `-s:v` doesn't turn on verbose), while
+		// options before it still apply (`-sv:` is verbose).
+		let json = "{\"ok\": true}\n";
+		assert!(lens("curl -s https://example.com/a -:h https://example.com/b").is_some());
+		let after_colon_o = view("curl -s https://example.com/a -:oout https://example.com/b", json);
+		assert_eq!(testing::find(&after_colon_o, "tree").len(), 1);
+		assert!(testing::find(&after_colon_o, "progress").is_empty());
+		let sv_colon = view("curl -s https://example.com/a -s:v https://example.com/b", json);
+		assert_eq!(testing::find(&sv_colon, "tree").len(), 1);
+		assert!(testing::find(&sv_colon, "section").is_empty());
+		let before_colon_v = view(
+			"curl -s https://example.com/a -sv: https://example.com/b",
+			include_str!("../tests/fixtures/net/curl_v.txt"),
+		);
+		assert!(testing::find(&before_colon_v, "section").len() >= 3);
+	}
+
+	#[test]
+	fn curl_option_values_are_not_flags() {
+		// `-d`/`--data` values that look like flags belong to `-d`, not curl.
+		assert!(lens("curl -d -h https://example.com").is_some());
+		assert!(lens("curl -d --help https://example.com").is_some());
+		assert!(lens("curl -d -w https://example.com").is_some());
+		// An option value of `-v` or `-i` doesn't switch the lens.
+		let v = view("curl -A -v https://example.com", "{\"ok\": true}\n");
+		assert_eq!(testing::find(&v, "tree").len(), 1);
+		assert!(testing::find(&v, "section").is_empty());
+		let no_headers = view("curl -H -i https://example.com", "{\"ok\": true}\n");
+		assert_eq!(testing::find(&no_headers, "tree").len(), 1);
+		// `--output-dir` consumes its value even when that value looks like `-v`.
+		let dir = view(
+			"curl --output-dir -v -o out.json https://example.com",
+			include_str!("../tests/fixtures/net/curl_o.txt"),
+		);
+		assert!(!testing::find(&dir, "progress").is_empty());
+		assert!(testing::find(&dir, "section").is_empty());
+		// Real decline flags still decline.
+		assert!(lens("curl -h https://example.com").is_none());
+		assert!(lens("curl -sw '%{http_code}' https://example.com").is_none());
+	}
+
+	#[test]
+	fn curl_per_url_output_destinations() {
+		let json_body = "{\"ok\": true}\n";
+		// First URL goes to stdout, second to a file: the body lens renders the
+		// first response, not the download summary.
+		let mixed =
+			view("curl -o - http://example.com/a -so body.json http://example.com/b", json_body);
+		assert_eq!(testing::find(&mixed, "tree").len(), 1);
+		assert!(testing::find(&mixed, "progress").is_empty());
+		assert!(badges(&mixed).is_empty());
+		// Every URL saving to a file uses the download view.
+		let all_files = view(
+			"curl -o a.json http://example.com/a -o b.json http://example.com/b",
+			include_str!("../tests/fixtures/net/curl_o.txt"),
+		);
+		assert!(!testing::find(&all_files, "progress").is_empty());
+		// First URL saved to a file and a later one to stdout renders the
+		// response that lands on the terminal.
+		let later_stdout =
+			view("curl -o body.json http://example.com/a -o - http://example.com/b", json_body);
+		assert_eq!(testing::find(&later_stdout, "tree").len(), 1);
+		assert!(testing::find(&later_stdout, "progress").is_empty());
+		assert!(badges(&later_stdout).is_empty());
+	}
+
+	#[test]
+	fn curl_remote_name_all_and_output_overrides() {
+		let json_body = "{\"ok\": true}\n";
+		let download = include_str!("../tests/fixtures/net/curl_o.txt");
+		// `--remote-name-all` makes every URL save to its remote name.
+		let all = view("curl --remote-name-all http://example.com/a http://example.com/b", download);
+		assert!(!testing::find(&all, "progress").is_empty());
+		// An explicit `-o -` overrides the remote-name default for its URL.
+		let stdout = view("curl --remote-name-all -o - http://example.com/a", json_body);
+		assert_eq!(testing::find(&stdout, "tree").len(), 1);
+		assert!(testing::find(&stdout, "progress").is_empty());
+		// URLs before the switch keep the stdout default.
+		let ordered = view("curl http://example.com/a --remote-name-all", json_body);
+		assert_eq!(testing::find(&ordered, "tree").len(), 1);
+	}
+
+	#[test]
+	fn curl_config_file_urls_are_transfers() {
+		let json_body = "{\"ok\": true}\n";
+		let download = include_str!("../tests/fixtures/net/curl_o.txt");
+		// A config file supplies the URL when the command line has none.
+		let separate = view("curl -K config.txt", json_body);
+		assert_eq!(testing::find(&separate, "tree").len(), 1);
+		let long = view("curl --config config.txt", json_body);
+		assert_eq!(testing::find(&long, "tree").len(), 1);
+		let inline = view("curl --config=config.txt", json_body);
+		assert_eq!(testing::find(&inline, "tree").len(), 1);
+		let attached = view("curl -sKconfig.txt", json_body);
+		assert_eq!(testing::find(&attached, "tree").len(), 1);
+		// Output options pair with the config URL like a positional URL.
+		let saved = view("curl -K config.txt -o out.json", download);
+		assert!(!testing::find(&saved, "progress").is_empty());
+		let stdout = view("curl -o - -K config.txt", json_body);
+		assert_eq!(testing::find(&stdout, "tree").len(), 1);
+		// `-K` with no value is an incomplete command, not a transfer.
+		assert!(lens("curl -K").is_none());
+	}
+
+	#[test]
+	fn curl_header_dumps_with_output_files() {
+		let json_body = "{\"ok\": true}\n";
+		let include = include_str!("../tests/fixtures/net/curl_i_json.txt");
+		let download = include_str!("../tests/fixtures/net/curl_o.txt");
+		// Dumping headers to a file leaves only the body on stdout.
+		let dumped = view("curl -D headers.txt http://example.com", json_body);
+		assert_eq!(testing::find(&dumped, "tree").len(), 1);
+		assert!(badges(&dumped).is_empty());
+		// Dumping headers to stdout with a body still going to stdout shows both.
+		let stdout = view("curl -D - http://example.com", include);
+		assert_eq!(badges(&stdout), [("200".to_owned(), "success".to_owned())]);
+		// A header-only request uses the headers view.
+		let head = view("curl -I http://example.com", include);
+		assert_eq!(badges(&head), [("200".to_owned(), "success".to_owned())]);
+		// Headers dumped to stdout for a mix of file and stdout transfers.
+		let mixed =
+			view("curl -D - -o body.json http://example.com/a -o - http://example.com/b", include);
+		assert_eq!(badges(&mixed), [("200".to_owned(), "success".to_owned())]);
+		// Only bodies saved to files use the download view.
+		let files = view("curl -D headers.txt -o out.txt http://example.com", download);
+		assert!(!testing::find(&files, "progress").is_empty());
+		// A header dump to stdout shows even when every body goes to a file.
+		let headers_only = view("curl -sD - -o /dev/null http://example.com", include);
+		assert_eq!(badges(&headers_only), [("200".to_owned(), "success".to_owned())]);
+	}
+
+	#[test]
+	fn curl_next_starts_new_operation() {
+		let json_body = "{\"ok\": true}\n";
+		let include = include_str!("../tests/fixtures/net/curl_i_json.txt");
+		let download = include_str!("../tests/fixtures/net/curl_o.txt");
+		// `--next` resets `--remote-name-all`: the second URL prints to stdout.
+		let reset_remote = view(
+			"curl -s --remote-name-all http://example.com/a --next -s http://example.com/b",
+			json_body,
+		);
+		assert_eq!(testing::find(&reset_remote, "tree").len(), 1);
+		assert!(testing::find(&reset_remote, "progress").is_empty());
+		// `-:` is the short spelling and also starts a new operation.
+		let short =
+			view("curl -s --remote-name-all http://example.com/a -: http://example.com/b", json_body);
+		assert_eq!(testing::find(&short, "tree").len(), 1);
+		assert!(testing::find(&short, "progress").is_empty());
+		// Output slots don't pair with URLs in the next operation.
+		let outputs =
+			view("curl -s -o x -o y http://example.com/a --next -s http://example.com/b", json_body);
+		assert_eq!(testing::find(&outputs, "tree").len(), 1);
+		assert!(testing::find(&outputs, "progress").is_empty());
+		// Header switches reset per operation, while headers from an operation
+		// writing to stdout still choose the headers-included view.
+		let headers = view(
+			"curl -s -i http://example.com/a --next -s --no-include http://example.com/b",
+			include,
+		);
+		assert_eq!(badges(&headers), [("200".to_owned(), "success".to_owned())]);
+		// Headers saved to a file by the first operation don't affect the stdout
+		// response of the next one.
+		let saved_headers =
+			view("curl -s -i -o a.txt http://example.com/a --next -s http://example.com/b", json_body);
+		assert_eq!(testing::find(&saved_headers, "tree").len(), 1);
+		assert!(badges(&saved_headers).is_empty());
+		// A later operation can turn headers back on.
+		let later_headers =
+			view("curl -s http://example.com/a --next -s -i http://example.com/b", include);
+		assert_eq!(badges(&later_headers), [("200".to_owned(), "success".to_owned())]);
+		// Both operations saving to files still use the download view.
+		let all_files = view(
+			"curl -s --remote-name-all http://example.com/a --next --remote-name-all \
+			 http://example.com/b",
+			download,
+		);
+		assert!(!testing::find(&all_files, "progress").is_empty());
+	}
+
+	#[test]
+	fn curl_inverse_header_switches_in_order() {
+		let json_body = "{\"ok\": true}\n";
+		// `-4si` turns headers on, then `--no-show-headers` turns them back off.
+		let off = view("curl -4si --no-show-headers http://example.com", json_body);
+		assert_eq!(testing::find(&off, "tree").len(), 1);
+		assert!(badges(&off).is_empty());
+		// `-i` after `--no-show-headers` turns headers back on.
+		let on = view(
+			"curl -4s --no-show-headers -i http://example.com",
+			include_str!("../tests/fixtures/net/curl_i_json.txt"),
+		);
+		assert_eq!(badges(&on), [("200".to_owned(), "success".to_owned())]);
+	}
+
+	#[test]
+	fn curl_expand_long_options() {
+		let json_body = "{\"ok\": true}\n";
+		// `--help` is the value of `--data-raw`, not curl's help switch.
+		let v = view("curl --expand-data-raw --help http://example.com", json_body);
+		assert_eq!(testing::find(&v, "tree").len(), 1);
+		let inline = view("curl --expand-data-raw=--help http://example.com", json_body);
+		assert_eq!(testing::find(&inline, "tree").len(), 1);
+		// Without placeholders an expanded output value is a plain literal.
+		let stdout = view("curl --expand-output - http://example.com", json_body);
+		assert_eq!(testing::find(&stdout, "tree").len(), 1);
+		assert!(testing::find(&stdout, "progress").is_empty());
+		// A literal `%` isn't an expansion placeholder.
+		let percent = view(
+			"curl --expand-output '100%.json' http://example.com",
+			include_str!("../tests/fixtures/net/curl_o.txt"),
+		);
+		assert!(!testing::find(&percent, "progress").is_empty());
+		// Unresolvable variable placeholders deciding the output mode decline.
+		assert!(lens("curl --expand-output={{out}} http://example.com").is_none());
+		// `--expand-` on a flag option like `--expand-head` isn't followed by a
+		// value word.
+		assert!(lens("curl --expand-head http://example.com").is_some());
+	}
+
+	#[test]
+	fn curl_urls_from_walker_not_raw_operands() {
+		let json_body = "{\"ok\": true}\n";
+		let eq_url = view("curl --url=https://api.example.com/x", json_body);
+		assert_eq!(testing::find(&eq_url, "tree").len(), 1);
+		let sep_url = view("curl --url https://api.example.com/x", json_body);
+		assert_eq!(testing::find(&sep_url, "tree").len(), 1);
+		// `-d` consumes its operand, leaving no URL at all.
+		assert!(lens("curl -d hello").is_none());
+		// After `--` every operand is a positional URL, even `--url=…` or `-i`.
+		assert!(lens("curl -- --url=foo").is_some());
+		let dash_url = view("curl -- -i", json_body);
+		assert_eq!(testing::find(&dash_url, "tree").len(), 1);
+		assert!(badges(&dash_url).is_empty());
+	}
+
+	#[test]
 	fn xh_colored_json() {
 		let v =
 			view("xh https://httpbin.org/json", include_str!("../tests/fixtures/net/xh_json.txt"));
@@ -1779,6 +2397,16 @@ mod tests {
 		assert_eq!(style(&v, 0, "type"), "info");
 		assert_eq!(kv(&v, "Query time").unwrap().0, "89 msec");
 		assert_eq!(kv(&v, "Server").unwrap().0, "192.168.10.1#53(192.168.10.1)");
+	}
+
+	#[test]
+	fn dig_keeps_records_under_empty_and_non_ascii_headings() {
+		for (title, label) in [("", ""), ("éTAT", "état"), ("ANSWER", "Answer")] {
+			let output = format!(";; {title} SECTION:\nexample.com. 60 IN A 192.0.2.1\n");
+			let v = view("dig example.com", &output);
+			assert_eq!(testing::find(&v, "section")[0]["p"]["head"][0]["t"], label);
+			assert_eq!(column(&v, "value"), ["192.0.2.1"]);
+		}
 	}
 
 	#[test]

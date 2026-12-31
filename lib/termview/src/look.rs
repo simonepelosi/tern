@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use stencil_term::{Attrs, Color, Palette, Run, Underline};
+use stencil_term::{Attrs, Color, CursorColors, Palette, ProgramColor, Run, Underline};
 use stencil_ui::{
 	ComputedStyle, VarColor,
 	color::{Rgb8, Rgba},
@@ -36,6 +36,16 @@ impl Tone {
 			Color::Indexed(i) if i < 16 => Self::Ansi(i),
 			Color::Indexed(i) => Self::Rgb(palette.palette(i)),
 			Color::Rgb(rgb) => Self::Rgb(rgb),
+		}
+	}
+
+	/// The tone as a CSS color, a slot as the theme's variable for it.
+	pub fn css(self) -> String {
+		match self {
+			Self::Fg => format!("var({})", VARS[0]),
+			Self::Bg => format!("var({})", VARS[1]),
+			Self::Ansi(i) => format!("var({})", VARS[ANSI + usize::from(i & 15)]),
+			Self::Rgb(rgb) => rgb.to_string(),
 		}
 	}
 }
@@ -99,6 +109,45 @@ pub fn look(run: &Run, palette: &Palette, bold_bright: bool) -> Look {
 	Look { fg, back, attrs: pen.attrs, underline: pen.underline, ul_color }
 }
 
+/// The text and background of the cell at column `col` of a row's `runs`,
+/// under any selection or search mark.
+pub fn cell_tones(runs: &[Run], col: u16, palette: &Palette, bold_bright: bool) -> [Tone; 2] {
+	run_at(runs, col).map_or([Tone::Fg, Tone::Bg], |run| {
+		let look = look(run, palette, bold_bright);
+		let bg = match look.back {
+			Some(Back::Tone(tone)) => tone,
+			_ => Tone::Bg,
+		};
+		[look.fg, bg]
+	})
+}
+
+/// The cursor's fill and the ink of the character under it where the program
+/// chose them (`colors`), over a cell of text and background `cell`
+/// ([`cell_tones`]); `None` leaves the theme's ([`CURSOR_VARS`]).
+pub fn cursor_tones(colors: CursorColors, cell: impl FnOnce() -> [Tone; 2]) -> [Option<Tone>; 2] {
+	let set = |color| match color {
+		ProgramColor::Rgb(rgb) => Some(Tone::Rgb(rgb)),
+		ProgramColor::NotSet | ProgramColor::Special => None,
+	};
+	match colors {
+		CursorColors { fill: ProgramColor::Special, .. } => {
+			let [fg, bg] = cell();
+			// A cell of one color would hide the cursor.
+			if fg == bg {
+				[Some(Tone::Fg), Some(Tone::Bg)]
+			} else {
+				[Some(fg), Some(bg)]
+			}
+		},
+		CursorColors { fill, text: ProgramColor::Special } => [set(fill), Some(cell()[1])],
+		CursorColors { fill, text } => [set(fill), set(text)],
+	}
+}
+
+/// The cursor's fill and the character under a covering one.
+pub const CURSOR_VARS: [&str; 2] = ["--tv-cur", "--tv-cur-ink"];
+
 /// The color properties [`Inks`] reads, in [`Inks::vars`] order: the
 /// foreground, background, selection, search marks 1–3, ANSI 0–15, the
 /// find's current match, the selection gradient's ends, the host's link
@@ -130,8 +179,8 @@ const VARS: [&str; 28] = [
 	"--tv-sel-a",
 	"--tv-sel-b",
 	"--tv-link",
-	"--tv-cur",
-	"--tv-cur-ink",
+	CURSOR_VARS[0],
+	CURSOR_VARS[1],
 ];
 
 /// Index in [`VARS`] of `--tv-m1`.

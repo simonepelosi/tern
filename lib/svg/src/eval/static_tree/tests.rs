@@ -897,6 +897,22 @@ fn svg_geometry_cascades_and_resolves_percentages_in_local_user_space() {
 }
 
 #[test]
+fn oversized_custom_options_leave_room_for_local_overrides() {
+	let options = Options {
+		properties: vec![("--unused".into(), "x".repeat(4 << 20)), ("--paint".into(), "red".into())],
+		..Options::default()
+	};
+	let tree = Tree::from_str(
+		r#"<svg><rect id="inherited" width="1" height="1" style="fill:var(--unused, var(--paint))"/>
+<rect id="local" width="1" height="1" style="--paint:blue;fill:var(--paint)"/></svg>"#,
+		&options,
+	)
+	.unwrap();
+	assert_eq!(fill_color(path(&tree, "inherited")), Color::Rgb(Rgb8([255, 0, 0])));
+	assert_eq!(fill_color(path(&tree, "local")), Color::Rgb(Rgb8([0, 0, 255])));
+}
+
+#[test]
 fn computed_css_paint_respects_source_order_and_custom_properties() {
 	let options = Options {
 		style_sheet: Some("#override, #inline { color: blue }".into()),

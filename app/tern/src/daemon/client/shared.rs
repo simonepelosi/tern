@@ -338,29 +338,37 @@ struct Ledger {
 	pending:  u64,
 }
 
+/// A split checkpoint in transfer: its pane, its size so far and its parts.
+type Checkpoint = (u64, usize, Vec<Bytes>);
+
 /// What the connection keeps per pane, and which screens to pull next.
 #[derive(Default)]
 pub(super) struct Panes {
 	/// Each pane's state.
-	pub(super) map:        HashMap<u64, PaneState>,
-	next_inbox:            u64,
+	pub(super) map:       HashMap<u64, PaneState>,
+	next_inbox:           u64,
 	/// Snapshot decoders currently running for this connection.
 	#[cfg(native)]
-	pub(super) restoring:  usize,
-	/// The split checkpoint awaiting the snapshot that seals it: its pane,
-	/// its size so far and its parts.
-	pub(super) checkpoint: Option<(u64, usize, Vec<Bytes>)>,
+	pub(super) restoring: usize,
+	/// The split checkpoint awaiting the snapshot that seals it.
+	checkpoint:           Option<Checkpoint>,
 	/// Which pane screens and scrollback pages to pull next
 	/// ([`wire::PULL_LEVEL`]).
-	pub(super) pull:       pull::Pull,
+	pub(super) pull:      pull::Pull,
 }
 
 impl Panes {
 	/// Detaches a pane's screen, partial checkpoint and sync cursor together.
-	pub(super) fn forget(&mut self, pane: u64) {
-		self.map.remove(&pane);
-		self.checkpoint.take_if(|(of, ..)| *of == pane);
+	#[must_use = "free it once the pane lock is released"]
+	pub(super) fn forget(&mut self, pane: u64) -> (Option<PaneState>, Option<Checkpoint>) {
 		self.pull.forget(pane);
+		(self.map.remove(&pane), self.take_checkpoint(pane))
+	}
+
+	/// Detaches the split checkpoint in transfer, if it is pane `pane`'s.
+	#[must_use = "free it once the pane lock is released"]
+	pub(super) fn take_checkpoint(&mut self, pane: u64) -> Option<Checkpoint> {
+		self.checkpoint.take_if(|(of, ..)| *of == pane)
 	}
 
 	/// Pane `pane`'s output queue.
@@ -441,7 +449,9 @@ pub(in crate::daemon) struct Shared {
 	pub(super) meta:             ConnMeta,
 	/// What the connection keeps per pane. This lock inherits priority so
 	/// the UI thread, which takes it every frame, can lend priority to the
-	/// lower-QoS reader and parser threads that share it.
+	/// lower-QoS reader and parser threads that share it. Nothing slow runs
+	/// under it: a retired screen, inbox or checkpoint is moved out and freed
+	/// after the lock, and output is queued to an inbox cloned out of it.
 	pub(super) panes:            PriorityMutex<Panes>,
 	/// The session's queues, feeds and settings.
 	pub(super) session:          Mutex<SessionState>,
@@ -494,7 +504,7 @@ impl Shared {
 	}
 
 	/// The daemon's protocol level as its last welcome said.
-	pub(super) fn level(&self) -> u32 {
+	pub(in crate::daemon) fn level(&self) -> u32 {
 		self.meta.level.load(Ordering::Relaxed)
 	}
 
@@ -692,20 +702,26 @@ impl Shared {
 		account.outstanding = 0;
 	}
 
-	/// Drops an inbox that will not be parsed further. The caller still
-	/// holds the pane lock, so no late worker can return its reservation twice.
-	pub(super) fn discard_inbox(&self, panes: &mut Panes, pane: u64) {
+	/// Detaches an inbox that will not be parsed further, and the screen
+	/// waiting with it. The caller still holds the pane lock, so no late
+	/// worker can return its reservation twice.
+	#[must_use = "free it once the pane lock is released"]
+	pub(super) fn discard_inbox(
+		&self,
+		panes: &mut Panes,
+		pane: u64,
+	) -> (Option<Pending>, Option<Inbox>) {
 		let Some(state) = panes.map.get_mut(&pane) else {
-			return;
+			return (None, None);
 		};
-		state.pending = None;
-		state.inbox = None;
+		let retired = (state.pending.take(), state.inbox.take());
 		state.prompt = None;
 		if let Some(account) = state.credit.take()
 			&& panes.pull.generation() == account.generation
 		{
 			self.return_credit(pane, account.outstanding, account.generation);
 		}
+		retired
 	}
 
 	/// Updates the mirrors and their sync scheduler together, then sends
@@ -855,7 +871,7 @@ impl Shared {
 		instance: u64,
 		restart_id: u64,
 	) {
-		let (known, previous) = {
+		let (known, retired) = {
 			let mut panes = self.panes.lock();
 			let state = panes.map.entry(pane).or_default();
 			if instance != 0 && instance < state.last_instance {
@@ -871,8 +887,9 @@ impl Shared {
 			let inbox = self.pane_inbox(&mut panes, pane);
 			let outline = panes.pull.snapshot(pane);
 			let state = panes.map.entry(pane).or_default();
-			let known = state.inbox.replace(inbox.clone()).is_some() || state.resync;
-			state.cold_inbox = None;
+			let previous = state.inbox.replace(inbox.clone());
+			let known = previous.is_some() || state.resync;
+			let cold = state.cold_inbox.take();
 			state.resync = false;
 			state.told = Some((cols, rows));
 			state.strayed = false;
@@ -892,12 +909,12 @@ impl Shared {
 				#[cfg(native)]
 				restoring: None,
 			};
-			(known, state.pending.replace(pending))
+			(known, (state.pending.replace(pending), previous, cold))
 		};
 		// The previous snapshot may own a decoded document. Do not free it
 		// under the lock every terminal uses. Its queued history is obsolete
 		// even if the window hadn't installed that snapshot yet.
-		drop(previous);
+		drop(retired);
 		if known {
 			self.push(Update::Resync { pane });
 		}
@@ -941,7 +958,12 @@ impl Shared {
 				self.notify(Capability::Session);
 			},
 			Reply::Blob { pane, id, mime, bytes } => {
-				if let Some(inbox) = self.panes.lock().blob_inbox(pane) {
+				let inbox = {
+					let mut panes = self.panes.lock();
+					panes.pull.blob(pane, &id);
+					panes.blob_inbox(pane)
+				};
+				if let Some(inbox) = inbox {
 					inbox.push_blob(RelayedBlob { id, mime, bytes: Arc::from(&*bytes) });
 					self.notify(Capability::Session);
 				}
@@ -962,21 +984,27 @@ impl Shared {
 				}
 			},
 			Reply::CheckpointPart { pane, bytes } => {
-				let mut panes = self.panes.lock();
-				// At most one split checkpoint can spend bulk credit on a
-				// connection. A partial transfer never replaces the mirror.
-				let (of, size, parts) = panes
-					.checkpoint
-					.get_or_insert_with(|| (pane, 0, Vec::new()));
-				if *of == pane {
-					if bytes.len() <= wire::MAX_CHECKPOINT.saturating_sub(*size) {
+				let oversized = {
+					let mut panes = self.panes.lock();
+					// At most one split checkpoint can spend bulk credit on a
+					// connection. A partial transfer never replaces the mirror.
+					let (of, size, parts) = panes
+						.checkpoint
+						.get_or_insert_with(|| (pane, 0, Vec::new()));
+					if *of != pane {
+						None
+					} else if bytes.len() <= wire::MAX_CHECKPOINT.saturating_sub(*size) {
 						*size += bytes.len();
 						parts.push(bytes);
+						None
 					} else {
 						*size = wire::MAX_CHECKPOINT;
-						parts.clear();
-						tracing::warn!(pane, "oversized terminal checkpoint");
+						Some(std::mem::take(parts))
 					}
+				};
+				if let Some(parts) = oversized {
+					drop(parts);
+					tracing::warn!(pane, "oversized terminal checkpoint");
 				}
 			},
 			Reply::Snapshot {
@@ -989,7 +1017,7 @@ impl Shared {
 				instance,
 				restart_id,
 			} => {
-				let checkpoint = self.panes.lock().checkpoint.take_if(|(of, ..)| *of == pane);
+				let checkpoint = self.panes.lock().take_checkpoint(pane);
 				if let Some((_, size, parts)) = checkpoint
 					&& screen.is_empty()
 				{
@@ -1044,10 +1072,12 @@ impl Shared {
 					// screens here, not when the window drains the failure: a
 					// newer instance may have started by then. The daemon
 					// already retired the old instance's credit account.
+					let mut retired = None;
 					self.schedule(|panes, out| {
-						panes.forget(pane);
+						retired = Some(panes.forget(pane));
 						panes.pull.pump(out);
 					});
+					drop(retired);
 				}
 				self.push(Update::Failed { pane, error, terminal, restart_id });
 			},
@@ -1121,13 +1151,12 @@ impl Shared {
 				instance,
 				history_lines,
 			} => {
-				let mut accepted = true;
+				let mut retired = None;
 				// Retire only what preceded this snapshot. Waiting for the
 				// window to evict it could discard a subsequent wake instead.
 				self.schedule(|panes, out| {
 					let state = panes.map.entry(pane).or_default();
 					if instance != 0 && instance < state.last_instance {
-						accepted = false;
 						return;
 					}
 					if instance > state.last_instance {
@@ -1135,13 +1164,13 @@ impl Shared {
 					}
 					state.screen_instance = instance;
 					state.child_pid = None;
-					self.discard_inbox(panes, pane);
-					panes.checkpoint.take_if(|(of, ..)| *of == pane);
+					retired = Some((self.discard_inbox(panes, pane), panes.take_checkpoint(pane)));
 					panes.pull.hibernated(pane, out);
 				});
-				if !accepted {
+				let Some(retired) = retired else {
 					return;
-				}
+				};
+				drop(retired);
 				self.push(Update::Hibernated {
 					pane,
 					snapshot,
@@ -1449,7 +1478,7 @@ impl Shared {
 			Reply::Effects { effects } => self.push(Update::Effects(effects)),
 			Reply::Widgets { widgets } => self.push(Update::Widgets(widgets)),
 			Reply::OpenCall { call, request } => self.push(Update::OpenCall { call, request }),
-			Reply::Welcome { .. } | Reply::Identity(_) => {},
+			Reply::Welcome { .. } | Reply::Identity(_) | Reply::PluginUiAck { .. } => {},
 		}
 	}
 
@@ -1458,9 +1487,9 @@ impl Shared {
 	/// waited for a password or were recorded: that comes again with the
 	/// next welcome.
 	pub(in crate::daemon) fn end_pending(&self, error: &str) {
-		let failed_restarts: Vec<(u64, u64)> = {
+		let (failed_restarts, checkpoint) = {
 			let mut panes = self.panes.lock();
-			panes.checkpoint = None;
+			let checkpoint = panes.checkpoint.take();
 			let mut failed = Vec::new();
 			for (&pane, state) in &mut panes.map {
 				state.password = false;
@@ -1473,8 +1502,9 @@ impl Shared {
 			panes.pull.lost();
 			let generation = panes.pull.generation();
 			self.meta.pull_gen.store(generation, Ordering::Relaxed);
-			failed
+			(failed, checkpoint)
 		};
+		drop(checkpoint);
 		for (pane, restart_id) in failed_restarts {
 			self.push(Update::Failed { pane, error: error.to_owned(), terminal: false, restart_id });
 		}
@@ -1684,20 +1714,27 @@ impl Shared {
 pub(super) struct Held {
 	/// Holding.
 	pub(super) on:    bool,
-	/// Each pane typed into meanwhile, in the order it first was: the bytes
-	/// and how many writes (keys, pastes) made them.
+	/// What was written to each pane meanwhile, in order: the bytes and how
+	/// many writes (keys, pastes) made them. A pane can have several entries:
+	/// a completion reply has its own and counts no key.
 	pub(super) panes: Vec<(u64, Vec<u8>, u32)>,
 }
 
 impl Held {
 	/// Keeps `bytes` written to pane `pane`.
 	pub(super) fn keep(&mut self, pane: u64, bytes: &[u8]) {
-		match self.panes.iter_mut().find(|(p, ..)| *p == pane) {
-			Some((_, kept, keys)) => {
+		use stencil_term::completion::Reply;
+
+		// A stalled link recovers on the same connection, where the shell
+		// still waits for a completion's reply; after a reconnect the daemon
+		// drops it. It knows one only as a write of its own.
+		let reply = Reply::parse(bytes).is_some();
+		match self.panes.iter_mut().rfind(|(p, ..)| *p == pane) {
+			Some((_, kept, keys)) if !reply && Reply::parse(kept).is_none() => {
 				kept.extend_from_slice(bytes);
 				*keys += 1;
 			},
-			None => self.panes.push((pane, bytes.to_vec(), 1)),
+			_ => self.panes.push((pane, bytes.to_vec(), u32::from(!reply))),
 		}
 	}
 }
@@ -1794,7 +1831,9 @@ impl Link for PaneLink {
 	fn want_blobs(&mut self, ids: Vec<String>) {
 		if self.shared.level() >= wire::BLOBS_LEVEL {
 			tracing::debug!(pane = self.pane, ids = ids.len(), "asking the daemon for blobs");
-			self.shared.send(&Request::Blobs { pane: self.pane, ids });
+			self
+				.shared
+				.schedule(|panes, out| panes.pull.want_blobs(self.pane, ids, out));
 		}
 	}
 

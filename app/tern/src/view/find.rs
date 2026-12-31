@@ -723,13 +723,13 @@ pub fn follow(app: &mut Tern) {
 			.and_then(|h| h.with_grid(ui, |g, ui| g.hit_rect(ui)))
 			.flatten(),
 	};
-	let bar = ui.rect(find.bar().nodes().root).raw();
+	let bar = ui.rect_now(find.bar().nodes().root).raw();
 	// The bar where it sits without the nudge.
 	let top = bar.y - find.nudge;
 	// Where the stage ends: a match too tall to step past (a whole block
 	// running to the foot) keeps the bar home instead of sending it out of
 	// the window.
-	let bounds = ui.rect(stage.root()).raw();
+	let bounds = ui.rect_now(stage.root()).raw();
 	let foot = bounds.y + bounds.h;
 	let wanted = hit.map_or_default(|h| {
 		let across = h.x < bar.x + bar.w && h.x + h.w > bar.x;

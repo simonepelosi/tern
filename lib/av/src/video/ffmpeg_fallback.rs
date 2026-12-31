@@ -1,4 +1,5 @@
-//! Optional ABI-safe runtime fallback to `ffprobe` / `ffmpeg` on `PATH`.
+//! Optional ABI-safe runtime fallback to `ffprobe` / `ffmpeg` on `PATH` or in
+//! standard install locations.
 //!
 //! Only attempted when both OS-native (`AVFoundation` / Media Foundation) and
 //! pure-Rust portable (AV1 / MJPEG / AVI) backends cannot decode a container or
@@ -30,7 +31,7 @@ use super::{
 	VideoBackend, VideoFrame, VideoInfo, VideoState, materialize_path, notify_wake,
 	premul_rgba_bytes_to_bitmap,
 };
-use crate::{AvError, MediaSource, Result};
+use crate::{AvError, MediaSource, Result, ffmpeg::program};
 
 /// Maximum frame dimension accepted from `ffprobe`.
 const MAX_VIDEO_DIM: u32 = 8192;
@@ -265,7 +266,7 @@ impl Drop for Decoder {
 }
 
 fn ffmpeg(path: &Path, start_secs: f64) -> Command {
-	let mut command = Command::new("ffmpeg");
+	let mut command = Command::new(program("ffmpeg"));
 	command
 		.args(["-v", "error", "-nostdin", "-ss"])
 		.arg(format!("{:.3}", start_secs.max(0.0)))
@@ -655,9 +656,9 @@ fn publish_frame(shared: &Arc<Mutex<SharedState>>, frame: RgbaFrame, wake: Optio
 	notify_wake(wake);
 }
 
-/// Probes stream dimensions, FPS, duration, and codecs via `ffprobe` on `PATH`.
+/// Probes stream dimensions, FPS, duration, and codecs via `ffprobe`.
 fn probe_with_ffprobe(path: &Path, stopping: &flume::Receiver<()>) -> Result<ProbedStream> {
-	let mut command = Command::new("ffprobe");
+	let mut command = Command::new(program("ffprobe"));
 	command
 		.args([
 			"-v",
@@ -860,8 +861,8 @@ mod tests {
 
 	#[test]
 	fn closing_does_not_wait_for_the_controller() {
-		for program in ["ffprobe", "ffmpeg"] {
-			if std::process::Command::new(program)
+		for name in ["ffprobe", "ffmpeg"] {
+			if std::process::Command::new(program(name))
 				.arg("-version")
 				.stdout(Stdio::null())
 				.stderr(Stdio::null())

@@ -794,8 +794,13 @@ impl PaneView {
 		pane: &mut Pane,
 		me: &super::surface::PaneCx<'_>,
 		cx: &super::surface::Cx,
-		style: GridStyle,
+		style: Option<GridStyle>,
 	) {
+		// A clock-only tick can sync the surface before the next full draw.
+		self.surfaces.take_replay(pane);
+		let Some(style) = style else {
+			return;
+		};
 		grid.set_options(ui, style.options);
 		// The phone's touch controls over the cells (term_blocks.rs).
 		grid.set_touch(ui, style.touch);
@@ -1264,11 +1269,11 @@ const LISTS: &str =
 	 .ghr-main, .ghf-tree, .nb-sheet-body, .nb-vars-scroll, .sq-hex-scroll, .sq-st-list, \
 	 .sq-pl-list, .sq-pr-scroll, .sq-lt, .da-side-list, .da-pseudo-body, .da-hex-body, \
 	 .da-sheet-body, .da-drawer-body, .pk-scroll, .pk-pv, .sf-ov-body, .sf-doc-scroll, \
-	 .sf-tape-body, .sf-tape-insp-body, .sf-split-body, .sf-wr-list, .sf-wr-viewport, \
-	 .ed-arch-tree, .ed-dl-scroll, .ed-dl-detail, .ed-dj-list, .ed-dr-list, .ed-dr-side, \
-	 .ed-dt-scroll, .ed-contents-list, .ed-cmp-list, .ed-docx, .ed-diagram, .ed-pdf-outline-list, \
-	 .ed-slides-nav-list, .ed-slides-stage-wrap, .ed-slides-notes-body, .tb-scroll, .gr-scroll, \
-	 [data-role='omp.plan.body']";
+	 .sf-doc-flow, .sf-tape-body, .sf-tape-insp-body, .sf-split-body, .sf-wr-list, \
+	 .sf-wr-viewport, .ed-arch-tree, .ed-dl-scroll, .ed-dl-detail, .ed-dj-list, .ed-dr-list, \
+	 .ed-dr-side, .ed-dt-scroll, .ed-contents-list, .ed-cmp-list, .ed-docx, .ed-diagram, \
+	 .ed-pdf-outline-list, .ed-slides-nav-list, .ed-slides-stage-wrap, .ed-slides-notes-body, \
+	 .tb-scroll, .gr-scroll, [data-role='omp.plan.body']";
 
 /// Mounts the stage and its empty state into the panel.
 pub fn mount(app: &mut Tern) {
@@ -1766,7 +1771,7 @@ fn mount_pane(app: &mut Tern, id: u64) {
 		}
 	});
 	doc.on_capture_event(inner, EventKind::Native, move |doc, ev| {
-		if matches!(WebEvent::of(ev), Some(WebEvent::Focus(true))) {
+		if matches!(WebEvent::of(ev), Some(WebEvent::Focus(true) | WebEvent::PointerFocus)) {
 			super::defer_tracked(doc, move |app| {
 				// The page keeps the press that focused it to itself. Where Tern
 				// moved the focus, this pane has it already.
@@ -1828,6 +1833,27 @@ fn drop_views(app: &mut Tern, panes: &[u64]) {
 	}
 	if !asks.is_empty() {
 		super::surface::answer(app, asks);
+	}
+}
+
+/// Tells the program of a pane that lost the keyboard, if it has not heard:
+/// its keys held come up now, not when the pane next draws a frame.
+fn blur(ui: &mut stencil_ui::Document, session: &mut Session, view: &PaneView) {
+	let Some(handle) = view.body.grid_handle() else {
+		return;
+	};
+	let term = session.pane_mut(view.id).and_then(|p| p.term.as_mut());
+	if let Some(term) = term.filter(|t| t.focused()) {
+		handle.with_grid(ui, |grid, _| grid.tell_focus(term, false));
+	}
+}
+
+/// The window lost the keyboard, and may draw no more frames: whichever
+/// program had it hears so.
+pub fn window_blurred(app: &mut Tern) {
+	let Tern { ui, session, stage, .. } = app;
+	for view in &stage.panes {
+		blur(ui, session, view);
 	}
 }
 
@@ -2578,6 +2604,7 @@ fn watch_chat_startup(ui: &mut stencil_ui::Document, root: NodeId, pane: &Pane) 
 /// session, and gives the focused pane keyboard focus.
 fn sync(app: &mut Tern, change: Change) {
 	let _span = tracing::trace_span!("stage_sync").entered();
+	super::file::forget_removed_hosts(app);
 	let full = change == Change::Full;
 	let ripples = app.session.settings.ripples;
 	let heading = std::mem::take(&mut app.stage.heading);
@@ -3086,7 +3113,7 @@ fn sync(app: &mut Tern, change: Change) {
 				&shown
 			};
 			handle.with_grid(ui, |grid, doc| {
-				view.sync_grid(doc, grid, pane, &me, cx, grid_style);
+				view.sync_grid(doc, grid, pane, &me, cx, Some(grid_style));
 			});
 			if warming.is_none() {
 				view.pace.follow(ui, false);
@@ -5165,6 +5192,10 @@ pub fn tick(app: &mut Tern) -> bool {
 		// The stage can still show a pane outside the tab's live set (for
 		// example, on its way out). Catch up a deferred draw without
 		// starting its grid and surface clocks.
+		if !active {
+			// Hidden with the keyboard: its program hears so now.
+			blur(ui, session, view);
+		}
 		if !active && !view.pace.deferred {
 			continue;
 		}
@@ -5255,9 +5286,7 @@ pub fn tick(app: &mut Tern) -> bool {
 					git: tags.git.as_ref(),
 					checkout,
 				};
-				if let Some(style) = style {
-					view.sync_grid(doc, grid, pane, &me, &shown, style);
-				}
+				view.sync_grid(doc, grid, pane, &me, &shown, style);
 				if active && let Some(term) = pane.term.as_mut() {
 					more |= super::surface::tick(doc, grid, &mut view.surfaces, term, &me, &shown);
 					view.bind_grid(doc, grid, Some(term));

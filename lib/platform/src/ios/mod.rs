@@ -69,6 +69,8 @@ mod reasons;
 pub mod secrets;
 #[cfg(feature = "share")]
 mod share;
+#[cfg(feature = "share")]
+mod share_end;
 mod shell;
 #[cfg(feature = "spelling")]
 pub mod spelling;

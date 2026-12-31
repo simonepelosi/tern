@@ -122,11 +122,6 @@ struct Pending {
 	due_ms:     f64,
 	/// Generation at schedule time.
 	generation: u64,
-	/// Caret byte the edit left behind, when it left a single caret.
-	///
-	/// The selection change every edit reports for that caret keeps the
-	/// pending request; any other selection change cancels it.
-	caret:      Option<usize>,
 }
 
 /// Abstraction over FIM / edit-prediction backends (mockable in tests).
@@ -365,6 +360,8 @@ pub struct PredictEngine {
 	pending:           Option<Pending>,
 	/// Cancel flag for the currently running background worker, if any.
 	active_cancel:     Option<Arc<AtomicBool>>,
+	/// File block id the currently running background worker serves, if any.
+	active_block:      Option<u64>,
 	/// Recent edit snippets from open buffers (newest first).
 	recent_edits:      VecDeque<RecentEdit>,
 	/// Sender handed to background workers.
@@ -385,6 +382,7 @@ impl Default for PredictEngine {
 			generation: Arc::new(AtomicU64::new(0)),
 			pending: None,
 			active_cancel: None,
+			active_block: None,
 			recent_edits: VecDeque::with_capacity(MAX_RECENT_EDITS + 1),
 			tx,
 			rx,
@@ -402,9 +400,10 @@ impl PredictEngine {
 	}
 
 	/// Records a recent edit snippet around `caret` for cross-file context.
-	/// Sensitive files are silently skipped.
+	/// Sensitive files and empty buffers are skipped and drop any stale entry.
 	pub fn note_edit(&mut self, path: &Path, language: &str, rope: &Rope, caret: usize) {
 		if is_sensitive_path(path) || rope.is_empty() {
+			self.recent_edits.retain(|e| e.path != path);
 			return;
 		}
 		let half = RECENT_SNIPPET_BYTES / 2;
@@ -422,27 +421,61 @@ impl PredictEngine {
 		}
 	}
 
+	/// Drops recent-edit snippets whose path no longer matches `keep`.
+	pub fn retain_recent_edits(&mut self, keep: impl Fn(&Path) -> bool) {
+		self.recent_edits.retain(|edit| keep(&edit.path));
+	}
+
+	/// Forgets all recent-edit snippets.
+	pub fn clear_recent_edits(&mut self) {
+		self.recent_edits.clear();
+	}
+
 	/// Cancels any pending debounce timer and in-flight worker request.
 	pub fn cancel(&mut self) -> u64 {
 		self.pending = None;
+		self.active_block = None;
 		if let Some(flag) = self.active_cancel.take() {
 			flag.store(true, Ordering::Relaxed);
 		}
 		self.generation.fetch_add(1, Ordering::Relaxed) + 1
 	}
 
+	/// Cancels a pending or in-flight prediction only when it belongs to
+	/// `block_id`.
+	pub fn cancel_block(&mut self, block_id: u64) {
+		if self
+			.pending
+			.is_some_and(|pending| pending.block_id == block_id)
+			|| self.active_block == Some(block_id)
+		{
+			self.cancel();
+		}
+	}
+
 	/// Schedules a debounced prediction for `block_id` [`DEBOUNCE_MS`] after
-	/// `now`, cancelling any prior pending or in-flight request. `caret` is
-	/// the caret byte the edit left behind, if it left a single caret.
-	pub fn schedule(&mut self, block_id: u64, now: f64, caret: Option<usize>) {
+	/// `now`, cancelling any prior pending or in-flight request.
+	pub fn schedule(&mut self, block_id: u64, now: f64) {
 		let generation = self.cancel();
-		self.pending = Some(Pending { block_id, due_ms: now + DEBOUNCE_MS, generation, caret });
+		self.pending = Some(Pending { block_id, due_ms: now + DEBOUNCE_MS, generation });
 	}
 
 	/// Whether a debounced prediction is waiting for its pause to elapse.
 	#[cfg(all(test, unix))]
 	pub(super) const fn has_pending(&self) -> bool {
 		self.pending.is_some()
+	}
+
+	/// Whether a background prediction worker is running.
+	#[cfg(all(test, unix))]
+	pub(super) const fn has_active(&self) -> bool {
+		self.active_block.is_some()
+	}
+
+	/// Whether a worker outcome is waiting to be drained.
+	#[cfg(all(test, unix))]
+	pub(super) fn has_queued(&self) -> bool {
+		!self.rx.is_empty()
 	}
 
 	/// Returns the recent edit snippets as a sliceable Vec.
@@ -480,6 +513,7 @@ impl PredictEngine {
 		if let Some(prev) = self.active_cancel.replace(Arc::clone(&cancel)) {
 			prev.store(true, Ordering::Relaxed);
 		}
+		self.active_block = Some(block_id);
 		let tx = self.tx.clone();
 		let version = req.version;
 		let caret_byte = req.caret_byte;
@@ -493,6 +527,8 @@ impl PredictEngine {
 					wake.wake();
 				});
 			if let Err(error) = spawned {
+				self.active_cancel = None;
+				self.active_block = None;
 				tracing::warn!(%error, "could not start edit prediction worker");
 			}
 		}
@@ -529,12 +565,41 @@ fn run_provider(
 	Ok(cleaned)
 }
 
+/// Whether block `id` is the focused code view in a focused window.
+fn active_for_prediction(app: &Tern, id: u64) -> bool {
+	app.session.window_focused
+		&& app
+			.session
+			.pane(id)
+			.and_then(Pane::file)
+			.is_some_and(|block| block.mode.is_code())
+		&& super::focused(app) == Some(id)
+		&& super::views::code_handle(app, id)
+			.and_then(|code| code.view(&app.ui))
+			.is_some_and(|view| view.focused(&app.ui))
+}
+
 /// Schedules a debounced edit prediction after a local edit on file block `id`.
 pub fn on_edited(app: &mut Tern, id: u64) {
 	let snapshot = snapshot_for_block(app, id);
-	// Always record cross-file context for non-sensitive text files.
-	if let Some((path, lang, rope, caret)) = &snapshot {
+	if snapshot
+		.as_ref()
+		.is_some_and(|(path, ..)| is_sensitive_path(path))
+	{
+		app.files.predict.cancel_block(id);
+		return;
+	}
+	// Record cross-file context only while predictions are enabled.
+	if app.session.settings.files.edit_predictions
+		&& let Some((path, lang, rope, caret)) = &snapshot
+	{
 		app.files.predict.note_edit(path, lang, rope, *caret);
+	}
+	// An edit outside the focused code view does not disturb that view's
+	// pending prediction.
+	if !active_for_prediction(app, id) {
+		app.files.predict.cancel_block(id);
+		return;
 	}
 	// An edit that keeps a suggestion on screen (accepting one word, typing
 	// through a ghost) leaves the remainder alone instead of replacing it
@@ -542,37 +607,70 @@ pub fn on_edited(app: &mut Tern, id: u64) {
 	let has_ghost = super::views::code_handle(app, id)
 		.and_then(|code| code.view(&app.ui))
 		.is_some_and(CodeView::has_ghost);
-	if !app.session.settings.files.edit_predictions || has_ghost {
-		app.files.predict.cancel();
+	if !app.session.settings.files.edit_predictions || has_ghost || snapshot.is_none() {
+		app.files.predict.cancel_block(id);
 		return;
 	}
 	let now = app.ui.now;
-	let caret = snapshot.as_ref().map(|(_, _, _, caret)| *caret);
-	app.files.predict.schedule(id, now, caret);
+	app.files.predict.schedule(id, now);
 	app.ui.wake_at(now + DEBOUNCE_MS);
 }
 
 /// Cancels any pending or in-flight prediction when the selection moves.
 ///
-/// Every edit reports the caret it left behind as a selection change right
-/// after the edit itself; that report keeps the debounce the edit scheduled.
-/// Any other selection change cancels it.
+/// An edit's own selection echo is emitted as
+/// [`stencil_code::CodeAction::SelectionSynced`] and does not reach this hook;
+/// real caret moves, folds, clicks, and other selection changes cancel the
+/// pending request.
 pub fn on_selection_changed(app: &mut Tern, id: u64) {
-	if app.files.predict.pending.as_ref().is_some_and(|pending| {
-		pending.block_id == id
-			&& pending
-				.caret
-				.is_some_and(|caret| caret_of(app, id) == Some(caret))
-	}) {
-		return;
-	}
+	app.files.predict.cancel_block(id);
+}
+
+/// Cancels any pending or in-flight prediction.
+pub fn cancel(app: &mut Tern) {
 	app.files.predict.cancel();
 }
 
-/// The caret byte of block `id`'s code view, when it has one empty selection.
-fn caret_of(app: &Tern, id: u64) -> Option<usize> {
-	let code = super::views::code_handle(app, id)?;
-	single_caret(code.view(&app.ui)?)
+/// Cancels any pending or in-flight prediction when block `id` loses focus.
+pub fn on_blur(app: &mut Tern, id: u64) {
+	app.files.predict.cancel_block(id);
+}
+
+/// Drops recent-edit snippets for files that are no longer open.
+pub(in crate::view) fn prune_recent_edits(app: &mut Tern) {
+	let open: Vec<PathBuf> = app
+		.session
+		.panes
+		.iter()
+		.filter_map(|pane| pane.file().map(|block| block.file.path.clone()))
+		.collect();
+	app.files
+		.predict
+		.retain_recent_edits(|path| open.iter().any(|p| p == path));
+}
+
+/// Cancels any pending or in-flight prediction when IME composition starts.
+pub fn on_preedit(app: &mut Tern, id: u64) {
+	app.files.predict.cancel_block(id);
+}
+
+/// Cancels predictions and drops ghost text when the window loses focus. An
+/// open IME composition stays with the input method, like text fields.
+pub fn on_window_blur(app: &mut Tern) {
+	cancel(app);
+	let Some(id) = super::focused(app) else {
+		return;
+	};
+	let Some(code) = super::views::code_handle(app, id) else {
+		return;
+	};
+	let doc_rc = app.files.doc_of_block(id).and_then(|d| d.text.clone());
+	if let Some(doc_rc) = doc_rc {
+		let doc = doc_rc.borrow();
+		code.with_view(&mut app.ui, |ui, code| {
+			let _ = code.clear_ghost_text(ui, &doc);
+		});
+	}
 }
 
 /// The caret byte of `view` when it has one empty selection.
@@ -587,6 +685,20 @@ pub fn trigger_now(app: &mut Tern) {
 	let Some(id) = super::focused(app) else {
 		return;
 	};
+	if !app.session.window_focused {
+		return;
+	}
+	if !app
+		.session
+		.pane(id)
+		.and_then(Pane::file)
+		.is_some_and(|block| block.mode.is_code())
+	{
+		return;
+	}
+	if let Some(code) = super::views::code_handle(app, id) {
+		code.focus(&mut app.ui);
+	}
 	let generation = app.files.predict.cancel();
 	dispatch_for_block(app, id, generation, true);
 }
@@ -600,26 +712,37 @@ pub fn toggle(app: &mut Tern) {
 		files.edit_predictions
 	};
 	app.session.save_settings();
-	if !enabled {
-		app.files.predict.cancel();
-		let ids: Vec<u64> = app
-			.stage
-			.registered_entries::<stencil_editor::FileHandle>()
-			.map(|(id, _)| id)
-			.collect();
-		for id in ids {
-			let text = app.files.doc_of_block(id).and_then(|d| d.text.clone());
-			if let (Some(code), Some(doc)) = (super::views::code_handle(app, id), text) {
-				code.with_view(&mut app.ui, |ui, code| code.clear_ghost_text(ui, &doc.borrow()));
-			}
-		}
-	}
+	settings_changed(app);
 	let title = if enabled {
 		stencil_i18n::tr!("files_carly.editor.prediction_enabled")
 	} else {
 		stencil_i18n::tr!("files_carly.editor.prediction_disabled")
 	};
 	stencil_kit::toast(&mut app.ui, &title, "");
+}
+
+/// Clears all visible ghost text after prediction settings change.
+fn clear_ghosts(app: &mut Tern) {
+	let ids: Vec<u64> = app
+		.stage
+		.registered_entries::<stencil_editor::FileHandle>()
+		.map(|(id, _)| id)
+		.collect();
+	for id in ids {
+		let text = app.files.doc_of_block(id).and_then(|d| d.text.clone());
+		if let (Some(code), Some(doc)) = (super::views::code_handle(app, id), text) {
+			code.with_view(&mut app.ui, |ui, code| code.clear_ghost_text(ui, &doc.borrow()));
+		}
+	}
+}
+
+/// Cancels prediction work after the feature or its provider settings change.
+pub fn settings_changed(app: &mut Tern) {
+	app.files.predict.cancel();
+	if !app.session.settings.files.edit_predictions {
+		app.files.predict.clear_recent_edits();
+	}
+	clear_ghosts(app);
 }
 
 /// Advances the prediction engine each frame: fires due debounced requests and
@@ -630,7 +753,9 @@ pub fn tick(app: &mut Tern) -> bool {
 	if let Some(pending) = app.files.predict.pending {
 		if now >= pending.due_ms {
 			app.files.predict.pending = None;
-			if app.session.settings.files.edit_predictions {
+			if app.session.settings.files.edit_predictions
+				&& active_for_prediction(app, pending.block_id)
+			{
 				dispatch_for_block(app, pending.block_id, pending.generation, false);
 			}
 		} else {
@@ -646,6 +771,8 @@ pub fn tick(app: &mut Tern) -> bool {
 		if outcome.generation != current_gen {
 			continue;
 		}
+		app.files.predict.active_cancel = None;
+		app.files.predict.active_block = None;
 		match outcome.result {
 			Ok(candidates) if !candidates.is_empty() => {
 				let doc_rc = app
@@ -658,10 +785,22 @@ pub fn tick(app: &mut Tern) -> bool {
 					continue;
 				};
 				let doc = doc_rc.borrow();
+				let focused = app.session.window_focused
+					&& app.session.settings.files.edit_predictions
+					&& app
+						.session
+						.pane(outcome.block_id)
+						.and_then(Pane::file)
+						.is_some_and(|block| block.mode.is_code())
+					&& super::focused(app) == Some(outcome.block_id);
 				let applied = code
 					.with_view(&mut app.ui, |ui, code| {
-						if doc.version != outcome.version
+						if !focused
+							|| !code.focused(ui)
+							|| doc.version != outcome.version
 							|| code.has_inline_ai()
+							|| code.snippet_active()
+							|| code.has_preedit()
 							|| code.selections().len() != 1
 							|| !code.selections().primary().is_empty()
 							|| code.selections().primary().head != outcome.caret_byte
@@ -700,6 +839,7 @@ fn dispatch_for_block(app: &mut Tern, id: u64, generation: u64, interactive: boo
 		}
 		return;
 	}
+	prune_recent_edits(app);
 	let recent = app.files.predict.recent_edits();
 	let Some(req) = gather_context(&path, &lang, &rope, caret, version, &recent) else {
 		return;
@@ -730,13 +870,13 @@ fn snapshot_for_block(app: &Tern, id: u64) -> Option<(PathBuf, String, Rope, usi
 
 fn snapshot_with_version(app: &Tern, id: u64) -> Option<(PathBuf, String, Rope, usize, u64)> {
 	let block = app.session.pane(id).and_then(Pane::file)?;
-	if !block.mode.is_text() {
+	if !block.mode.is_code() {
 		return None;
 	}
 	let doc_rc = app.files.doc_of_block(id)?.text.clone()?;
 	let code = super::views::code_handle(app, id)?;
 	let view = code.view(&app.ui)?;
-	if view.has_inline_ai() {
+	if view.has_inline_ai() || view.snippet_active() || view.has_preedit() {
 		return None;
 	}
 	let caret = single_caret(view)?;

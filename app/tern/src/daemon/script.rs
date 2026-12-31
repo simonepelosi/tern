@@ -232,10 +232,7 @@ impl Launch {
 					return (program.clone(), args.to_vec(), None);
 				}
 			},
-			words => match super::state::Flavor::of(&shell) {
-				Some(flavor) => flavor.command_line(words),
-				None => crate::browse::command_line(words),
-			},
+			words => super::shell_command_line(&shell, words),
 		};
 		let args = command
 			.as_deref()

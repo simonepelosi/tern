@@ -1596,6 +1596,325 @@ fn absolute_inside_a_static_wrapper_uses_the_nearest_positioned_ancestor() {
 	assert_eq!(rect(&d, add), gfx::Rect::new(762.0, 8.0, 28.0, 28.0));
 }
 
+/// Styles of the inline containing block tests: `.p` a 300px paragraph, `.c`
+/// a positioned inline element with edges, `.t` a chip 6px above its end,
+/// `.fill` a box over its whole padding box.
+const INLINE_BLOCKS: &str = concat!(
+	".p{width:300px;font:16px/20px monospace}.rel{position:relative}",
+	".pad{padding:30px 0 0 40px}.c{position:relative;padding:0 4px;border:1px solid}",
+	".t{position:absolute;right:0;bottom:calc(100% + 6px);width:30px;height:10px}",
+	".fill{position:absolute;inset:0}.ib{display:inline-block}.rtl{direction:rtl}",
+	".turned{transform:rotate(10deg)}.iso{unicode-bidi:isolate}.pre{white-space:pre}",
+	".port{height:40px;overflow:auto}.boxless{display:contents;position:relative}",
+	".over{position:absolute;left:0;right:0;top:0;width:30px;height:10px}",
+);
+
+/// A document with [`INLINE_BLOCKS`]. Without a platform monospace font (the
+/// portable backend resolves the generics through aliases) `monospace` is the
+/// Ioskeley Mono fixture, so lines wrap at the same places everywhere.
+fn inline_blocks() -> Document {
+	let mut doc = doc(INLINE_BLOCKS);
+	let face = std::path::Path::new("../text/tests/fixtures/IoskeleyMonoTerm-Regular.ttf");
+	doc.fonts
+		.add_face("Ioskeley Mono Term", face, (400.0, 400.0), false)
+		.expect("the fixture face");
+	doc.fonts
+		.alias(crate::text::Family::Named("monospace".to_owned()), "Ioskeley Mono Term");
+	doc
+}
+
+/// The first and last fragment of inline element `node`, relative to the body.
+fn ends(d: &Document, node: NodeId) -> [gfx::Rect; 2] {
+	let (owner, lines) = super::inline_layout(d, node).expect("an inline element");
+	let at = d.offset_in(owner, d.body());
+	let mut rects = lines.span_rects(node).map(|r| r + at);
+	let first = rects.next().expect("a fragment");
+	[first, rects.last().unwrap_or(first)]
+}
+
+/// Whether two edges are the same but for the snapping of boxes to pixels.
+#[track_caller]
+fn assert_near(a: f32, b: f32, what: &str) {
+	assert!((a - b).abs() <= 1.0, "{what}: {a} is not {b}");
+}
+
+/// Asserts that `node` is painted at `at`, in viewport px: where its box maps
+/// to, and where the paint order finds it.
+#[track_caller]
+fn assert_painted(d: &Document, node: NodeId, at: gfx::Rect, what: &str) {
+	let r = crate::paint::client_rect(d, node);
+	assert_near(r.x, at.x, what);
+	assert_near(r.y, at.y, what);
+	let hit = d.hit_test(at.x + at.w / 2.0, at.y + at.h / 2.0);
+	assert_eq!(hit, Some(node), "{what}: hit at the middle of {at:?}");
+}
+
+#[test]
+fn absolute_box_in_a_positioned_inline_element_follows_its_fragment() {
+	for class in ["p pad", "p pad rel"] {
+		let mut d = inline_blocks();
+		let body = d.body();
+		let p = el(&mut d, body, Tag::Div, class);
+		let before = d.append_text(p, "one two ");
+		let code = el(&mut d, p, Tag::Code, "c");
+		d.append_text(code, "three");
+		let tip = el(&mut d, code, Tag::Span, "t");
+		let check = |d: &Document| {
+			let ([code, _], tip) = (ends(d, code), rect(d, tip));
+			assert_near(tip.x + tip.w, code.x + code.w - 1.0, class);
+			assert_near(tip.y + tip.h, code.y + 1.0 - 6.0, class);
+			code
+		};
+		d.flush();
+		let first = check(&d);
+		assert!(first.x > 100.0, "past the text before it: {first:?}");
+
+		// Only the text before it changes, then only the paragraph's width.
+		d.set_text(before, "one ");
+		d.flush();
+		let second = check(&d);
+		assert!(second.x < first.x - 20.0, "{first:?} to {second:?}");
+		d.set_style(p, "width:80px");
+		d.flush();
+		assert!(check(&d).y > second.y + 10.0, "onto the next line");
+	}
+}
+
+#[test]
+fn absolute_box_follows_an_inline_element_that_becomes_positioned() {
+	let mut d = inline_blocks();
+	let body = d.body();
+	let p = el(&mut d, body, Tag::Div, "p rel");
+	d.append_text(p, "one two ");
+	let code = el(&mut d, p, Tag::Code, "");
+	d.append_text(code, "three");
+	let tip = el(&mut d, code, Tag::Span, "t");
+	d.flush();
+	assert_near(rect(&d, tip).x + 30.0, 300.0, "the paragraph's end");
+	d.add_class(code, "c");
+	d.flush();
+	let [at, _] = ends(&d, code);
+	assert_near(rect(&d, tip).x + 30.0, at.x + at.w - 1.0, "the element's end");
+	d.remove_class(code, "c");
+	d.flush();
+	assert_near(rect(&d, tip).x + 30.0, 300.0, "the paragraph's end again");
+}
+
+#[test]
+fn a_wrapped_inline_element_contains_from_its_first_start_to_its_last_end() {
+	for rtl in [false, true] {
+		let mut d = inline_blocks();
+		let body = d.body();
+		let p = el(&mut d, body, Tag::Div, if rtl { "p rtl" } else { "p" });
+		let code = el(&mut d, p, Tag::Code, "c");
+		d.append_text(code, "several words that take more than a single line here");
+		let fill = el(&mut d, code, Tag::Span, "fill");
+		d.flush();
+		let ([first, last], fill) = (ends(&d, code), rect(&d, fill));
+		assert!(last.y > first.y, "it wraps");
+		let (start, end) = if rtl {
+			(last.x, first.x + first.w)
+		} else {
+			(first.x, last.x + last.w)
+		};
+		assert_near(fill.x, start + 1.0, "left");
+		assert_near(fill.x + fill.w, end - 1.0, "right");
+		assert_near(fill.y, first.y + 1.0, "top");
+		assert_near(fill.y + fill.h, last.y + last.h - 1.0, "bottom");
+	}
+}
+
+#[test]
+fn an_inline_element_ending_left_of_its_start_contains_an_empty_width() {
+	let mut d = inline_blocks();
+	let body = d.body();
+	let p = el(&mut d, body, Tag::Div, "p");
+	d.append_text(p, "twenty letters or so ");
+	let code = el(&mut d, p, Tag::Code, "c");
+	d.append_text(code, "abc defghi");
+	let fill = el(&mut d, code, Tag::Span, "fill");
+	d.flush();
+	let ([first, last], fill) = (ends(&d, code), rect(&d, fill));
+	assert!(last.y > first.y && last.x + last.w < first.x, "{first:?} {last:?}");
+	assert_eq!(fill.w, 0.0);
+	assert_near(fill.x, first.x + 1.0, "at its start");
+}
+
+#[test]
+fn absolute_box_in_an_inline_block_waits_for_the_lines_around_it() {
+	let mut d = inline_blocks();
+	let body = d.body();
+	let p = el(&mut d, body, Tag::Div, "p pad");
+	let before = d.append_text(p, "one two ");
+	let code = el(&mut d, p, Tag::Code, "c");
+	d.append_text(code, "three ");
+	let inner = el(&mut d, code, Tag::Span, "ib");
+	d.append_text(inner, "four");
+	let tip = el(&mut d, inner, Tag::Span, "t");
+	d.flush();
+	let check = |d: &Document| {
+		let [at, _] = ends(d, code);
+		assert_near(rect(d, tip).x + 30.0, at.x + at.w - 1.0, "right");
+		assert_near(rect(d, tip).y + 10.0, at.y + 1.0 - 6.0, "bottom");
+		at.x
+	};
+	let first = check(&d);
+	assert_painted(&d, tip, rect(&d, tip), "nested");
+	d.set_text(before, "one ");
+	d.flush();
+	assert!(check(&d) < first - 20.0);
+	assert_painted(&d, tip, rect(&d, tip), "nested, moved");
+}
+
+#[test]
+fn absolute_box_in_an_inline_element_scrolls_with_the_box_holding_its_lines() {
+	for nested in [false, true] {
+		let mut d = inline_blocks();
+		let body = d.body();
+		let p = el(&mut d, body, Tag::Div, "p pre port");
+		d.append_text(p, "1\n2\n3\nfour ");
+		let code = el(&mut d, p, Tag::Code, "c");
+		d.append_text(code, "five ");
+		let mut parent = code;
+		if nested {
+			parent = el(&mut d, code, Tag::Span, "ib");
+			d.append_text(parent, "six");
+		}
+		let fill = el(&mut d, parent, Tag::Span, "fill");
+		d.append_text(p, "\n5\n6\n7");
+		d.flush();
+		for y in [40.0, 55.0] {
+			d.set_scroll(p, 0.0, y);
+			d.flush();
+			let code = crate::paint::client_rect(&d, code);
+			assert!(code.y >= 0.0 && code.y < 40.0, "{code:?} is in view");
+			let at = gfx::Rect::new(code.x + 1.0, code.y + 1.0, code.w - 2.0, code.h - 2.0);
+			assert_painted(&d, fill, at, if nested { "nested" } else { "direct" });
+		}
+	}
+}
+
+#[test]
+fn an_inline_element_contains_along_its_own_direction() {
+	for (para, inline) in [(false, true), (true, false), (true, true), (false, false)] {
+		let mut d = inline_blocks();
+		let body = d.body();
+		let p = el(&mut d, body, Tag::Div, if para { "p rtl" } else { "p" });
+		let code = el(&mut d, p, Tag::Code, "c iso");
+		let direction = |rtl| {
+			if rtl {
+				"direction:rtl"
+			} else {
+				"direction:ltr"
+			}
+		};
+		d.set_style(code, direction(inline));
+		d.append_text(code, "several words that take more than a single line here");
+		let fill = el(&mut d, code, Tag::Span, "fill");
+		let over = el(&mut d, code, Tag::Span, "over");
+		d.flush();
+		for rtl in [inline, !inline] {
+			d.set_style(code, direction(rtl));
+			d.flush();
+			let what = format!("paragraph rtl {para}, element rtl {rtl}");
+			let ([first, last], fill, over) = (ends(&d, code), rect(&d, fill), rect(&d, over));
+			assert!(last.y > first.y, "it wraps");
+			let (left, right) = if rtl {
+				(last.x, first.x + first.w)
+			} else {
+				(first.x, last.x + last.w)
+			};
+			assert_near(fill.x, left + 1.0, &what);
+			assert_near(fill.x + fill.w, right - 1.0, &what);
+			// Over-constrained: the inset at the end side gives way.
+			if rtl {
+				assert_near(over.x + over.w, right - 1.0, &what);
+			} else {
+				assert_near(over.x, left + 1.0, &what);
+			}
+		}
+	}
+}
+
+#[test]
+fn a_boxless_wrapper_in_an_inline_element_contains_nothing() {
+	for class in ["p pad", "p pad rel"] {
+		let mut d = inline_blocks();
+		let body = d.body();
+		let p = el(&mut d, body, Tag::Div, class);
+		d.append_text(p, "one two ");
+		let code = el(&mut d, p, Tag::Code, "c");
+		d.append_text(code, "three");
+		let wrapper = el(&mut d, code, Tag::Span, "boxless");
+		let fill = el(&mut d, wrapper, Tag::Span, "fill");
+		d.flush();
+		let [at, _] = ends(&d, code);
+		let inside = gfx::Rect::new(at.x + 1.0, at.y + 1.0, at.w - 2.0, at.h - 2.0);
+		assert_near(rect(&d, fill).w, inside.w, class);
+		assert_painted(&d, fill, inside, class);
+	}
+}
+
+#[test]
+fn an_empty_inline_element_contains_where_it_stands() {
+	for class in ["p", "p rel"] {
+		let mut d = inline_blocks();
+		let body = d.body();
+		let p = el(&mut d, body, Tag::Div, class);
+		let text = d.append_text(p, "one two");
+		let mark = el(&mut d, p, Tag::Span, "rel");
+		let fill = el(&mut d, mark, Tag::Span, "fill");
+		d.append_text(p, " three");
+		d.flush();
+		let (_, lines) = super::inline_layout(&d, text).unwrap();
+		let text = lines.span_rects(text).next().unwrap();
+		assert_near(rect(&d, fill).x, text.x + text.w, class);
+		assert_eq!(rect(&d, fill).w, 0.0);
+	}
+}
+
+#[test]
+fn an_empty_inline_element_stands_at_the_line_start_after_a_break() {
+	// A preserved newline, one ending the text before the element, a soft
+	// wrap and a paragraph with nothing else in it.
+	for (class, before, after, at) in [
+		("p pre", "one\n", "two", [0.0, 20.0]),
+		("p pre", "one\n\n", "two", [0.0, 40.0]),
+		("p", "twenty letters or so and ", "unbreakable", [0.0, 20.0]),
+		("p pad", "", "", [40.0, 30.0]),
+	] {
+		let mut d = inline_blocks();
+		let body = d.body();
+		let p = el(&mut d, body, Tag::Div, class);
+		if !before.is_empty() {
+			d.append_text(p, before);
+		}
+		let mark = el(&mut d, p, Tag::Span, "rel");
+		let fill = el(&mut d, mark, Tag::Span, "fill");
+		if !after.is_empty() {
+			d.append_text(p, after);
+		}
+		d.flush();
+		let r = rect(&d, fill);
+		assert_near(r.x, at[0], before);
+		assert!(r.y >= at[1] - 1.0 && r.y < at[1] + 10.0, "{before:?}: {r:?} on line at {at:?}");
+	}
+}
+
+#[test]
+fn a_transform_on_an_inline_element_contains_nothing() {
+	let mut d = inline_blocks();
+	let body = d.body();
+	let p = el(&mut d, body, Tag::Div, "p rel");
+	d.append_text(p, "one ");
+	let turned = el(&mut d, p, Tag::Span, "turned");
+	d.append_text(turned, "two");
+	let fill = el(&mut d, turned, Tag::Span, "fill");
+	d.flush();
+	assert_eq!(super::layout_parent(&d, fill), Some(p));
+	assert_eq!(d.box_size(fill), Size::new(300.0, 20.0));
+}
+
 #[test]
 fn centered_anonymous_grid_item_aligns_text_in_its_own_width() {
 	// A `kbd` keycap: bare text in an `inline-grid` with `place-items: center`,
@@ -3070,6 +3389,28 @@ fn a_formatting_context_root_goes_beside_floats_or_below_them() {
 }
 
 #[test]
+fn a_flex_box_pulled_back_from_a_distant_block_clears_a_fractional_float() {
+	let mut d = doc(concat!(
+		".w{width:100px}.f{float:left;width:80px;height:0.5px}",
+		".spacer{height:16777216px}.wrapper{padding-top:4px}",
+		".box{display:flex;width:50px;height:10px;margin-top:-16777220px}",
+	));
+	let body = d.body();
+	let w = el(&mut d, body, Tag::Div, "w");
+	let float = el(&mut d, w, Tag::Div, "f");
+	el(&mut d, w, Tag::Div, "spacer");
+	let wrapper = el(&mut d, w, Tag::Div, "wrapper");
+	let child = el(&mut d, wrapper, Tag::Div, "box");
+	d.flush();
+	// In the wrapper's coordinates the first representable position
+	// below the float is a whole pixel below the top of the document.
+	assert_eq!(rect(&d, child), gfx::Rect::new(0.0, 1.0, 50.0, 10.0));
+	d.set_style(float, "height:2px");
+	d.flush();
+	assert_eq!(rect(&d, child), gfx::Rect::new(0.0, 2.0, 50.0, 10.0));
+}
+
+#[test]
 fn a_float_in_a_table_cell_sits_at_the_cells_right() {
 	let mut d = doc(concat!(
 		"table{width:300px;border-collapse:collapse}td{padding:0;line-height:20px}",
@@ -3211,6 +3552,55 @@ fn inline_size_containment_contributes_no_content_width() {
 	assert_eq!(rect(&d, c).w, 30.0, "the contained box stretches to its parent");
 	assert!(rect(&d, c).h > 0.0, "its block size still follows content");
 	assert_eq!(rect(&d, f).w, 4.0, "a contained float shrinks to its padding");
+}
+
+/// A contained box that shrinks to fit a definite space (an absolute box, an
+/// unstretched flex or grid item) is as wide as an empty one.
+#[test]
+fn inline_size_containment_applies_to_shrink_to_fit_widths() {
+	let mut d = doc(
+		".p{width:400px}.c{contain:inline-size;padding:0 2px;white-space:nowrap}
+		 .rel{position:relative}.abs{position:absolute}
+		 .col{display:flex;flex-direction:column;align-items:flex-start}
+		 .grid{display:grid;justify-items:start}.min{min-width:30px}
+		 .wrap{min-width:200px;white-space:normal}.block{width:200px;padding:0 2px}
+		 .contained{contain:inline-size}",
+	);
+	let body = d.body();
+	for (parent, own, width) in [
+		("p", "c", 400.0),
+		("p rel", "c abs", 4.0),
+		("p col", "c", 4.0),
+		("p grid", "c", 4.0),
+		("p col", "c min", 30.0),
+	] {
+		let p = el(&mut d, body, Tag::Div, parent);
+		let c = el(&mut d, p, Tag::Div, own);
+		d.append_text(c, "a caption wider than its padding");
+		d.flush();
+		assert_eq!(rect(&d, c).w, width, "{own:?} in {parent:?}");
+		assert!(rect(&d, c).h > 0.0, "{own:?} in {parent:?}: its height follows content");
+	}
+
+	// Wrapping text is as tall as in a block of the item's min-width.
+	let text = "a caption long enough to wrap onto several lines at two hundred pixels";
+	let p = el(&mut d, body, Tag::Div, "p col");
+	let item = el(&mut d, p, Tag::Div, "c wrap");
+	d.append_text(item, text);
+	let block = el(&mut d, body, Tag::Div, "block");
+	d.append_text(block, text);
+	// Size containment has no effect on tables.
+	let [plain, contained] = ["", "contained"].map(|class| {
+		let table = el(&mut d, body, Tag::Table, class);
+		let tr = el(&mut d, table, Tag::Tr, "");
+		let td = el(&mut d, tr, Tag::Td, "");
+		d.append_text(td, "a cell of words");
+		table
+	});
+	d.flush();
+	assert_eq!(rect(&d, item).w, 200.0);
+	assert_eq!(rect(&d, item).h, rect(&d, block).h);
+	assert_eq!(rect(&d, contained).w, rect(&d, plain).w);
 }
 
 /// `contain: size` also sizes the block axis as if empty.

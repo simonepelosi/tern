@@ -1065,6 +1065,14 @@
 		&.ind {
 			animation: tnInd 1.3s var(--ease) infinite;
 		}
+		/* An inactive window renders indeterminate progress as a calm full-width
+		   resting bar (matching .sf-still .sf-progress.indeterminate .fill)
+		   rather than pausing tnInd off-track at translateX(-100%). */
+		html.inactive &.ind {
+			animation: none;
+			width: 100% !important;
+			opacity: 0.35;
+		}
 	}
 	@keyframes tnInd {
 		from {
@@ -1806,11 +1814,10 @@
 }
 
 /* ---------- Settings › Context line off (`tn-no-context`, view/shell.rs): omp's composer draws
-   no context line */
-@scope (html.tn-no-context) {
-	.sf-meter[data-role='omp.composer.context'] {
-		display: none;
-	}
+   no context line, and the compact composer no ring (omp-compact.css lays it out with a stronger
+   selector, hence `!important`) */
+html.tn-no-context .sf-meter[data-role='omp.composer.context'] {
+	display: none !important;
 }
 
 /* ---------- a surface's `media` node (view/surface_media.rs): inside its slot (`.sf-media`, a

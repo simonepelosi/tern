@@ -15,9 +15,11 @@ use stencil_kit::Kbd;
 use stencil_ui::{NodeId, ui};
 use tern_icons::Icon;
 
-use super::{DialogAction, Tern, address, cancel_dialog, show_error, sync_dialog};
+use super::{
+	DialogAction, Tern, address, cancel_dialog, drop_pending, show_error, sync_dialog, verifying,
+};
 use crate::{
-	daemon::remote::{HostSpec, Setup, SetupDone, SetupEvent, SetupOptions, SetupStep},
+	daemon::remote::{self, HostSpec, Setup, SetupDone, SetupEvent, SetupOptions, SetupStep},
 	session::hosts::HostState,
 };
 
@@ -88,9 +90,18 @@ fn destination(address: &str) -> String {
 	}
 }
 
+/// Whether setting up the host typed as `typed` sets up the one `old` names:
+/// the same address, and the same user unless `old` leaves it to the host.
+fn names(old: &HostSpec, typed: &HostSpec) -> bool {
+	old.host == typed.host
+		&& old.port == typed.port
+		&& (old.user.is_none() || old.user == typed.user)
+}
+
 /// Set up: sets up the host typed in the dialog over SSH. A host the
-/// dialog waited on that failed is dropped first (setting up adds it
-/// again, pinned).
+/// dialog waited on that failed leaves the window first: setting up adds it
+/// again, pinned, and once that connects it replaces the one saved before.
+/// Another machine the window had before the dialog stays in it.
 pub(super) fn start_typed(app: &mut Tern) {
 	app.hosts.dialog.error = None;
 	let typed = address(app);
@@ -98,14 +109,20 @@ pub(super) fn start_typed(app: &mut Tern) {
 		show_error(app, &tr!("blocks.hosts.type_a_host_name_or_pick_one_below"));
 		return;
 	}
-	if let Some(id) = app.hosts.dialog.pending.take()
-		&& app
-			.session
-			.host(id)
-			.is_some_and(|h| h.link.state != HostState::Connected)
-	{
-		app.session.disconnect_host(id);
+	let spec = typed.parse().ok();
+	let same = |old: &HostSpec| spec.as_ref().is_some_and(|typed| names(old, typed));
+	let d = &mut app.hosts.dialog;
+	let failed = d
+		.pending
+		.and_then(|host| app.session.resolve_host(host))
+		.and_then(|host| app.session.host_spec(host.id));
+	if !d.ours && !failed.as_ref().is_some_and(same) {
+		d.pending = None;
 	}
+	// An earlier setup's own host may be the one that failed now: the host
+	// that setup was to replace comes first.
+	d.replaces = [d.replaces.take(), failed].into_iter().flatten().find(same);
+	drop_pending(app);
 	start(app, &destination(&typed));
 }
 
@@ -194,10 +211,16 @@ pub(super) fn apply(app: &mut Tern, events: Vec<SetupEvent>) {
 				view.step = SetupStep::Route;
 				view.note =
 					tr!("blocks.hosts.connecting_to_name", name = stencil_i18n::Arg::display(&name));
-				match app.session.add_set_up_host(&spec, &name) {
+				let saved = remote::hosts().iter().any(|h| h.spec == spec);
+				let replaces = app.hosts.dialog.replaces.clone();
+				let shown = app.session.hosts().len();
+				match app.session.add_set_up_host(&spec, &name, replaces) {
 					Ok(id) => {
 						view.done = true;
-						app.hosts.dialog.pending = Some(id);
+						let host = app.session.host(id).expect("just added").instance();
+						app.hosts.dialog.pending = Some(host);
+						app.hosts.dialog.ours = !saved || app.session.hosts().len() > shown;
+						app.hosts.dialog.added = (!saved).then_some(host);
 					},
 					Err(error) => view.failed = Some((error, false)),
 				}
@@ -218,8 +241,13 @@ pub(super) fn cancel(app: &mut Tern) {
 
 /// Cancel (Esc) on the setup step: a running setup stops and the dialog
 /// goes back to the address; a host already set up keeps connecting in
-/// the background and the dialog closes.
+/// the background and the dialog closes. Esc on the key to verify refuses
+/// the host, as that step's Cancel does.
 pub(super) fn back(app: &mut Tern) {
+	if verifying(app) {
+		cancel_dialog(app);
+		return;
+	}
 	let done = app
 		.hosts
 		.dialog
@@ -227,7 +255,17 @@ pub(super) fn back(app: &mut Tern) {
 		.as_ref()
 		.is_some_and(|r| r.view.done && r.view.failed.is_none());
 	if done {
-		app.hosts.dialog.pending = None;
+		// The dialog can no longer drop the new host, so its saved entry stays:
+		// the one it stands in for need not wait for it to connect.
+		if let Some(host) = app
+			.hosts
+			.dialog
+			.pending
+			.take()
+			.and_then(|h| app.session.resolve_host(h))
+		{
+			app.session.forget_replaced(host.id);
+		}
 		cancel_dialog(app);
 		return;
 	}
@@ -244,11 +282,15 @@ pub(super) fn retry(app: &mut Tern) {
 		return;
 	};
 	if run.view.done
-		&& let Some(id) = app.hosts.dialog.pending
+		&& let Some(host) = app
+			.hosts
+			.dialog
+			.pending
+			.and_then(|h| app.session.resolve_host(h))
 	{
 		run.view.failed = None;
 		run.view.note = tr!("blocks.hosts.connecting").into_owned();
-		app.session.retry_host(id);
+		app.session.retry_host(host.id);
 		app.render();
 		return;
 	}
@@ -269,11 +311,14 @@ fn open_terminal(app: &mut Tern) {
 	else {
 		return;
 	};
-	let exe = std::env::current_exe()
-		.map_or_else(|_| String::from("tern"), |p| crate::browse::shell_quote(&p.to_string_lossy()));
-	let command = format!("{exe} remote setup {}", crate::browse::shell_quote(&destination));
+	let exe = crate::exe().unwrap_or("tern").to_owned();
+	let mut words = vec![exe, String::from("remote"), String::from("setup")];
+	if let Some(old) = &app.hosts.dialog.replaces {
+		words.extend([String::from("--replaces"), old.to_string()]);
+	}
+	words.push(destination);
 	cancel_dialog(app);
-	app.session.open_here(command);
+	app.session.open_here(&words);
 	app.render();
 	super::super::stage::focus_grid(app);
 }
@@ -304,7 +349,7 @@ pub(super) fn sync(app: &mut Tern, hidden: bool) {
 	{
 		match d
 			.pending
-			.and_then(|id| app.session.host(id))
+			.and_then(|host| app.session.resolve_host(host))
 			.map(|h| &h.link.state)
 		{
 			Some(HostState::Failed(error)) if run.view.failed.is_none() => {

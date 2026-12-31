@@ -85,7 +85,9 @@ unsafe impl Sync for Slot {}
 
 /// A published surface, watched until the window server releases it.
 struct Watch {
-	surface: CFRetained<IOSurfaceRef>,
+	/// `None` once the window server released it and the pool let it go
+	/// ([`Pool::release_spares`]): only its frame is still to account for.
+	surface: Option<CFRetained<IOSurfaceRef>>,
 	/// Its frame's place among published frames (from 1).
 	frame:   u64,
 	/// The window server took it: `IOSurfaceIsInUse` was seen true.
@@ -232,6 +234,35 @@ impl Pool {
 		}
 	}
 
+	/// Lets go of the surfaces nothing shows, reads or draws into: a window
+	/// at rest needs only the one on screen, and frames make the others
+	/// again as they overlap.
+	pub(super) fn release_spares(&self) {
+		let mut state = self.state.lock();
+		let State { slots, front, watched, .. } = &mut *state;
+		slots.retain(|slot| {
+			slot.leased.load(Ordering::Acquire)
+				|| front.as_ref().is_some_and(|front| Arc::ptr_eq(front, slot))
+				|| slot.surface.is_in_use()
+		});
+		// An idle window observes no refresh to end these. One the window
+		// server never took counts as dropped with the next one shown.
+		watched.retain_mut(|watch| {
+			let Some(surface) = &watch.surface else {
+				return true;
+			};
+			let held = surface.is_in_use()
+				|| slots
+					.iter()
+					.chain(front.as_ref())
+					.any(|slot| std::ptr::eq(&*slot.surface, &**surface));
+			if !held {
+				watch.surface = None;
+			}
+			held || watch.taken
+		});
+	}
+
 	/// Whether a frame could lease a surface now.
 	pub(super) fn available(&self) -> bool {
 		let state = self.state.lock();
@@ -326,7 +357,7 @@ impl Pool {
 		if watch {
 			state
 				.watched
-				.push(Watch { surface: slot.surface.clone(), frame, taken: false });
+				.push(Watch { surface: Some(slot.surface.clone()), frame, taken: false });
 		}
 	}
 
@@ -343,7 +374,11 @@ impl Pool {
 		}
 		let mut shown = None;
 		state.watched.retain_mut(|watch| {
-			if watch.surface.is_in_use() {
+			if watch
+				.surface
+				.as_ref()
+				.is_some_and(|surface| surface.is_in_use())
+			{
 				watch.taken = true;
 				return true;
 			}
@@ -698,6 +733,61 @@ mod tests {
 			assert!(observed.is_ok(), "the accounting waited for the publishing frame");
 		});
 		assert_eq!(pool.state.lock().settled, 1);
+	}
+
+	#[test]
+	fn a_resting_window_keeps_the_surface_on_screen_and_those_out() {
+		let (pool, shared) = pool();
+		let mut leases: Vec<Lease> = (0..COUNT)
+			.map(|_| pool.lease(&shared).unwrap().unwrap())
+			.collect();
+		leases.remove(0).publish_nested();
+		let out = leases.remove(0);
+		drop(leases);
+		pool.release_spares();
+		{
+			let state = pool.state.lock();
+			assert_eq!(state.slots.len(), 2);
+			assert!(state.slots.iter().any(|slot| Arc::ptr_eq(slot, &out.slot)));
+			let front = state.front.as_ref().expect("a frame showed");
+			assert!(state.slots.iter().any(|slot| Arc::ptr_eq(slot, front)));
+		}
+		assert!(pool.lease(&shared).unwrap().is_some(), "the next frame makes one again");
+	}
+
+	/// Measuring frames keeps no surface a resting window let go of, and
+	/// still accounts for the ones the window server took.
+	#[test]
+	fn a_resting_window_watches_no_surface_it_let_go_of() {
+		let (pool, shared) = pool();
+		let leases: Vec<Lease> = (0..3)
+			.map(|_| pool.lease(&shared).unwrap().unwrap())
+			.collect();
+		// The window server took the second frame, never the first.
+		let watched = leases
+			.iter()
+			.zip(1..)
+			.map(|(lease, frame)| Watch {
+				surface: Some(lease.slot.surface.clone()),
+				frame,
+				taken: frame == 2,
+			})
+			.collect();
+		for lease in leases {
+			lease.publish_nested();
+		}
+		pool.state.lock().watched = watched;
+		pool.release_spares();
+		let left: Vec<_> = pool
+			.state
+			.lock()
+			.watched
+			.iter()
+			.map(|watch| (watch.frame, watch.surface.is_some()))
+			.collect();
+		assert_eq!(left, [(2, false), (3, true)]);
+		pool.observe(CACurrentMediaTime());
+		assert_eq!(pool.state.lock().settled, 3, "the third replaced the second on screen");
 	}
 
 	#[test]

@@ -53,8 +53,8 @@ pub fn webview(driver: &mut dyn Driver, args: &[Token]) -> Result<Option<Json>, 
 /// Reads `SELECTOR title|url|failed|new-window|inspector-page|
 /// inspector-unavailable|media-blocked|icon "TEXT"`, `SELECTOR loading P`,
 /// `SELECTOR history BACK FORWARD`, `SELECTOR focus on|off`, `SELECTOR
-/// scrolled Y down|up`, `SELECTOR security-key` and `SELECTOR painted` (the
-/// words after `webview`).
+/// pointer-focus`, `SELECTOR scrolled Y down|up`, `SELECTOR security-key`
+/// and `SELECTOR painted` (the words after `webview`).
 fn parse_webview(args: &[Token]) -> Result<(String, WebEvent), String> {
 	let [selector, kind, value @ ..] = args else {
 		return Err(stencil_i18n::tr!("error.usage").into_owned());
@@ -103,6 +103,10 @@ fn parse_webview(args: &[Token]) -> Result<(String, WebEvent), String> {
 		"focus" => match value {
 			[on] => WebEvent::Focus(flag(on, "on", "off")?),
 			_ => return Err(stencil_i18n::tr!("error.focus").into_owned()),
+		},
+		"pointer-focus" => {
+			Args { head: "webview pointer-focus", args: value }.arity(0)?;
+			WebEvent::PointerFocus
 		},
 		"scrolled" => match value {
 			[y, way] => {
@@ -297,6 +301,7 @@ mod tests {
 			page(WebEvent::History { back: true, forward: false })
 		);
 		assert_eq!(read("webview .page focus on"), page(WebEvent::Focus(true)));
+		assert_eq!(read("webview .page pointer-focus"), page(WebEvent::PointerFocus));
 		assert_eq!(
 			read("webview .page new-window \"https://x.dev/a b\""),
 			page(WebEvent::NewWindow("https://x.dev/a b".to_owned()))

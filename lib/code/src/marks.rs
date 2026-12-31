@@ -418,7 +418,7 @@ impl CodeView {
 		let (Some((pre, cursor)), Some(_)) = (&self.input.preedit, row.preedit) else {
 			return 0;
 		};
-		let upto = cursor.map_or(pre.len(), |(s, _)| s.min(pre.len()));
+		let upto = cursor.map_or(pre.len(), |(s, _)| pre.floor_char_boundary(s));
 		let start = row.col0 + (at - row.x0);
 		let mut col = start;
 		let tab = self.text.map.tab();

@@ -1,7 +1,10 @@
 //! Subagent rows and fold lookups: tracking spawned agents and revealing their
 //! cards.
 
-use std::ops::{Deref, Range};
+use std::{
+	iter,
+	ops::{Deref, Range},
+};
 
 use super::*;
 use crate::agy;
@@ -800,22 +803,28 @@ impl Transcript {
 		}
 	}
 
+	/// The calls whose cards draw around call `id`, outermost first, then the
+	/// call itself: its ancestors, less those past [`MAX_NESTING`]. Empty for
+	/// an unknown call.
+	pub fn card_path(&self, id: &str) -> Vec<&Tool> {
+		let parent = |tool: &&Tool| self.tool(tool.parent.as_deref()?);
+		let mut path: Vec<&Tool> = iter::successors(self.tool(id), parent).collect();
+		path.reverse();
+		if path.len() > MAX_NESTING {
+			path.drain(MAX_NESTING..path.len() - 1);
+		}
+		path
+	}
+
 	/// The fold keys to open, outermost first, so call `id`'s card and its
 	/// contents show: for the call and each call enclosing it, its card's key
 	/// (the first read's id for a grouped read) and its agent nodes' keys
 	/// (`<id>/agent`, or `<id>/<thread>` for a Codex collab call). Empty for
 	/// an unknown call.
 	pub fn reveal_folds(&self, id: &str) -> Vec<String> {
-		let mut chain = Vec::new();
-		let mut at = self.tool(id);
-		while let Some(tool) = at
-			&& chain.len() < 16
-		{
-			chain.push(tool);
-			at = tool.parent.as_deref().and_then(|parent| self.tool(parent));
-		}
-		let mut keys = Vec::with_capacity(chain.len() * 2);
-		for tool in chain.into_iter().rev() {
+		let path = self.card_path(id);
+		let mut keys = Vec::with_capacity(path.len() * 2);
+		for tool in path {
 			keys.push(self.card_key(&tool.id).unwrap_or_else(|| tool.id.clone()));
 			let threads = receiver_threads(tool);
 			if threads.is_empty() {

@@ -24,7 +24,7 @@ use super::{
 use crate::view::{
 	Tern,
 	git::{self, Origin, dialog::Form},
-	phone_sheet::{self, Detent, Dismiss, Spec},
+	phone_sheet::{self, Spec},
 	touch::{self, Haptic},
 };
 
@@ -371,8 +371,7 @@ fn confirm(
 	run: impl Fn(&mut Tern) + 'static,
 ) {
 	let spec = Spec::new(title)
-		.dismiss(Dismiss::Cancel)
-		.at(Detent::Medium)
+		.confirm()
 		.class("fb-confirm")
 		.skins(&[super::super::FILES]);
 	let run = Rc::new(run);
@@ -381,7 +380,7 @@ fn confirm(
 		ui!(retain ui, parts.page => <p class="fb-cf-body">{body.clone()}</p>);
 		let group = phone_sheet::group(
 			ui,
-			parts.page,
+			parts.foot,
 			&stencil_i18n::tr!("files_carly.files_phone_branches.confirm"),
 		);
 		let run = run.clone();

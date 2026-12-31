@@ -14,7 +14,8 @@
 //! - Words follow macOS option-arrow motion: runs of alphanumerics, `_`,
 //!   combining marks and in-word apostrophes (`don't`); whitespace and
 //!   punctuation are skipped by word motion and form their own runs for
-//!   double-click.
+//!   double-click. On macOS and iOS, runs containing CJK or Southeast Asian
+//!   scripts without inter-word spaces are segmented with `CFStringTokenizer`.
 //! - Subwords split a word at camelCase humps, before an acronym's last capital
 //!   (`HTTP|Server`), between digits and letters and at `_`; subword motion
 //!   skips the separators between, as word motion does.
@@ -335,34 +336,141 @@ fn run_forward<T: Text + ?Sized>(t: &T, at: usize, mut take: impl FnMut(Class) -
 	pos
 }
 
+/// Bytes read on each side of `focus` when segmenting a dictionary-segmented
+/// word run, keeping queries on huge ropes bounded.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const WORD_REACH: usize = 4096;
+
+/// Whether `c` belongs to a script written without spaces between words (CJK,
+/// Thai, Lao, Myanmar, Khmer) that needs dictionary-based word segmentation.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const fn needs_word_segmentation(c: char) -> bool {
+	matches!(
+		c as u32,
+		0x0E00..=0x0EFF
+			| 0x1000..=0x109F
+			| 0x1780..=0x17FF
+			| 0x2E80..=0x33FF
+			| 0x3400..=0x4DBF
+			| 0x4E00..=0x9FFF
+			| 0xA9E0..=0xA9FF
+			| 0xAA60..=0xAA7F
+			| 0xF900..=0xFAFF
+			| 0xFF65..=0xFF9F
+			| 0x1B000..=0x1B2FF
+			| 0x20000..=0x323AF
+	)
+}
+
+/// Whether `[start, end)` contains any character requiring dictionary-based
+/// word segmentation.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn has_dict_script<T: Text + ?Sized>(t: &T, start: usize, end: usize) -> bool {
+	let mut pos = start;
+	for c in t.chars_from(start) {
+		if pos >= end {
+			break;
+		}
+		if needs_word_segmentation(c) {
+			return true;
+		}
+		pos += c.len_utf8();
+	}
+	false
+}
+
+/// Extracts `[start, end)` from `t`, borrowing when one chunk holds it.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn extract_slice<T: Text + ?Sized>(t: &T, start: usize, end: usize) -> Cow<'_, str> {
+	let (chunk, base) = t.chunk_at(start);
+	if end <= base + chunk.len() {
+		return Cow::Borrowed(&chunk[start - base..end - base]);
+	}
+	let mut text = String::with_capacity(end - start);
+	let mut pos = start;
+	while pos < end {
+		let (chunk, base) = t.chunk_at(pos);
+		let stop = (end - base).min(chunk.len());
+		text.push_str(&chunk[pos - base..stop]);
+		pos = base + stop;
+	}
+	Cow::Owned(text)
+}
+
+/// Clamps `[run_start, run_end)` to within [`WORD_REACH`] bytes of `focus` on
+/// char boundaries.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn bounded_run<T: Text + ?Sized>(
+	t: &T,
+	run_start: usize,
+	run_end: usize,
+	focus: usize,
+) -> (usize, usize) {
+	let lo = floor_char(t, focus.saturating_sub(WORD_REACH)).max(run_start);
+	let hi = ceil_char(t, focus.saturating_add(WORD_REACH)).min(run_end);
+	(lo, hi)
+}
+
 /// Option-left: the start of the word before `at`, skipping the non-word
 /// chars between.
 pub fn word_left<T: Text + ?Sized>(t: &T, at: usize) -> usize {
 	let at = ceil_char(t, at);
-	let mut in_word = false;
-	run_back(t, at, |c| {
-		if c == Class::Word {
-			in_word = true;
-			true
-		} else {
-			!in_word
+	let word_end = run_back(t, at, |c| c != Class::Word);
+	if word_end == 0 {
+		return 0;
+	}
+	let run_start = run_back(t, word_end, |c| c == Class::Word);
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	if has_dict_script(t, run_start, word_end) {
+		let run_end = run_forward(t, word_end, |c| c == Class::Word);
+		let (win_start, win_end) = bounded_run(t, run_start, run_end, word_end);
+		let run = extract_slice(t, win_start, win_end);
+		let rel = word_end - win_start;
+		let mut last = None;
+		apple::for_each_word(&run, |s, _| {
+			if s < rel {
+				last = Some(s);
+				true
+			} else {
+				false
+			}
+		});
+		if let Some(s) = last {
+			return win_start + s;
 		}
-	})
+	}
+	run_start
 }
 
 /// Option-right: the end of the word after `at`, skipping the non-word
 /// chars between.
 pub fn word_right<T: Text + ?Sized>(t: &T, at: usize) -> usize {
 	let at = ceil_char(t, at);
-	let mut in_word = false;
-	run_forward(t, at, |c| {
-		if c == Class::Word {
-			in_word = true;
-			true
-		} else {
-			!in_word
+	let word_start = run_forward(t, at, |c| c != Class::Word);
+	if word_start == t.text_len() {
+		return word_start;
+	}
+	let run_end = run_forward(t, word_start, |c| c == Class::Word);
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	if has_dict_script(t, word_start, run_end) {
+		let run_start = run_back(t, word_start, |c| c == Class::Word);
+		let (win_start, win_end) = bounded_run(t, run_start, run_end, word_start);
+		let run = extract_slice(t, win_start, win_end);
+		let rel = word_start - win_start;
+		let mut found = None;
+		apple::for_each_word(&run, |_, e| {
+			if e > rel {
+				found = Some(e);
+				false
+			} else {
+				true
+			}
+		});
+		if let Some(e) = found {
+			return win_start + e;
 		}
-	})
+	}
+	run_end
 }
 
 /// Byte offsets where words start in `s`, ascending: word chars after a
@@ -370,16 +478,39 @@ pub fn word_right<T: Text + ?Sized>(t: &T, at: usize) -> usize {
 #[must_use]
 pub fn word_starts(s: &str) -> Vec<usize> {
 	let mut out = Vec::new();
-	let mut prev_class = None;
 	let mut prev = None;
+	let mut run_start = None;
 	let mut it = s.char_indices().peekable();
+	let flush = |out: &mut Vec<usize>, start: usize, end: usize| {
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		if has_dict_script(s, start, end) {
+			let before = out.len();
+			apple::for_each_word(&s[start..end], |tok_start, _| {
+				out.push(start + tok_start);
+				true
+			});
+			if out.len() == before {
+				out.push(start);
+			}
+			return;
+		}
+		let _ = end;
+		out.push(start);
+	};
 	while let Some((at, c)) = it.next() {
 		let cls = class(c, prev, it.peek().map(|&(_, n)| n));
-		if cls == Class::Word && prev_class != Some(Class::Word) {
-			out.push(at);
+		match (run_start, cls == Class::Word) {
+			(None, true) => run_start = Some(at),
+			(Some(start), false) => {
+				flush(&mut out, start, at);
+				run_start = None;
+			},
+			_ => {},
 		}
-		prev_class = Some(cls);
 		prev = Some(c);
+	}
+	if let Some(start) = run_start {
+		flush(&mut out, start, s.len());
 	}
 	out
 }
@@ -426,7 +557,27 @@ pub fn word_at<T: Text + ?Sized>(t: &T, at: usize) -> (usize, usize) {
 			(cls, width, start) = (prev_cls, prev_width, prev);
 		}
 	}
-	(run_back(t, start, |c| c == cls), run_forward(t, start + width, |c| c == cls))
+	let run_start = run_back(t, start, |c| c == cls);
+	let run_end = run_forward(t, start + width, |c| c == cls);
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	if cls == Class::Word && has_dict_script(t, run_start, run_end) {
+		let (win_start, win_end) = bounded_run(t, run_start, run_end, start);
+		let run = extract_slice(t, win_start, win_end);
+		let rel = start - win_start;
+		let mut found = None;
+		apple::for_each_word(&run, |s, e| {
+			if s <= rel && rel < e {
+				found = Some((win_start + s, win_start + e));
+				false
+			} else {
+				true
+			}
+		});
+		if let Some(span) = found {
+			return span;
+		}
+	}
+	(run_start, run_end)
 }
 
 /// What a char is to subword motion.
@@ -619,5 +770,7 @@ pub fn columns(s: &str, col: usize, tab: usize) -> usize {
 	})
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod apple;
 #[cfg(test)]
 mod tests;

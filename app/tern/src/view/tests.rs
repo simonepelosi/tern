@@ -613,6 +613,83 @@ fn plugin_scheme_links_are_never_handed_to_the_system() {
 	assert!(!super::plugin_scheme("file:///tmp/tern-x"));
 }
 
+/// Neither an unclaimed link nor a plugin redirect may send a system-delivered
+/// `tern:` link back to Tern. A click can still reach the registered instance.
+#[cfg(desktop)]
+#[test]
+fn an_own_link_the_system_hands_over_never_goes_back_to_it() {
+	use stencil_ui::Modifiers;
+	use stencil_window::system::{HasSystem, SystemEvent};
+
+	fn opened(app: &super::Tern) -> Vec<String> {
+		app.system.json()["log"]
+			.as_array()
+			.expect("a log")
+			.iter()
+			.filter(|entry| entry["op"] == "open-url")
+			.map(|entry| entry["url"].as_str().expect("a url").to_owned())
+			.collect()
+	}
+	let (mut app, _dir) = probe_window(
+		r#"
+		local tern = require("tern")
+		tern.route.link(function(link)
+			if link.url == "tern://probe/go" then
+				tern.command({id = "took", title = "Took", run = function() end})
+				return { handled = true }
+			elseif link.url == "tern://probe/echo" then
+				return { url = link.url }
+			elseif link.url == "tern://probe/other" then
+				return { url = "TeRn://other" }
+			elseif link.url == "tern://probe/contact" then
+				return { url = "mailto:help@example.com" }
+			end
+			return nil
+		end)
+	"#,
+	);
+	let hand_over = |app: &mut super::Tern, url: &str| {
+		app.system_event(&SystemEvent::OpenUrl(url.to_owned()));
+	};
+
+	hand_over(&mut app, "tern://probe/go");
+	assert!(
+		app.plugins
+			.commands()
+			.iter()
+			.any(|c| c.action == "plugin.probe.took"),
+		"a plugin still takes the link"
+	);
+	let shows_error = |app: &super::Tern| {
+		let message = stencil_i18n::tr!("stage.session_link.tern_can_t_open_this_link");
+		app.ui
+			.query_all(".toast[role=alert]")
+			.unwrap()
+			.into_iter()
+			.any(|el| app.ui.text_content(el).contains(message.as_ref()))
+	};
+	assert!(!shows_error(&app), "no error for a handled link");
+	hand_over(&mut app, "tern://something/else?x=1");
+	assert!(shows_error(&app), "an unclaimed link shows the error alert");
+	for url in
+		["TERN://Something", "tern:", "tern://ompx?v=1", "tern://probe/echo", "tern://probe/other"]
+	{
+		hand_over(&mut app, url);
+	}
+	assert_eq!(opened(&app), Vec::<String>::new());
+
+	hand_over(&mut app, "mailto:me@example.com");
+	hand_over(&mut app, "tern://probe/contact");
+	super::open_url(&mut app, 0, "tern://omp?v=1&pane=7", Modifiers::default());
+	super::open_url(&mut app, 0, "tern://probe/echo", Modifiers::default());
+	assert_eq!(opened(&app), [
+		"mailto:me@example.com",
+		"mailto:help@example.com",
+		"tern://omp?v=1&pane=7",
+		"tern://probe/echo"
+	]);
+}
+
 /// Live edits parse without errors, whether the source parser reads
 /// declarations with their rules or separately.
 #[test]
@@ -1169,6 +1246,179 @@ fn lens_bar_selected_option_stays_legible_when_backdrop_flips() {
 	);
 }
 
+/// An inactive window (`html.inactive` / `.sf-blurred`) pauses decorative
+/// working tab shimmers, working icon pulses, and surface shimmer/spindle
+/// loops so background windows stop burning GPU/CPU redraws while the user
+/// works in another app.
+#[cfg(native)]
+#[test]
+fn inactive_window_pauses_working_tab_and_surface_animations() {
+	use std::path::PathBuf;
+
+	use stencil_ui::{Tag, css::Property};
+
+	use crate::{session::Session, settings::Settings, view::Tern};
+
+	let mut app = Tern::new(Session::new(Settings::default(), PathBuf::from("/tmp"), true));
+	app.ui.set_viewport(1280.0, 800.0, 1.0);
+	// Mark the first tab working with a face + label and attach a blurred
+	// surface region holding a shimmer + spindle.
+	let tab = *app
+		.ui
+		.query_all("button.tt")
+		.expect("valid selector")
+		.first()
+		.expect("at least one rendered tab button");
+	app.ui.add_class(tab, "working");
+	let face = *app
+		.ui
+		.query_all("button.tt .tn-face")
+		.expect("valid selector")
+		.first()
+		.expect("tab face");
+	app.ui.set_attr(face, "data-st", "working");
+	let name = *app
+		.ui
+		.query_all("button.tt .nm")
+		.expect("valid selector")
+		.first()
+		.expect("tab label");
+
+	let body = app.ui.body();
+	let region = app.ui.create(Tag::Div);
+	app.ui.add_class(region, "sf-region");
+	app.ui.append(body, region);
+	let shimmer = app.ui.create(Tag::Span);
+	app.ui.add_class(shimmer, "sf-fx-shimmer");
+	app.ui.append(region, shimmer);
+	let spindle = app.ui.create(Tag::Span);
+	app.ui.add_class(spindle, "sf-spindle");
+	app.ui.append(region, spindle);
+	// Surface sheet is mounted lazily with a surface; attach it directly for
+	// testing `.sf-blurred` rules.
+	app.ui
+		.attach_component_sheets(region, "sf-test", tern_surface::SHEETS);
+
+	// Focused window: animations run and spindle is active.
+	stencil_window::update(&mut app, 100.0);
+	assert_ne!(
+		app.ui
+			.node(name)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"focused working tab shimmer runs"
+	);
+	assert_ne!(
+		app.ui
+			.node(face)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"focused working tab face pulse runs"
+	);
+	assert_ne!(
+		app.ui.node(spindle).style().computed.var("--sf-spindle"),
+		Some("still"),
+		"focused spindle runs"
+	);
+
+	// Unfocused window: html.inactive + .sf-blurred rest animations cleanly
+	// (`animation: none`) rather than freezing mid-opacity or off-track.
+	let root = app.ui.root();
+	app.ui.add_class(root, "inactive");
+	app.ui.add_class(region, "sf-blurred");
+
+	// Mount an indeterminate `.sf-progress` bar *while already blurred* and
+	// an OSC 9;4 `.tn-prog.on.ind` bar while inactive: both must show a
+	// visible resting fill overlapping their track instead of holding off-screen
+	// at translateX(-100%).
+	let progress = app.ui.create(Tag::Div);
+	app.ui.add_class(progress, "sf-progress");
+	app.ui.add_class(progress, "indeterminate");
+	app.ui.append(region, progress);
+	let track = app.ui.create(Tag::Div);
+	app.ui.add_class(track, "track");
+	app.ui.append(progress, track);
+	let fill = app.ui.create(Tag::Div);
+	app.ui.add_class(fill, "fill");
+	app.ui.append(track, fill);
+
+	let pane_body = *app
+		.ui
+		.query_all(".tn-body")
+		.expect("valid selector")
+		.first()
+		.expect("pane body");
+	let pane_prog = app.ui.create(Tag::Div);
+	app.ui.add_class(pane_prog, "tn-prog");
+	app.ui.add_class(pane_prog, "on");
+	app.ui.add_class(pane_prog, "ind");
+	app.ui
+		.style(pane_prog)
+		.set(Property::Width, stencil_ui::css::Length::Percent(30.0));
+	app.ui.append(pane_body, pane_prog);
+
+	stencil_window::update(&mut app, 200.0);
+	assert_eq!(
+		app.ui
+			.node(name)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"inactive window stops working tab shimmer"
+	);
+	assert_eq!(
+		app.ui
+			.node(face)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"inactive window rests working tab face at full opacity"
+	);
+	assert_eq!(
+		app.ui
+			.node(shimmer)
+			.style()
+			.computed
+			.get(Property::AnimationName)
+			.to_string(),
+		"none",
+		"blurred surface stops working shimmer"
+	);
+	assert_eq!(
+		app.ui.node(spindle).style().computed.var("--sf-spindle"),
+		Some("still"),
+		"blurred surface holds spindle still"
+	);
+
+	let track_rect = app.ui.rect(track).raw();
+	let fill_rect = app.ui.rect(fill).raw();
+	assert!(
+		track_rect.w > 0.0
+			&& fill_rect.w > 0.0
+			&& fill_rect.x >= track_rect.x - 0.5
+			&& fill_rect.x + fill_rect.w <= track_rect.x + track_rect.w + 0.5,
+		"blurred indeterminate .sf-progress fill must overlap its track: track={track_rect:?} \
+		 fill={fill_rect:?}"
+	);
+	let body_rect = app.ui.rect(pane_body).raw();
+	let prog_rect = app.ui.rect(pane_prog).raw();
+	assert!(
+		prog_rect.w >= body_rect.w * 0.95 && prog_rect.x >= body_rect.x - 0.5,
+		"inactive .tn-prog.ind must render full-width on-track instead of off-screen: \
+		 body={body_rect:?} prog={prog_rect:?}"
+	);
+}
+
 /// A window attached to a remote host whose service forwards connections
 /// for this login when `forward`; no link carries them.
 #[cfg(desktop)]
@@ -1254,7 +1504,7 @@ fn clicks_forward_remote_localhost_links_only_with_the_setting_on() {
 		let toasts = |app: &super::Tern| app.ui.query_all(".toast").expect("a selector").len();
 		let before = toasts(app);
 		let mods = Modifiers { alt, ..Modifiers::default() };
-		super::follow_link(app, tagged(host, 1), url, mods, true);
+		super::follow_link(app, tagged(host, 1), url, mods, true, super::LinkOrigin::InApp);
 		let forwarded = toasts(app) > before;
 		assert_ne!(app.session.browser_showing(url).is_some(), forwarded, "{url}: one place");
 		if forwarded {

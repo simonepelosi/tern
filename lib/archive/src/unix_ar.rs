@@ -278,11 +278,22 @@ impl<'a> DebArchive<'a> {
 		let mut sources: Vec<DebSource> = Vec::new();
 		let mut entries: Vec<Entry> = Vec::new();
 		let mut total_size = 0u64;
+		// Both tar buffers stay alive, including their headers and padding.
+		let mut remaining = limits;
+		let mut seen = [false; 2];
 
 		for outer_entry in outer_entries {
 			if let Some((is_control, comp)) = classify_deb_tar(&outer_entry.path) {
+				if std::mem::replace(&mut seen[usize::from(is_control)], true) {
+					return Err(Error::Malformed(format!(
+						"duplicate deb member '{}'",
+						outer_entry.path
+					)));
+				}
 				let raw = outer.read_entry(outer_entry.index(), limits)?;
-				let tar_bytes = decompress_deb_tar(&raw, comp, limits)?;
+				let tar_bytes = decompress_deb_tar(&raw, comp, remaining)?;
+				check_total_size(tar_bytes.len() as u64, remaining)?;
+				remaining.max_total_size -= tar_bytes.len() as u64;
 				let (tar_archive, tar_entries) = TarArchive::open(Cow::Owned(tar_bytes), limits)?;
 				let tar_idx = tars.len();
 				tars.push(tar_archive);

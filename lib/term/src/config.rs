@@ -82,13 +82,13 @@ pub struct Config {
 	pub surface_budget: usize,
 	/// Folder keeping every TSP blob the screen receives on disk, one file
 	/// per sha256, so a screen restored from a snapshot
-	/// (which carries documents, not blobs), or one whose `image` nodes name
+	/// (which carries documents, not blobs), or one whose nodes name
 	/// a blob another screen received, gets its images back; `None` keeps
 	/// blobs in memory only. [`crate::prune_blob_cache`] bounds it.
 	pub blob_cache: Option<PathBuf>,
 	/// Whether the screen keeps each blob it newly takes in (from a `b`
-	/// message, or from [`Config::blob_cache`] for a `blobs` query or an
-	/// `image` node) for
+	/// message, or from [`Config::blob_cache`] for a `blobs` query or a
+	/// node naming it) for
 	/// [`crate::Screen::take_relayed_blobs`]: a host mirroring the screen
 	/// elsewhere sends them there instead of the `b` messages.
 	pub relay_blobs: bool,

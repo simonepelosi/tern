@@ -458,12 +458,9 @@ pub(super) fn draft(doc: &Document, col: &Node) -> String {
 		&& let Some(chips) = find(doc, col, |n| part::composer(n) == Some("attachments"))
 		&& !Props(chips.props()).flag("hidden")
 	{
-		match doc.children(chips).count() {
-			0 => {},
-			1 => out.push_str("1 attachment"),
-			n => {
-				let _ = write!(out, "{n} attachments");
-			},
+		let n = doc.children(chips).count();
+		if n > 0 {
+			out.push_str(&tr!("view_composer.attachments", count = n));
 		}
 	}
 	out

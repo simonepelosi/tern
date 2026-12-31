@@ -150,6 +150,8 @@ stencil-image.workspace = true
 tempfile.workspace = true
 
 [features]
+# Device-failure injection for the window driver's tests.
+testing = []
 # External render nodes (`RenderNode`, `Scene::node`), which draw with the
 # GPU layer themselves.
 custom-gpu = []

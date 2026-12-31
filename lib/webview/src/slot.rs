@@ -122,10 +122,15 @@ pub enum WebEvent {
 		/// [`WebNav::Forward`] has somewhere to go.
 		forward: bool,
 	},
-	/// The web view gained (`true`) or lost keyboard focus.
+	/// The web view gained (`true`) or lost keyboard focus. A gain alone
+	/// does not imply a click: the app or the page may have requested it.
 	Focus(bool),
+	/// A press in the web view gave it keyboard focus, reported instead of
+	/// `Focus(true)` when the host can identify the press.
+	PointerFocus,
 	/// The page asked for a new window (a `target="_blank"` link,
-	/// `window.open`) at this address; nothing opens unless the app does.
+	/// `window.open`) at this address; nothing opens unless the app does, or
+	/// lets the page open its popups ([`WebDocument::set_web_popups`]).
 	NewWindow(String),
 	/// The still asked for with [`WebDocument::web_snapshot`]: `key` is the
 	/// image, registered with the document and kept by the slot as its
@@ -402,7 +407,8 @@ pub struct WebSlot {
 	/// slot or [`WebDocument::release_web_still`] removes the image.
 	pub still: Option<(ImageKey, [u32; 2])>,
 	/// The page has keyboard focus: as last asked
-	/// ([`WebDocument::web_focus`]) or reported ([`WebEvent::Focus`]).
+	/// ([`WebDocument::web_focus`]) or reported ([`WebEvent::Focus`],
+	/// [`WebEvent::PointerFocus`]).
 	pub focused: bool,
 	/// Where the page keeps its cookies and storage
 	/// ([`WebDocument::set_web_profile`]).
@@ -424,6 +430,9 @@ pub struct WebSlot {
 	/// A plain Escape is the app's before the page's
 	/// ([`WebDocument::set_web_escapes`]).
 	pub escapes: bool,
+	/// The page may open popups in windows of the engine's own
+	/// ([`WebDocument::set_web_popups`]).
+	pub popups: bool,
 	/// While the element does not show, the size (CSS px) its page stays
 	/// live at out of sight ([`WebDocument::set_web_offstage`]); `None`: it
 	/// hides.
@@ -497,6 +506,7 @@ impl WebSlot {
 			page_zoom: 1.0,
 			isolated: false,
 			escapes: false,
+			popups: false,
 			offstage: None,
 			load: None,
 			navs: Vec::new(),
@@ -652,6 +662,14 @@ pub trait WebDocument {
 	/// a frame's keys never reach the app) give the page every key. Gives
 	/// the element a slot with no address yet when it has none.
 	fn set_web_escapes(&mut self, node: NodeId, escapes: bool);
+
+	/// Lets element `node`'s page open the popups the user asks it for (a
+	/// click that ends in a `window.open` with a size or position) in windows
+	/// of the engine's own, unreported: they keep their `window.opener`, which
+	/// sign-in popups answer through. Off (the default), and for every other
+	/// new window, the page only asks ([`WebEvent::NewWindow`]). `WebView2`
+	/// alone opens any (Windows). Ignored without a web view.
+	fn set_web_popups(&mut self, node: NodeId, popups: bool);
 
 	/// Keeps element `node`'s page live while the element does not show:
 	/// laid out at `size` (CSS px), painting and running its timers as a
@@ -836,6 +854,12 @@ impl WebDocument for Document {
 		{
 			slot.escapes = escapes;
 			self.mark_paint(node);
+		}
+	}
+
+	fn set_web_popups(&mut self, node: NodeId, popups: bool) {
+		if let Some(slot) = slot_mut(self, node) {
+			slot.popups = popups;
 		}
 	}
 
@@ -1151,6 +1175,11 @@ pub fn take_in(doc: &mut Document, node: NodeId, event: &WebEvent) -> bool {
 		WebEvent::Title(title) => title.clone_into(&mut slot.title),
 		WebEvent::Url(url) if !url.is_empty() => url.clone_into(&mut slot.url),
 		WebEvent::Focus(focused) => slot.focused = *focused,
+		WebEvent::PointerFocus => {
+			slot.focused = true;
+			// A click supersedes a pending return of focus to the document.
+			slot.focus = None;
+		},
 		WebEvent::SnapshotFailed => slot.capture = None,
 		WebEvent::Snapshot { key, size } => {
 			replaced = slot
@@ -1161,7 +1190,7 @@ pub fn take_in(doc: &mut Document, node: NodeId, event: &WebEvent) -> bool {
 		},
 		_ => {},
 	}
-	if matches!(event, WebEvent::Focus(_)) {
+	if matches!(event, WebEvent::Focus(_) | WebEvent::PointerFocus) {
 		sync_keyboard(doc, node);
 	}
 	if let Some(old) = replaced {
@@ -1234,6 +1263,13 @@ mod tests {
 		assert!(!keyboard(&doc), "a hidden page has no keys");
 		doc.set_web_hidden(page, false);
 		assert!(keyboard(&doc));
+
+		// The user can click back into the page before the driver has
+		// applied the document's request to take the keyboard.
+		doc.web_focus(page, false);
+		deliver(&mut doc, page, WebEvent::PointerFocus);
+		assert!(keyboard(&doc));
+		assert_eq!(doc.take_web_requests(page).focus, None);
 	}
 
 	#[test]

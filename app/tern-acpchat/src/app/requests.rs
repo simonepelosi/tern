@@ -7,7 +7,31 @@ use serde_json::Value;
 use stencil_acp::{Client, RpcError, acp, ext::cursor};
 
 use super::{params, session::Place};
-use crate::{osc, overlay::Stack};
+use crate::{agy::Selection, osc, overlay::Stack};
+
+/// An optimistic Antigravity pick belongs to the conversation that made
+/// it, even if another chat opens before the answer arrives.
+#[derive(Clone, Debug)]
+pub(super) struct ConfigPick {
+	/// The chat that sent the request.
+	pub(super) session:   acp::SessionId,
+	/// The proposed choice, for an acknowledgement without options.
+	pub(super) selection: Selection,
+	/// The one option changed optimistically.
+	pub(super) option:    acp::SessionConfigId,
+	/// Its value before the request.
+	pub(super) previous:  acp::SessionConfigValueId,
+}
+
+/// The copy `session/fork` makes.
+#[derive(Clone, Debug)]
+pub(super) struct Copied {
+	/// The model and thinking level it starts on (Antigravity).
+	pub(super) selection: Option<Selection>,
+	/// The transcript entries a rewind keeps should the agent refuse to cut
+	/// the session.
+	pub(super) keep:      Option<usize>,
+}
 
 /// What an outstanding request was for.
 #[derive(Clone, Debug)]
@@ -16,15 +40,15 @@ pub(super) enum Pending {
 	Initialize,
 	/// `session/new`, retaining this many transcript entries for a rewind;
 	/// with the place it stands in for a session the agent can't reopen,
-	/// where the chat moves once it opens.
-	New(usize, Option<Place>),
+	/// where the chat moves once it opens; and with the model and thinking
+	/// level a rewind keeps (Antigravity).
+	New(usize, Option<Place>, Option<Selection>),
 	/// `session/load` of this session.
 	Load(acp::SessionId),
 	/// `session/resume` of this session.
 	Resume(acp::SessionId),
-	/// `session/fork`; a rewind's keeps this many transcript entries should
-	/// the agent refuse to cut the session.
-	Fork(Option<usize>),
+	/// `session/fork`.
+	Fork(Copied),
 	/// `session/list`, to continue the newest session.
 	Newest,
 	/// `session/list`, for the sessions picker.
@@ -42,6 +66,8 @@ pub(super) enum Pending {
 	SetConfig {
 		/// The thought level's value to set next.
 		effort: Option<acp::SessionConfigValueId>,
+		/// The choice to remember on confirmation or undo on refusal.
+		pick:   Option<ConfigPick>,
 	},
 	/// `_session/steering` of the steer out (`Prompts::steering`).
 	Steer,

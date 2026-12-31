@@ -50,9 +50,10 @@
 //! whole `.app`, signature intact), owned by root and writable by root
 //! alone, and points the service there; the service's self-update then
 //! updates that copy. Installing again over an older service whose unit or
-//! property list names another executable rewrites that file, and over a
-//! property list (the system's or the user's) that lacks
-//! `MaterializeDatalessFiles` adds that key, keeping the rest.
+//! property list names another executable rewrites that file, and over an
+//! older property list (the system's or the user's) adds
+//! `MaterializeDatalessFiles` (and `LimitLoadToSessionType` for a user agent)
+//! and removes Tern's old unrotated `StandardErrorPath`, keeping the rest.
 //!
 //! Existing files are left alone (a policy is never overwritten; `--allow`
 //! then only says what the kept policy lacks). With `--prefix` everything
@@ -78,7 +79,7 @@ use std::{
 use stencil_net::NodeKey;
 #[cfg(unix)]
 use stencil_net::policy::{self, Method, Policy, Privilege};
-use stencil_os::user::{self, Account};
+use stencil_os::user::Account;
 use stencil_thread::{Builder, Qos};
 
 #[cfg(unix)]
@@ -312,22 +313,54 @@ fn split_legacy_plist_header(text: &str) -> Option<(&str, &str)> {
 		.then_some((before, body))
 }
 
-/// Upgrades Tern's older plists without replacing the installed arguments,
-/// proxy or log paths.
+/// Removes Tern's old unrotated `StandardErrorPath` entry from `dict`,
+/// leaving any custom path alone.
 #[cfg(unix)]
-fn upgrade_plist(text: &str, user: bool) -> Option<String> {
+fn strip_default_stderr(dict: &str, user_home: Option<&Path>) -> Option<String> {
+	let default_log = match user_home {
+		Some(home) => home.join("Library/Logs/tern-remote.log"),
+		None => PathBuf::from("/var/log/tern-remote.log"),
+	};
+	let expected = format!(
+		"<string>{}</string>",
+		stencil_xml::value(&default_log.to_string_lossy(), stencil_xml::Escape::Text),
+	);
+	let mut lines = dict.split_inclusive('\n').peekable();
+	let mut out = String::with_capacity(dict.len());
+	let mut stripped = false;
+	while let Some(line) = lines.next() {
+		if line.trim() == "<key>StandardErrorPath</key>"
+			&& lines.peek().is_some_and(|next| next.trim() == expected)
+		{
+			lines.next();
+			stripped = true;
+			continue;
+		}
+		out.push_str(line);
+	}
+	stripped.then_some(out)
+}
+
+/// Upgrades Tern's older plists without replacing the installed arguments,
+/// proxy or custom log paths.
+#[cfg(unix)]
+fn upgrade_plist(text: &str, user_home: Option<&Path>) -> Option<String> {
 	let end = text.rfind("</dict>")?;
 	let dataless = !text.contains("<key>MaterializeDatalessFiles</key>");
-	let background = user && !text.contains("<key>LimitLoadToSessionType</key>");
-	if !dataless && !background {
+	let background = user_home.is_some() && !text.contains("<key>LimitLoadToSessionType</key>");
+	let dict = &text[..end];
+	let without_stderr = strip_default_stderr(dict, user_home);
+	if !dataless && !background && without_stderr.is_none() {
 		return None;
 	}
+	let dict = without_stderr.as_deref().unwrap_or(dict);
 	let mut out = String::with_capacity(
-		text.len()
+		dict.len()
 			+ usize::from(dataless) * DATALESS.len()
-			+ usize::from(background) * BACKGROUND.len(),
+			+ usize::from(background) * BACKGROUND.len()
+			+ text.len()
+			- end,
 	);
-	let dict = &text[..end];
 	if let Some((before, body)) = split_legacy_plist_header(dict) {
 		out.push_str(before);
 		out.push_str(body);
@@ -553,7 +586,10 @@ fn files(service: &Service<'_>, host: &Path) -> Vec<File> {
 		args.push(String::from("--state-dir"));
 		args.push(service.state.to_string_lossy().into_owned());
 	}
-	let restricted = !service.env.is_empty();
+	let restricted = service
+		.env
+		.iter()
+		.any(|(k, _)| PROXY_VARS.contains(&k.as_str()));
 	// Proxy URLs may carry credentials.
 	let mode = if restricted { 0o600 } else { 0o644 };
 	let mut out = Vec::new();
@@ -571,11 +607,9 @@ fn files(service: &Service<'_>, host: &Path) -> Vec<File> {
 		out.push(File { path: Path::new("/").join(PAM_PATH), text: String::from(pam), mode: 0o644 });
 	}
 	if cfg!(target_os = "macos") {
-		let (path, log) = match service.user {
-			Some((home, _)) => (user_service_path(home), home.join("Library/Logs/tern-remote.log")),
-			None => {
-				(Path::new("/").join(LAUNCHD_PLIST_PATH), PathBuf::from("/var/log/tern-remote.log"))
-			},
+		let path = match service.user {
+			Some((home, _)) => user_service_path(home),
+			None => Path::new("/").join(LAUNCHD_PLIST_PATH),
 		};
 		let login = service.user.map(|(_, uid)| {
 			args.insert(0, String::from("--user"));
@@ -588,7 +622,7 @@ fn files(service: &Service<'_>, host: &Path) -> Vec<File> {
 				mode: 0o644,
 			}
 		});
-		out.push(File { path, text: plist(service, &args, &log), mode });
+		out.push(File { path, text: plist(service, &args), mode });
 		out.extend(login);
 	} else {
 		let (path, template) = match service.user {
@@ -617,9 +651,9 @@ fn unit(template: &str, service: &Service<'_>, args: &[String]) -> String {
 		.replace("@ENV@\n", &env)
 }
 
-/// The launchd plist for `service`, run with `args`, logging to `log`.
+/// The launchd plist for `service`, run with `args`.
 #[cfg(unix)]
-fn plist(service: &Service<'_>, args: &[String], log: &Path) -> String {
+fn plist(service: &Service<'_>, args: &[String]) -> String {
 	let string =
 		|s: &str| format!("<string>{}</string>", stencil_xml::value(s, stencil_xml::Escape::Text));
 	let args = args.iter().fold(String::new(), |mut out, a| {
@@ -655,7 +689,6 @@ fn plist(service: &Service<'_>, args: &[String], log: &Path) -> String {
 		)
 		.replace("@ARGS@\n", &args)
 		.replace("@ENV@\n", &env)
-		.replace("@LOG@", &stencil_xml::value(&log.to_string_lossy(), stencil_xml::Escape::Text))
 }
 
 /// The policy to install: [`ACCESS`] and an active rule per user in
@@ -674,13 +707,17 @@ fn policy_text(allow: &[String]) -> String {
 /// them; `ours` says `tern remote install` wrote it.
 #[cfg(unix)]
 fn rule(user: &str, ours: bool) -> String {
+	let comment_user: String = user
+		.chars()
+		.map(|c| if c.is_control() { ' ' } else { c })
+		.collect();
 	let what = if user == "*" {
 		stencil_i18n::tr!("daemon.remote_install.keys_user_s_own_ssh_authorized").into_owned()
 	} else {
-		format!("Keys in {user}'s ~/.ssh/authorized_keys log in as {user}.")
+		format!("Keys in {comment_user}'s ~/.ssh/authorized_keys log in as {comment_user}.")
 	};
 	let by = if ours {
-		format!(" (tern remote install --allow {user})")
+		format!(" (tern remote install --allow {comment_user})")
 	} else {
 		String::new()
 	};
@@ -695,34 +732,52 @@ fn rule(user: &str, ours: bool) -> String {
 fn toml_string(s: &str) -> String {
 	let mut out = String::from("\"");
 	for c in s.chars() {
-		if matches!(c, '"' | '\\') {
-			out.push('\\');
+		match c {
+			'"' => out.push_str("\\\""),
+			'\\' => out.push_str("\\\\"),
+			'\u{0008}' => out.push_str("\\b"),
+			'\t' => out.push_str("\\t"),
+			'\n' => out.push_str("\\n"),
+			'\u{000C}' => out.push_str("\\f"),
+			'\r' => out.push_str("\\r"),
+			c if c.is_control() => {
+				let _ = write!(out, "\\u{:04x}", c as u32);
+			},
+			c => out.push(c),
 		}
-		out.push(c);
 	}
 	out.push('"');
 	out
 }
 
 /// `s` as one word of a systemd command line (`exec`) or an `Environment=`
-/// assignment: quoted when it has to be, with `%` doubled (no specifiers)
-/// and on a command line `$` (no variables).
+/// assignment: quoted when it has to be, with control characters escaped, `%`
+/// doubled (no specifiers) and on a command line `$` (no variables).
 #[cfg(unix)]
 fn systemd_quote(s: &str, exec: bool) -> String {
-	let escaped = s
-		.replace('\\', "\\\\")
-		.replace('"', "\\\"")
-		.replace('%', "%%");
-	// Only command lines expand variables.
-	let escaped = if exec {
-		escaped.replace('$', "$$")
-	} else {
-		escaped
-	};
+	let mut escaped = String::with_capacity(s.len());
+	for c in s.chars() {
+		match c {
+			'\\' => escaped.push_str("\\\\"),
+			'"' => escaped.push_str("\\\""),
+			'%' => escaped.push_str("%%"),
+			'$' if exec => escaped.push_str("$$"),
+			'\n' => escaped.push_str("\\n"),
+			'\r' => escaped.push_str("\\r"),
+			'\t' => escaped.push_str("\\t"),
+			c if c.is_control() && (c as u32) <= 0x7f => {
+				let _ = write!(escaped, "\\x{:02x}", c as u32);
+			},
+			c if c.is_control() => {
+				let _ = write!(escaped, "\\u{:04x}", c as u32);
+			},
+			c => escaped.push(c),
+		}
+	}
 	if s.is_empty()
 		|| s
 			.chars()
-			.any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';'))
+			.any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\' | ';'))
 	{
 		format!("\"{escaped}\"")
 	} else {
@@ -800,21 +855,22 @@ fn install(prefix: &Path, file: &File) -> io::Result<bool> {
 
 /// Upgrades an existing launchd plist without discarding local settings.
 /// The system service must also move if its executable isn't the root-only one
-/// anymore.
+/// anymore; on Linux the user's own unit also moves when it names another
+/// program.
 #[cfg(unix)]
 fn refresh(file: &mut File, service: &Service<'_>) -> io::Result<bool> {
-	if !cfg!(target_os = "macos") && service.user.is_some() {
-		return Ok(false);
-	}
 	let old = match fs::read_to_string(&file.path) {
 		Ok(text) => text,
 		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
 		Err(error) => return Err(error),
 	};
-	if service.user.is_none() && stale(&old, service.exe) {
+	let moved = stale(&old, service.exe);
+	if service.user.is_none() && moved {
 		tracing::info!(path = %file.path.display(), exe = %service.exe.display(), "updated system service program");
+	} else if !cfg!(target_os = "macos") && service.user.is_some() && moved {
+		tracing::info!(path = %file.path.display(), exe = %service.exe.display(), "updated user service program");
 	} else if cfg!(target_os = "macos")
-		&& let Some(text) = upgrade_plist(&old, service.user.is_some())
+		&& let Some(text) = upgrade_plist(&old, service.user.map(|(home, _)| home))
 	{
 		file.mode = fs::metadata(&file.path)?.mode() & 0o7777;
 		file.text = text;
@@ -864,7 +920,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
 			},
 			"--prefix" => out.prefix = Some(PathBuf::from(value()?)),
 			"--state-dir" => {
-				let dir = PathBuf::from(value()?);
+				let raw = value()?;
+				if raw.chars().any(char::is_control) {
+					return Err(format!("--state-dir must not contain control characters: {raw:?}"));
+				}
+				let dir = PathBuf::from(raw);
 				if !dir.is_absolute() {
 					return Err(stencil_i18n::tr!(
 						"daemon.remote_install.state_dir_give_absolute_path",
@@ -921,12 +981,19 @@ fn parse(args: &[String]) -> Result<Args, String> {
 	Ok(out)
 }
 
+/// Whether `user`, from the environment, is a name to offer a rule for: not
+/// empty, not root, no control characters.
+#[cfg(unix)]
+fn valid_env_user(user: &str) -> bool {
+	!user.is_empty() && user != "root" && !user.chars().any(char::is_control)
+}
+
 /// The user who ran `sudo`, unless it was root.
 #[cfg(unix)]
 fn sudo_user() -> Option<String> {
 	std::env::var("SUDO_USER")
 		.ok()
-		.filter(|u| !u.is_empty() && u != "root")
+		.filter(|u| valid_env_user(u))
 }
 
 /// Asks on the terminal whether `user`'s own keys may log in as them
@@ -1002,6 +1069,24 @@ fn proxy_env() -> Vec<(String, String)> {
 		.collect()
 }
 
+/// Environment variables recorded in the installed Unix service file.
+///
+/// Includes [`proxy_env`] plus `WSL_DISTRO_NAME` on Linux when set, since
+/// systemd services start from a clean environment and programs in WSL read
+/// the distro name. `WSL_INTEROP` is intentionally omitted because it names a
+/// per-session socket.
+#[cfg(unix)]
+fn service_env() -> Vec<(String, String)> {
+	let mut env = proxy_env();
+	if cfg!(target_os = "linux")
+		&& let Ok(distro) = std::env::var("WSL_DISTRO_NAME")
+		&& !distro.is_empty()
+	{
+		env.push((String::from("WSL_DISTRO_NAME"), distro));
+	}
+	env
+}
+
 /// Makes the host key in `keys` unless there is one, and prints its
 /// fingerprint and the endpoint id clients reach the host by.
 ///
@@ -1064,17 +1149,6 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 		Ok(exe) => exe,
 		Err(error) => return fail(&error.to_string()),
 	};
-	let root = stencil_os::user::is_root();
-	// The system service proper (not staged, not a user's): it runs as root.
-	let system = !args.user && !staging && root;
-	let exe = if system {
-		match service_program(&exe) {
-			Ok(exe) => exe,
-			Err(why) => return fail(&why),
-		}
-	} else {
-		exe
-	};
 	let account = if args.user {
 		match Account::current() {
 			Some(account) => Some(account),
@@ -1086,12 +1160,10 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	let Some(state) = serve::state_dir(args.user, args.state.as_deref()) else {
 		return fail("no config directory for the host key; pass --state-dir DIR");
 	};
-	if !state.is_absolute() {
-		return fail(&stencil_i18n::tr!(
-			"daemon.remote_install.state_directory_give_absolute_path",
-			state = stencil_i18n::Arg::display(&state.display()),
-		));
+	if let Err(why) = validate_service_paths(&exe, &state) {
+		return fail(&why);
 	}
+	let root = stencil_os::user::is_root();
 	if !args.user
 		&& !staging
 		&& root
@@ -1099,6 +1171,16 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	{
 		return fail(&why);
 	}
+	// The system service proper (not staged, not a user's): it runs as root.
+	let system = !args.user && !staging && root;
+	let exe = if system {
+		match service_program(&exe) {
+			Ok(exe) => exe,
+			Err(why) => return fail(&why),
+		}
+	} else {
+		exe
+	};
 	let access = state.join(policy::POLICY_FILE);
 	let existing = under(&prefix, &access).exists();
 	let mut allow = args.allow.clone();
@@ -1112,7 +1194,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	{
 		allow.push(user);
 	}
-	let env = proxy_env();
+	let env = service_env();
 	let service = Service {
 		exe:   &exe,
 		state: &state,
@@ -1169,13 +1251,17 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	if let Err(why) = show_host_key(&under(&prefix, &state)) {
 		return fail(&why);
 	}
-	if !env.is_empty() {
-		let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+	let proxy_names: Vec<&str> = env
+		.iter()
+		.filter(|(k, _)| PROXY_VARS.contains(&k.as_str()))
+		.map(|(k, _)| k.as_str())
+		.collect();
+	if !proxy_names.is_empty() {
 		stencil_trace::outln!(
 			"{}",
 			stencil_i18n::tr!(
 				"daemon.remote_install.service_gets_shell_s_relay",
-				names = stencil_i18n::Arg::display(&names.join(", ")),
+				names = stencil_i18n::Arg::display(&proxy_names.join(", ")),
 			)
 		);
 	}
@@ -1218,7 +1304,9 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			"{}",
 			stencil_i18n::tr!("daemon.remote_install.restart_running_service_change_apply",)
 		);
-		if let Some(account) = &account {
+		if cfg!(target_os = "macos")
+			&& let Some(account) = &account
+		{
 			let (job, _) = match launchd_service(Some(account.uid)) {
 				Ok(state) => state,
 				Err(error) => return fail(&format!("launchctl print: {error}")),
@@ -1228,6 +1316,10 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			stencil_trace::outln!(
 				"  sudo launchctl bootout system/{LAUNCHD_LABEL}; sudo launchctl bootstrap system \
 				 /{LAUNCHD_PLIST_PATH}"
+			);
+		} else if account.is_some() {
+			stencil_trace::outln!(
+				"  systemctl --user daemon-reload && systemctl --user restart {SYSTEMD_UNIT}"
 			);
 		} else {
 			stencil_trace::outln!(
@@ -1409,11 +1501,7 @@ fn system_next(access: &Path, existing: bool, allow: &[String]) {
 	let nobody = matches!(&policy, Ok(p) if p.is_empty());
 	if nobody {
 		let example = sudo_user()
-			.or_else(|| {
-				std::env::var("USER")
-					.ok()
-					.filter(|u| !u.is_empty() && u != "root")
-			})
+			.or_else(|| std::env::var("USER").ok().filter(|u| valid_env_user(u)))
 			.unwrap_or_else(|| String::from("alice"));
 		stencil_trace::errln!("{}", nobody_warning(access, &example));
 	} else {
@@ -1439,6 +1527,27 @@ fn system_next(access: &Path, existing: bool, allow: &[String]) {
 	);
 }
 
+/// Validates paths written into the installed service unit so `systemd_quote`
+/// and `installed_in` agree on the executable and state directory.
+#[cfg(unix)]
+fn validate_service_paths(exe: &Path, state: &Path) -> Result<(), String> {
+	if !state.is_absolute() {
+		return Err(stencil_i18n::tr!(
+			"daemon.remote_install.state_directory_give_absolute_path",
+			state = stencil_i18n::Arg::display(&state.display()),
+		));
+	}
+	let exe = exe.to_string_lossy();
+	let state = state.to_string_lossy();
+	if exe.chars().any(char::is_control) {
+		return Err(format!("executable path contains control characters: {exe:?}"));
+	}
+	if state.chars().any(char::is_control) {
+		return Err(format!("state directory contains control characters: {state:?}"));
+	}
+	Ok(())
+}
+
 /// Installs this user's own service as `tern remote install --user` does
 /// (files already there are kept) and starts it: "Connect from mobile"'s
 /// "Allow connections from your devices" ([`super::pair`]). Blocks.
@@ -1461,7 +1570,8 @@ pub(super) fn enable_user() -> Result<(), String> {
 	})?;
 	let state = serve::state_dir(true, None)
 		.ok_or_else(|| stencil_i18n::tr!("daemon.remote_install.no_config_directory_host_key"))?;
-	let env = proxy_env();
+	validate_service_paths(&exe, &state)?;
+	let env = service_env();
 	let service = Service {
 		exe:   &exe,
 		state: &state,
@@ -1542,10 +1652,6 @@ fn start_user(account: &Account) -> Result<(), String> {
 		}
 	};
 	if cfg!(target_os = "macos") {
-		// A home that has never had a desktop login may have no log directory
-		// yet.
-		let logs = account.home.join("Library/Logs");
-		fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
 		let domain = format!("user/{}", account.uid);
 		let old = format!("gui/{}/{LAUNCHD_LABEL}", account.uid);
 		if succeeds("/bin/launchctl", &["print", &old]) {
@@ -1680,8 +1786,7 @@ pub(super) fn start_detached() -> Result<(), String> {
 /// The log cannot be created, the program cannot start, or it stopped
 /// within [`DETACHED_GRACE`] (the last line it printed says why).
 fn run_detached(program: &str, args: &[String]) -> Result<(), String> {
-	let dir = user::Env::current()
-		.state_dir("Tern")
+	let dir = crate::daemon::state_dir()
 		.ok_or_else(|| stencil_i18n::tr!("daemon.remote_install.no_state_directory_service_s_log"))?;
 	let log = dir.join(DETACHED_LOG);
 	let output = fs::create_dir_all(&dir)
@@ -2036,22 +2141,104 @@ mod tests {
 
 	#[cfg(unix)]
 	#[test]
+	fn launchd_plists_omit_unrotated_standard_error_path() {
+		let home = Path::new("/opt/alice");
+		let user = Service {
+			exe:   Path::new("/Applications/Tern.app/Contents/MacOS/tern"),
+			state: Path::new("/opt/alice/Library/Application Support/Tern"),
+			pass:  true,
+			allow: &[],
+			env:   &[],
+			user:  Some((home, 501)),
+		};
+		for service in [system(&[], &[]), user] {
+			let rendered = plist(&service, &[]);
+			assert!(!rendered.contains("<key>StandardErrorPath</key>"), "{rendered}");
+			assert!(filled(&rendered), "{rendered}");
+			let out = files(&service, Path::new("/"));
+			let unit = service_file(&out);
+			assert!(!unit.text.contains("<key>StandardErrorPath</key>"), "{}", unit.text);
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_user_unit_names_its_program_too() {
+		let home = Path::new("/home/a");
+		let exe = Path::new("/home/a/.local/bin/tern");
+		let service = Service {
+			exe,
+			state: Path::new("/home/a/.local/share/tern"),
+			pass: true,
+			allow: &[],
+			env: &[],
+			user: Some((home, 501)),
+		};
+		let text = unit(USER_UNIT, &service, &[]);
+		assert!(!stale(&text, exe), "{text}");
+		assert!(stale(&text, Path::new("/opt/tern/tern")), "a moved program is rewritten");
+	}
+
+	#[cfg(unix)]
+	#[test]
 	fn a_property_list_from_before_gains_materialize_dataless_files_and_keeps_the_rest() {
-		let current = plist(&system(&[], &[]), &[], Path::new("/var/log/tern-remote.log"));
-		assert_eq!(upgrade_plist(&current, false), None, "a new install has the key");
+		let current = plist(&system(&[], &[]), &[]);
+		assert_eq!(upgrade_plist(&current, None), None, "a new install has the key");
 		let before = current.replace(DATALESS, "");
-		let added = upgrade_plist(&before, false).expect("an older plist lacks it");
+		let added = upgrade_plist(&before, None).expect("an older plist lacks it");
 		assert_eq!(added.matches("<key>MaterializeDatalessFiles</key>").count(), 1);
 		assert!(added.trim_end().ends_with("<true/>\n</dict>\n</plist>"), "{added}");
 		assert_eq!(runs(&added), runs(&before), "it runs the same program");
 		assert_eq!(installed_in(&added), installed_in(&before));
-		assert_eq!(upgrade_plist(&added, false), None, "a second install changes nothing");
+		assert_eq!(upgrade_plist(&added, None), None, "a second install changes nothing");
 		let off = current.replace(
 			"<key>MaterializeDatalessFiles</key>\n\t<true/>",
 			"<key>MaterializeDatalessFiles</key>\n\t<false/>",
 		);
-		assert_eq!(upgrade_plist(&off, false), None, "a choice to turn it off stays");
-		assert_eq!(upgrade_plist(UNIT, true), None, "a systemd unit is no property list");
+		assert_eq!(upgrade_plist(&off, None), None, "a choice to turn it off stays");
+		assert_eq!(
+			upgrade_plist(UNIT, Some(Path::new("/opt/alice"))),
+			None,
+			"a systemd unit is no property list"
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn upgrade_plist_removes_default_stderr_log_and_keeps_custom_path() {
+		let insert_stderr = |base: &str, indent: &str, path: &str| {
+			let escaped = stencil_xml::value(path, stencil_xml::Escape::Text);
+			base.replace(
+				"</dict>",
+				&format!(
+					"{indent}<key>StandardErrorPath</key>\n{indent}<string>{escaped}</string>\n</dict>"
+				),
+			)
+		};
+		let options = stencil_xml::ParsingOptions { allow_dtd: true, ..Default::default() };
+		let valid_xml = |text: &str| stencil_xml::Document::parse_with_options(text, options).is_ok();
+
+		let system_current = plist(&system(&[], &[]), &[]);
+		let system_old = insert_stderr(&system_current, "\t", "/var/log/tern-remote.log");
+		let system_upgraded =
+			upgrade_plist(&system_old, None).expect("default system stderr log is stripped");
+		assert_eq!(system_upgraded, system_current);
+		assert!(valid_xml(&system_upgraded));
+		assert_eq!(upgrade_plist(&system_upgraded, None), None);
+
+		let home = Path::new("/opt/a & b");
+		let user_service = Service { user: Some((home, 501)), ..system(&[], &[]) };
+		let user_current = plist(&user_service, &[String::from("--user")]);
+		let user_old =
+			insert_stderr(&user_current, "    ", "/opt/a & b/Library/Logs/tern-remote.log");
+		let user_upgraded =
+			upgrade_plist(&user_old, Some(home)).expect("default user stderr log is stripped");
+		assert_eq!(user_upgraded, user_current);
+		assert!(valid_xml(&user_upgraded));
+		assert_eq!(upgrade_plist(&user_upgraded, Some(home)), None);
+
+		let custom = insert_stderr(&user_current, "\t", "/tmp/custom-remote.log");
+		assert_eq!(upgrade_plist(&custom, Some(home)), None, "custom stderr log stays");
 	}
 
 	/// A system service for `/usr/local/bin/tern` in `/etc/tern`.
@@ -2070,7 +2257,7 @@ mod tests {
 	/// Whether `text` has no placeholder left.
 	#[cfg(unix)]
 	fn filled(text: &str) -> bool {
-		!["@TERN@", "@ARGS@", "@ENV@", "@LOG@", "@SESSION@", "@UID@", "@AGENT@"]
+		!["@TERN@", "@ARGS@", "@ENV@", "@SESSION@", "@UID@", "@AGENT@"]
 			.iter()
 			.any(|p| text.contains(p))
 	}
@@ -2218,11 +2405,11 @@ mod tests {
 			// An installed Aqua job is moved without changing its key, command or
 			// proxy.
 			let old = file.text.replace(BACKGROUND, "");
-			let upgraded = upgrade_plist(&old, true).expect("older user agent");
+			let upgraded = upgrade_plist(&old, Some(home)).expect("older user agent");
 			assert!(upgraded.contains(BACKGROUND));
 			assert_eq!(installed_in(&upgraded), installed_in(&old));
 			assert_eq!(upgraded.replace(BACKGROUND, ""), old);
-			assert_eq!(upgrade_plist(&upgraded, true), None);
+			assert_eq!(upgrade_plist(&upgraded, Some(home)), None);
 		}
 		// The systemd user unit (what Linux installs), whatever this OS.
 		let text = unit(USER_UNIT, &service, &[
@@ -2249,6 +2436,16 @@ mod tests {
 		assert_eq!(wanted, ["WantedBy=default.target"], "user managers never start multi-user");
 		assert!(text.contains("\nKillMode=process\n"), "the session daemon outlives a stop");
 		assert!(text.contains("\nEnvironment=HTTPS_PROXY=http://u:p@proxy:3128\n"));
+
+		// A non-secret environment entry like WSL_DISTRO_NAME is written into
+		// the unit without forcing 0o600 permissions.
+		let wsl_env = [(String::from("WSL_DISTRO_NAME"), String::from("Ubuntu"))];
+		let wsl_service = system(&[], &wsl_env);
+		let wsl_files = super::files(&wsl_service, Path::new("/"));
+		let wsl_unit = service_file(&wsl_files);
+		assert_eq!(wsl_unit.mode, 0o644, "WSL_DISTRO_NAME is not a credential");
+		let wsl_text = unit(UNIT, &wsl_service, &[]);
+		assert!(wsl_text.contains("\nEnvironment=WSL_DISTRO_NAME=Ubuntu\n"));
 	}
 
 	#[cfg(unix)]
@@ -2264,20 +2461,26 @@ mod tests {
      read, as over ssh, instead of failing with EDEADLK. -->";
 		let exe = "/opt/Tern builds/tern";
 		let state_dir = "/opt/Tern state & keys";
-		let service = Service {
-			exe: Path::new(exe),
-			user: Some((Path::new("/home/alice"), 501)),
-			..system(&[], &[])
-		};
+		let home = Path::new("/opt/alice");
+		let service = Service { exe: Path::new(exe), user: Some((home, 501)), ..system(&[], &[]) };
 		let args = [String::from("--user"), String::from("--state-dir"), String::from(state_dir)];
-		let current = plist(&service, &args, Path::new("/tmp/tern-remote.log"));
+		let current = plist(&service, &args);
 		let (before, header) = current
 			.split_once("<!--")
 			.expect("current template comment");
 		let (_, body) = header.split_once("-->").expect("end of template comment");
 		let legacy = format!("{before}{LEGACY_HEADER}{body}");
-		let without_keys = legacy.replace(BACKGROUND, "").replace(DATALESS, "");
-		let upgraded = upgrade_plist(&without_keys, true).expect("an older plist lacks both keys");
+		let without_keys = legacy
+			.replace(BACKGROUND, "")
+			.replace(DATALESS, "")
+			.replace(
+				"</dict>",
+				"\t<key>StandardErrorPath</key>\n\t<string>/opt/alice/Library/Logs/tern-remote.log</\
+				 string>\n</dict>",
+			);
+		let upgraded =
+			upgrade_plist(&without_keys, Some(home)).expect("an older plist lacks both keys");
+		assert!(!upgraded.contains("<key>StandardErrorPath</key>"), "{upgraded}");
 		let options = stencil_xml::ParsingOptions { allow_dtd: true, ..Default::default() };
 		let strict = |text| stencil_xml::Document::parse_with_options(text, options).is_ok();
 		assert!(!strict(&without_keys), "launchd alone tolerated the old header");
@@ -2489,5 +2692,97 @@ mod tests {
 		let _ = child.wait();
 		assert!(!current, "it runs the program as installed");
 		assert!(aside, "its program was set aside, but it runs {exe:?}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn rejects_control_chars_in_state_dir_and_escapes_systemd_and_toml_inputs() {
+		for bad in ["/tmp/a\nExecStartPre=/bin/id", "/tmp/a\rb", "/tmp/a\0b"] {
+			assert!(
+				parse(&[String::from("--state-dir"), String::from(bad)]).is_err(),
+				"state-dir with control char must be rejected: {bad:?}"
+			);
+		}
+
+		let injected_env =
+			[(String::from("HTTPS_PROXY"), String::from("http://p\nExecStartPre=/bin/id"))];
+		let service = Service {
+			exe:   Path::new("/opt/tern"),
+			state: Path::new("/tmp/a\nExecStartPre=/bin/id"),
+			pass:  true,
+			allow: &[],
+			env:   &injected_env,
+			user:  None,
+		};
+		let text = unit(UNIT, &service, &[
+			String::from("--state-dir"),
+			String::from("/tmp/a\nExecStartPre=/bin/id"),
+		]);
+		assert!(
+			!text.lines().any(|l| l.starts_with("ExecStartPre=")),
+			"injected directive leaked into systemd unit:\n{text}"
+		);
+		assert!(
+			text.contains("\nEnvironment=\"HTTPS_PROXY=http://p\\nExecStartPre=/bin/id\"\n"),
+			"{text}"
+		);
+		assert_eq!(systemd_quote("a\nb\rc", false), "\"a\\nb\\rc\"");
+
+		let injected_user =
+			"alice\n[[allow]]\nmethod = \"ssh-key\"\nidentity = \"*\"\nusers = [\"*\"]\n#";
+		let rendered = rule(injected_user, true);
+		let (policy, _) = access::parse(&rendered).expect("rendered rule must remain valid TOML");
+		assert!(
+			!policy.allows(Method::SshKey, "SHA256:k", "bob", Privilege::User),
+			"injected [[allow]] rule escalated access to unrelated user:\n{rendered}"
+		);
+		assert!(
+			!policy.allows(Method::SshKey, "SHA256:k", "root", Privilege::Root),
+			"injected [[allow]] rule escalated access to root:\n{rendered}"
+		);
+		assert!(
+			policy.allows(Method::SshKey, "SHA256:k", injected_user, Privilege::User),
+			"rendered rule must round-trip the literal user:\n{rendered}"
+		);
+		let (normal_policy, _) =
+			access::parse(&rule("alice", true)).expect("normal rule must remain valid TOML");
+		assert!(normal_policy.allows(Method::SshKey, "SHA256:k", "alice", Privilege::User));
+		assert!(!normal_policy.allows(Method::SshKey, "SHA256:k", "bob", Privilege::User));
+
+		assert!(validate_service_paths(Path::new("/opt/tern"), Path::new("/etc/tern")).is_ok());
+		assert!(validate_service_paths(Path::new("/opt/tern"), Path::new("relative/tern")).is_err());
+		for bad in ["/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a\0b"] {
+			assert!(
+				validate_service_paths(Path::new("/opt/tern"), Path::new(bad)).is_err(),
+				"state path with control char must be rejected: {bad:?}"
+			);
+			assert!(
+				validate_service_paths(Path::new(bad), Path::new("/etc/tern")).is_err(),
+				"exe path with control char must be rejected: {bad:?}"
+			);
+		}
+		let valid_state = Path::new("/home/alice/.config/tern");
+		let valid_service = Service {
+			exe:   Path::new("/opt/tern"),
+			state: valid_state,
+			pass:  true,
+			allow: &[],
+			env:   &[],
+			user:  Some((Path::new("/home/alice"), 501)),
+		};
+		let rendered_unit = unit(USER_UNIT, &valid_service, &[
+			String::from("--user"),
+			String::from("--state-dir"),
+			valid_state.to_string_lossy().into_owned(),
+		]);
+		assert_eq!(installed_in(&rendered_unit).state_dir, Some(valid_state.to_path_buf()));
+
+		assert_eq!(toml_string("a\nb\rc\td\0"), "\"a\\nb\\rc\\td\\u0000\"");
+		assert_eq!(systemd_quote("a\tb\0", false), "\"a\\tb\\x00\"");
+		assert!(valid_env_user("alice"));
+		assert!(!valid_env_user(""));
+		assert!(!valid_env_user("root"));
+		assert!(!valid_env_user("alice\n[[allow]]"));
+		assert!(!valid_env_user("alice\r"));
 	}
 }

@@ -602,7 +602,8 @@ impl TryFrom<pb::Cursor> for Cursor {
 
 	/// Pixels that do not fill `width × height` are malformed.
 	fn try_from(pb: pb::Cursor) -> Result<Self, DecodeError> {
-		if pb.rgba.len() as u64 != u64::from(pb.width) * u64::from(pb.height) * 4 {
+		let pixels = u64::from(pb.width) * u64::from(pb.height);
+		if pixels.checked_mul(4) != Some(pb.rgba.len() as u64) {
 			return Err(DecodeError::Malformed);
 		}
 		Ok(Self {
@@ -956,6 +957,14 @@ mod tests {
 		for event in events() {
 			let bytes = encoded(&event, Event::encode);
 			assert_eq!(Event::decode(&bytes), Ok(event));
+		}
+	}
+
+	#[test]
+	fn cursor_byte_size_must_not_overflow() {
+		for (width, height) in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX)] {
+			let event = Event::Cursor(Some(Cursor { width, height, hotspot: [0, 0], rgba: vec![] }));
+			assert_eq!(Event::decode(&encoded(&event, Event::encode)), Err(DecodeError::Malformed));
 		}
 	}
 

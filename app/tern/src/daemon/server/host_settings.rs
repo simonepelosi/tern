@@ -59,8 +59,9 @@ fn save(settings: &mut Settings, patch: &str) -> Result<(), String> {
 			error = stencil_i18n::Arg::display(&error),
 		)
 	})?;
+	let previous = crate::settings::Preferences::from(&*settings);
 	side::apply_host(settings, &patch)?;
-	settings.save_now().map_err(|error| {
+	settings.save_now(previous).map_err(|error| {
 		*settings = Settings::load();
 		format!("Could not save this machine's settings: {error}")
 	})

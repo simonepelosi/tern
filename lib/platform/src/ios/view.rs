@@ -7,7 +7,7 @@
 //! [`Document`]), the row of keys above the keyboard, and it dispatches
 //! everything to the [`App`].
 //!
-//! The view stays first responder so hardware keys always arrive; the
+//! The view normally stays first responder for hardware keys. Its
 //! software keyboard shows only while a field is focused and the user
 //! tapped since with a finger, or with Apple Pencil while the system expects
 //! no handwriting (an empty `inputView` hides it otherwise): a pan or a long
@@ -26,7 +26,8 @@
 //! `UIKit`'s caret, selection, handles and loupe for it and takes the
 //! touches that tap, long-press or drag them inside the field's box: the
 //! touches it takes reach the app as canceled pointers, and its edit menu
-//! offers what the document allows. Taps elsewhere and pans everywhere stay
+//! offers what the document allows. Taps elsewhere, those on what the app
+//! shows over the field ([`Event::TouchTextField`]) and pans everywhere stay
 //! the app's.
 //!
 //! Apple Pencil hovering over the view (iPadOS 16.1+ on iPads that sense
@@ -797,7 +798,7 @@ define_class!(
 	unsafe impl UITextInteractionDelegate for StencilView {
 		#[unsafe(method(interactionShouldBegin:atPoint:))]
 		fn text_interaction_should_begin(&self, _interaction: &AnyObject, point: CGPoint) -> bool {
-			self.ivars().document.borrow().writes_at(to_point(point))
+			self.field_takes(to_point(point))
 		}
 	}
 
@@ -806,7 +807,7 @@ define_class!(
 	unsafe impl UIScribbleInteractionDelegate for StencilView {
 		#[unsafe(method(scribbleInteraction:shouldBeginAtLocation:))]
 		fn scribble_should_begin(&self, _interaction: &AnyObject, location: CGPoint) -> bool {
-			self.ivars().document.borrow().writes_at(to_point(location))
+			self.field_takes(to_point(location))
 		}
 	}
 
@@ -1287,6 +1288,14 @@ impl StencilView {
 		});
 	}
 
+	/// Whether a touch or writing at `at` goes to the focused field: inside
+	/// its box, where the app has nothing over it ([`Event::TouchTextField`];
+	/// not while the app is busy).
+	fn field_takes(&self, at: DVec2) -> bool {
+		let inside = self.ivars().document.borrow().writes_at(at);
+		inside && self.dispatch(Event::TouchTextField { at: at.as_vec2() })
+	}
+
 	/// The text fields in `rect` Apple Pencil may write into, as the app
 	/// answers [`Event::FindTextFields`] (none while it is busy).
 	fn find_text_fields(&self, rect: CGRect) -> Vec<TextFieldFrame> {
@@ -1297,10 +1306,11 @@ impl StencilView {
 		self.ivars().text_fields.borrow().clone()
 	}
 
-	/// `inputView`: none (the system keyboard) while the keyboard is
-	/// wanted, else an empty view that hides it.
+	/// `inputView`: an empty view that hides the keyboard, unless it is
+	/// wanted or a page inside holds first responder (UIKit walks up the
+	/// responder chain to here when its field has none).
 	fn keyboard_input_view(&self) -> Option<Retained<UIView>> {
-		if self.ivars().keyboard.get() {
+		if self.ivars().keyboard.get() || self.page_is_first_responder() {
 			return None;
 		}
 		let empty = self.ivars().no_keyboard.get_or_init(|| {
@@ -1311,10 +1321,10 @@ impl StencilView {
 		Some(empty.clone())
 	}
 
-	/// `inputAccessoryView`: the key row while the keyboard shows.
+	/// `inputAccessoryView`: the key row for our keyboard, never a subview's.
 	fn keyboard_accessory_view(&self) -> Option<Retained<UIView>> {
 		let iv = self.ivars();
-		if !iv.keyboard.get() {
+		if !iv.keyboard.get() || self.page_is_first_responder() {
 			return None;
 		}
 		iv.key_row
@@ -2386,14 +2396,23 @@ impl StencilView {
 		}
 	}
 
-	/// Whether the view, first responder, holds the software keyboard back
-	/// (its empty `inputView`): no keyboard of the app's is up then, whatever
-	/// frame UIKit last reported for one. A web view's keyboard (it is first
-	/// responder instead) and the system's own hiding stay UIKit's to report.
-	pub(crate) fn withholds_keyboard(&self) -> bool {
+	/// Whether this view itself is first responder, not a view inside it.
+	fn is_first_responder(&self) -> bool {
 		// SAFETY: `isFirstResponder` takes nothing and returns a BOOL.
-		let first: bool = unsafe { msg_send![self, isFirstResponder] };
-		first && !self.ivars().keyboard.get()
+		unsafe { msg_send![self, isFirstResponder] }
+	}
+
+	/// Whether a view inside this one (a web view's page) is first responder.
+	/// UIKit looks for input views up the responder chain, so ours would
+	/// replace the page's.
+	fn page_is_first_responder(&self) -> bool {
+		!self.is_first_responder() && super::webview::holds_first_responder(self)
+	}
+
+	/// Whether the view hides the keyboard with its empty `inputView`.
+	/// Only then can layout ignore the keyboard frame UIKit last reported.
+	pub(crate) fn withholds_keyboard(&self) -> bool {
+		self.is_first_responder() && !self.ivars().keyboard.get()
 	}
 
 	/// Has UIKit fetch `inputView` and `inputAccessoryView` again.
@@ -2445,11 +2464,9 @@ impl StencilView {
 		match lift {
 			Lift::Tap => self.forget_typed(),
 			Lift::Taken => {
-				let in_field = {
-					let document = self.ivars().document.borrow();
-					document.writes_at(document.press_start())
-				};
-				if in_field && self.ivars().text_interaction.borrow().is_some() {
+				let start = self.ivars().document.borrow().press_start();
+				let interacts = self.ivars().text_interaction.borrow().is_some();
+				if interacts && self.field_takes(start) {
 					self.tapped(kind);
 				}
 			},

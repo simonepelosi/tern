@@ -78,7 +78,7 @@ impl Grid {
 			ui.update_painted::<Effects, _>(fx, |fx| fx.0.clear());
 		}
 		self.mouse.pointer = None;
-		self.mouse.held = None;
+		self.mouse.held.clear();
 		self.scrolling.wheel = 0.0;
 		self.scrolling.motion.clear();
 		self.scrolling.glide = None;
@@ -451,9 +451,14 @@ impl Grid {
 			})
 			.collect::<Vec<_>>();
 		let colors = screen.extra_cursor_colors();
-		if frame.extra_cursors != extras || frame.extra_colors != colors {
+		let cursor_colors = drawn.cursor_colors();
+		if frame.extra_cursors != extras
+			|| frame.extra_colors != colors
+			|| frame.cursor_colors != cursor_colors
+		{
 			frame.extra_cursors = extras;
 			frame.extra_colors = colors;
+			frame.cursor_colors = cursor_colors;
 			changed = true;
 		}
 		self.drawn.blinking = frame
@@ -474,13 +479,23 @@ impl Grid {
 			Some((r, _, caret)) => cursor_shown.then_some((r, caret)),
 			None => cursor,
 		};
-		let (ch, cols, word) = at
-			.and_then(|(r, c)| {
-				let row = match composed {
-					Some((_, end, _)) if c < end => frame.composed?,
-					_ => usize::from(r),
-				};
-				let runs = |row: usize| frame.rows.get(row)?.runs.as_deref();
+		let runs = |row: usize| frame.rows.get(row)?.runs.as_deref();
+		// The cell under the cursor, by its row among the frame's.
+		let under = at.and_then(|(r, c)| {
+			let row = match composed {
+				Some((_, end, _)) if c < end => frame.composed?,
+				_ => usize::from(r),
+			};
+			Some((row, c))
+		});
+		let tones = look::cursor_tones(cursor_colors, || {
+			let (runs, c) = under
+				.and_then(|(row, c)| Some((runs(row)?, c)))
+				.unwrap_or_default();
+			look::cell_tones(runs, c, &frame.palette, frame.bold_bright)
+		});
+		let (ch, cols, word) = under
+			.and_then(|(row, c)| {
 				// A sized glyph can reach outside the cursor. Replay its actual
 				// ink clipped to this cell, not a second, normal-sized character.
 				if look::run_at(runs(row)?, c).is_some_and(paint::sized_ink) {
@@ -521,6 +536,16 @@ impl Grid {
 		};
 		let caret = Caret { at, ch, word, cols, shape, y: y.to_bits(), field, lock };
 		let moved = self.cursor.caret.as_ref() != Some(&caret);
+		if std::mem::replace(&mut self.cursor.tones, tones) != tones {
+			let mut fx = ui.style(self.cursor.fx);
+			match tones[0] {
+				Some(fill) => fx.var(look::CURSOR_VARS[0], &fill.css()),
+				None => fx.clear_var(look::CURSOR_VARS[0]),
+			};
+			if !moved {
+				self.place_cursor(ui);
+			}
+		}
 		if moved {
 			self.cursor.epoch = ui.now;
 			if let Some((_, c)) = caret.at {
@@ -895,7 +920,7 @@ impl Grid {
 			self.step_wheel(ui, term);
 			coast(ui, self, term);
 			if !self.typing.keyless {
-				let _ = term.focus(window && self.focused(ui));
+				self.tell_focus(term, window && self.focused(ui));
 			}
 		} else {
 			self.scrolling.motion.clear();

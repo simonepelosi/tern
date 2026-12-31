@@ -90,6 +90,8 @@ pub fn install(shared: &Rc<Shared>) {
 	shared.listen(document, "cut", cut);
 	shared.listen(document, "paste", paste);
 	shared.listen(document, "fullscreenchange", fullscreen_change);
+	#[cfg(feature = "webview")]
+	shared.listen(&shared.window, "blur", super::webview::focused);
 	shared.listen(&shared.window, "languagechange", |shared, _| {
 		shared.dispatch(Event::LanguagesChanged);
 	});

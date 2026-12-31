@@ -220,28 +220,12 @@ const fn is_space(c: char) -> bool {
 	)
 }
 
-/// Unicode punctuation in the CommonMark sense (categories `P` and `S`):
-/// ASCII punctuation and the punctuation and symbol blocks prose uses.
-const fn is_punct(c: char) -> bool {
-	if c.is_ascii() {
-		return c.is_ascii_punctuation();
-	}
+/// Chinese and Japanese punctuation (`，`, `。`, `（`, `「`), with its
+/// full-width, half-width and vertical forms.
+const fn is_cjk_punct(c: char) -> bool {
 	matches!(
 		c,
-		'\u{A1}'..='\u{A9}' |
-			'\u{AB}'..='\u{AC}' |
-			'\u{AE}'..='\u{B1}' |
-			'\u{B4}' | '\u{B6}'..='\u{B8}' |
-			'\u{BB}' | '\u{BF}' |
-			'\u{D7}' | '\u{F7}' |
-			'\u{2010}'..='\u{2027}' |
-			'\u{2030}'..='\u{205E}' |
-			'\u{20A0}'..='\u{20C0}' |
-			'\u{2190}'..='\u{23FF}' |
-			'\u{2500}'..='\u{27BF}' |
-			'\u{2900}'..='\u{2BFF}' |
-			'\u{2E00}'..='\u{2E7F}' |
-			'\u{3001}'..='\u{3003}' |
+		'\u{3001}'..='\u{3003}' |
 			'\u{3008}'..='\u{3011}' |
 			'\u{3014}'..='\u{301F}' |
 			'\u{FE10}'..='\u{FE19}' |
@@ -249,9 +233,34 @@ const fn is_punct(c: char) -> bool {
 			'\u{FF01}'..='\u{FF0F}' |
 			'\u{FF1A}'..='\u{FF20}' |
 			'\u{FF3B}'..='\u{FF40}' |
-			'\u{FF5B}'..='\u{FF65}' |
-			'\u{1F300}'..='\u{1FAFF}'
+			'\u{FF5B}'..='\u{FF65}'
 	)
+}
+
+/// Unicode punctuation in the CommonMark sense (categories `P` and `S`):
+/// ASCII punctuation and the punctuation and symbol blocks prose uses.
+const fn is_punct(c: char) -> bool {
+	if c.is_ascii() {
+		return c.is_ascii_punctuation();
+	}
+	is_cjk_punct(c)
+		|| matches!(
+			c,
+			'\u{A1}'..='\u{A9}' |
+				'\u{AB}'..='\u{AC}' |
+				'\u{AE}'..='\u{B1}' |
+				'\u{B4}' | '\u{B6}'..='\u{B8}' |
+				'\u{BB}' | '\u{BF}' |
+				'\u{D7}' | '\u{F7}' |
+				'\u{2010}'..='\u{2027}' |
+				'\u{2030}'..='\u{205E}' |
+				'\u{20A0}'..='\u{20C0}' |
+				'\u{2190}'..='\u{23FF}' |
+				'\u{2500}'..='\u{27BF}' |
+				'\u{2900}'..='\u{2BFF}' |
+				'\u{2E00}'..='\u{2E7F}' |
+				'\u{1F300}'..='\u{1FAFF}'
+		)
 }
 
 /// Inline formatting delimiter managed by [`InlineMarks`].
@@ -1412,7 +1421,9 @@ impl<'s, 'a> Scanner<'s, 'a> {
 	/// Inside link text it ends before `]`, so the enclosing link still closes.
 	///
 	/// Unlike GFM, it also ends before an unbalanced `)` that non-ASCII text
-	/// follows: Korean attaches particles to it (`PR(https://x/1)은`).
+	/// follows: Korean attaches particles to it (`PR(https://x/1)은`). And
+	/// before Chinese and Japanese punctuation, which no space follows
+	/// (`https://x/1，然后`).
 	fn bare_url(&mut self, pos: usize) -> Option<usize> {
 		let b = &self.s.as_bytes()[pos..];
 		let www = starts_with_ci(b, "www.");
@@ -1442,7 +1453,7 @@ impl<'s, 'a> Scanner<'s, 'a> {
 				if c.is_whitespace()
 					|| c == '<'
 					|| (in_brackets && c == ']')
-					|| (unbalanced && !c.is_ascii())
+					|| (!c.is_ascii() && (unbalanced || is_cjk_punct(c)))
 				{
 					return true;
 				}

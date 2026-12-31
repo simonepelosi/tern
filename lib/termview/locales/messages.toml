@@ -90,6 +90,7 @@ zh-Hant = "終端機輸入"
 
 [grid.copy_working_directory]
 en = "Copy working directory"
+vi = "Sao chép thư mục làm việc"
 
 [grid.copied]
 en = "Copied"

@@ -371,7 +371,7 @@ reopens_at_closed_place() {
 	rm -f "$x11_sock"
 	"$tern" --control "$x11_sock" --out "$out/x11" >"$out/tern-x11-reopen.log" 2>&1 &
 	reopened=$(timeout 10 xdotool search --sync --onlyvisible --all --pid "$!" --class '^so\.stencil\.tern$') || return 1
-	# The window shows before the daemon's welcome places it.
+	# A late welcome can still place the window after it shows.
 	wait_display geometry_is "$reopened" "$before"
 	after=$(geometry "$reopened") || return 1
 	printf 'closed at: %s\nreopened at: %s\n' "$before" "$after" >"$out/x11-reopen.txt"

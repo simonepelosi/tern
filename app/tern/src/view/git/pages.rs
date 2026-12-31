@@ -1827,7 +1827,7 @@ pub enum Anchor {
 	/// Under a peek card at the top of the screen.
 	Peek,
 	/// Above (or under, without room) the control at this rect, its trailing
-	/// edges aligned.
+	/// edges aligned as far as the menu stays on screen.
 	Above(gfx::Rect),
 	/// By a finger at this point.
 	Point(Vec2),
@@ -1970,7 +1970,7 @@ fn place_menu(app: &mut Tern, layer: NodeId, stack: NodeId, anchor: Anchor) {
 			app.ui.add_class(layer, "peeking");
 		},
 		Anchor::Above(r) => {
-			style(app, P::Right, (vw - (r.x + r.w)).max(edge));
+			style(app, P::Right, (vw - (r.x + r.w)).clamp(edge, (vw - width - edge).max(edge)));
 			if r.y > vh / 2.0 {
 				style(app, P::Bottom, vh - r.y + 8.0);
 			} else {

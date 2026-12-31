@@ -342,11 +342,65 @@ const fn value_byte(b: u8) -> bool {
 	b >= 0x21 && b <= 0x7e && b != b';'
 }
 
-/// Whether [`split_ref`] would take the start of `rest`, placed right after a
-/// message's parameters, as one more parameter: a `key=value` segment with
-/// a `;` after it.
-fn leads_with_parameter(rest: &[u8]) -> bool {
-	next_parameter(rest).is_some()
+/// Where the run of bytes matching `member` that starts at or before `at`
+/// ends, remembering the last run so nearby positions do not scan it again.
+struct RunEnds<'a, F> {
+	bytes:  &'a [u8],
+	member: F,
+	from:   usize,
+	end:    usize,
+}
+
+impl<'a, F: FnMut(u8) -> bool> RunEnds<'a, F> {
+	const fn new(bytes: &'a [u8], member: F) -> Self {
+		Self { bytes, member, from: usize::MAX, end: 0 }
+	}
+
+	fn end(&mut self, at: usize) -> usize {
+		if at >= self.from && at <= self.end {
+			return self.end;
+		}
+		let mut i = at;
+		while i != self.from && i < self.bytes.len() {
+			let byte = self.bytes[i];
+			if !(self.member)(byte) {
+				break;
+			}
+			i += 1;
+		}
+		if i != self.from {
+			self.end = i;
+		}
+		self.from = at;
+		self.end
+	}
+}
+
+/// The last key and value runs in a body, so a cut does not rescan runs that
+/// earlier cuts already looked at.
+struct Lookahead<'a, K, V> {
+	bytes: &'a [u8],
+	key:   RunEnds<'a, K>,
+	value: RunEnds<'a, V>,
+}
+
+impl<'a, K: FnMut(u8) -> bool, V: FnMut(u8) -> bool> Lookahead<'a, K, V> {
+	const fn new(bytes: &'a [u8], key: K, value: V) -> Self {
+		Self { bytes, key: RunEnds::new(bytes, key), value: RunEnds::new(bytes, value) }
+	}
+
+	fn leads_with_parameter(&mut self, at: usize) -> bool {
+		let eq = self.key.end(at);
+		if eq == at || self.bytes.get(eq) != Some(&b'=') {
+			return false;
+		}
+		let end = self.value.end(eq + 1);
+		self.bytes.get(end) == Some(&b';')
+	}
+
+	fn key_byte(&mut self, byte: u8) -> bool {
+		(self.key.member)(byte)
+	}
 }
 
 /// Splits a TSP message body into chunk bodies that a receiver's parser reads
@@ -362,29 +416,80 @@ fn leads_with_parameter(rest: &[u8]) -> bool {
 /// `limit`. A body of at most `limit` bytes is one chunk; an empty one has
 /// none.
 pub fn tsp_chunks(body: &[u8], limit: usize) -> impl Iterator<Item = &[u8]> {
-	let mut start = 0;
-	std::iter::from_fn(move || {
-		(start < body.len()).then(|| {
-			let end = chunk_end(body, start, limit);
-			let piece = &body[start..end];
-			start = end;
-			piece
-		})
-	})
+	tsp_chunks_with(body, limit, key_byte, value_byte)
+}
+
+fn tsp_chunks_with(
+	body: &[u8],
+	limit: usize,
+	key: impl FnMut(u8) -> bool,
+	value: impl FnMut(u8) -> bool,
+) -> impl Iterator<Item = &[u8]> {
+	Chunks::new(body, limit, key, value)
+}
+
+struct Chunks<'a, K, V> {
+	body:      &'a [u8],
+	limit:     usize,
+	start:     usize,
+	lookahead: Lookahead<'a, K, V>,
+}
+
+impl<'a, K: FnMut(u8) -> bool, V: FnMut(u8) -> bool> Chunks<'a, K, V> {
+	const fn new(body: &'a [u8], limit: usize, key: K, value: V) -> Self {
+		Self { body, limit, start: 0, lookahead: Lookahead::new(body, key, value) }
+	}
+}
+
+impl<'a, K: FnMut(u8) -> bool, V: FnMut(u8) -> bool> Iterator for Chunks<'a, K, V> {
+	type Item = &'a [u8];
+
+	fn next(&mut self) -> Option<Self::Item> {
+		if self.start >= self.body.len() {
+			return None;
+		}
+		let end = chunk_end(self.body, &mut self.lookahead, self.start, self.limit);
+		let piece = &self.body[self.start..end];
+		self.start = end;
+		Some(piece)
+	}
 }
 
 /// Where the chunk of `body` starting at `start` ends ([`tsp_chunks`]).
-fn chunk_end(body: &[u8], start: usize, limit: usize) -> usize {
+fn chunk_end<K: FnMut(u8) -> bool, V: FnMut(u8) -> bool>(
+	body: &[u8],
+	lookahead: &mut Lookahead<'_, K, V>,
+	start: usize,
+	limit: usize,
+) -> usize {
 	let target = start.saturating_add(limit.max(1));
 	if target >= body.len() {
 		return body.len();
 	}
-	let safe = |at: usize| body[at] & 0xc0 != 0x80 && !leads_with_parameter(&body[at..]);
-	(start + 1..=target)
-		.rev()
-		.find(|&at| safe(at))
-		.or_else(|| (target + 1..body.len()).find(|&at| safe(at)))
-		.unwrap_or(body.len())
+	// Every byte of a parameter's key leads with that parameter, and the byte
+	// on either side of the key does not, so one look decides a whole key.
+	let mut at = target;
+	if lookahead.leads_with_parameter(at) {
+		while at > start && lookahead.key_byte(body[at]) {
+			at -= 1;
+		}
+	}
+	while at > start && body[at] & 0xc0 == 0x80 {
+		at -= 1;
+	}
+	if at > start {
+		return at;
+	}
+	at = target + 1;
+	while at < body.len() && body[at] & 0xc0 == 0x80 {
+		at += 1;
+	}
+	if at < body.len() && lookahead.leads_with_parameter(at) {
+		while at < body.len() && lookahead.key_byte(body[at]) {
+			at += 1;
+		}
+	}
+	at
 }
 
 /// A chunk sequence being joined.
@@ -631,6 +736,49 @@ mod tests {
 			assert_eq!(&m.body, piece);
 		}
 		assert_eq!(pieces.concat(), body);
+	}
+
+	#[test]
+	fn tsp_chunks_cut_around_long_parameters() {
+		const LIMIT: usize = 1 << 12;
+		let mut body = vec![b'a'; LIMIT + 10];
+		body.push(b'=');
+		body.extend(std::iter::repeat_n(b'b', LIMIT));
+		body.push(b';');
+		let pieces: Vec<&[u8]> = tsp_chunks(&body, LIMIT).collect();
+		let lengths: Vec<usize> = pieces.iter().map(|piece| piece.len()).collect();
+		assert_eq!(lengths, [LIMIT + 10, LIMIT, 2]);
+		assert_eq!(pieces.concat(), body);
+
+		let mut prefixed = b"{\"\xc3\xa9".to_vec();
+		prefixed.extend_from_slice(&body);
+		let lengths: Vec<usize> = tsp_chunks(&prefixed, LIMIT).map(<[u8]>::len).collect();
+		assert_eq!(lengths, [2, LIMIT + 12, LIMIT, 2]);
+	}
+
+	#[test]
+	fn tsp_chunks_scan_long_runs_once_across_cuts() {
+		let cases =
+			[format!("{}=b;", "a".repeat(4000)), "a".repeat(4000), format!("{};", "a=".repeat(2000))];
+		for body in cases {
+			let body = body.into_bytes();
+			let reads = std::cell::Cell::new(0usize);
+			let mut pieces = tsp_chunks_with(
+				&body,
+				16,
+				|byte| {
+					reads.set(reads.get() + 1);
+					key_byte(byte)
+				},
+				|byte| {
+					reads.set(reads.get() + 1);
+					value_byte(byte)
+				},
+			);
+			let total: usize = pieces.by_ref().map(<[u8]>::len).sum();
+			assert_eq!(total, body.len());
+			assert!(reads.get() < body.len() * 10, "{} reads for {} bytes", reads.get(), body.len());
+		}
 	}
 
 	#[test]

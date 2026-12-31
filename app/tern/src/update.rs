@@ -657,7 +657,7 @@ fn matching_at(base: &str, target: &str, version: &str) -> Result<Offer, String>
 pub struct Install {
 	/// The folder holding the replaced entries.
 	dir:    PathBuf,
-	/// The executable, as launched (the path the installed build takes).
+	/// The executable, resolved (the path the installed build takes).
 	exe:    PathBuf,
 	/// macOS: the bundle's name in `dir` (`tern.app`).
 	bundle: Option<String>,
@@ -707,13 +707,22 @@ impl Install {
 	/// # Errors
 	/// The message to show.
 	pub fn locate(exe: &Path) -> Result<Self, String> {
-		let install = Self::of(exe)?;
+		// Tern's own command line (`~/.local/bin/tern`) and other launchers'
+		// links: resolve them so macOS finds the app bundle around the
+		// executable, not the folder the link is in.
+		let exe = dunce::canonicalize(exe).map_err(|e| {
+			stencil_i18n::tr!(
+				"core.update.tern_can_t_find_itself_e",
+				e = stencil_i18n::Arg::display(&e)
+			)
+		})?;
+		let install = Self::of(&exe)?;
 		install.probe()?;
 		Ok(install)
 	}
 
-	/// The executable, as launched: where the installed build runs from
-	/// after an install too.
+	/// The executable, resolved: where the installed build runs from after
+	/// an install too.
 	pub fn exe(&self) -> &Path {
 		&self.exe
 	}
@@ -2623,6 +2632,16 @@ pub fn relaunch(why: Relaunch, windows: &[String], place: &Place) -> Result<(), 
 		})?,
 	};
 	let mut command = Command::new(exe);
+	// An automatic CPU fallback ends with a renderer picked in Settings, which
+	// `STENCIL_GPU` would override.
+	#[cfg(target_os = "linux")]
+	if std::env::var_os(stencil_window::GPU_RETRY_ENV).is_some()
+		&& crate::settings::Settings::saved_gpu().renderer != crate::settings::Renderer::Auto
+	{
+		command
+			.env_remove("STENCIL_GPU")
+			.env_remove(stencil_window::GPU_RETRY_ENV);
+	}
 	if why == Relaunch::Update {
 		command.env(RESTARTED_ENV, "1");
 	}
@@ -3092,6 +3111,27 @@ pub fn locate() {
 #[cfg(test)]
 pub(crate) mod tests {
 	use super::*;
+
+	#[cfg(unix)]
+	#[test]
+	fn locate_follows_a_command_line_symlink_to_the_bundle() {
+		use std::os::unix::fs::symlink;
+
+		let tmp = tempfile::tempdir().expect("tmp");
+		let dir = tmp.path();
+		let exe = if cfg!(target_os = "macos") {
+			dir.join("Tern.app/Contents/MacOS/tern")
+		} else {
+			dir.join("bin/tern")
+		};
+		fs::create_dir_all(exe.parent().expect("folder")).expect("dirs");
+		fs::write(&exe, "exe").expect("exe");
+		let link = dir.join("local/bin/tern");
+		fs::create_dir_all(link.parent().expect("folder")).expect("link folder");
+		symlink(&exe, &link).expect("link");
+		let install = Install::locate(&link).expect("the installation the link runs");
+		assert_eq!(install.exe, exe.canonicalize().expect("canonical"));
+	}
 
 	fn release(id: &str, commit: &str) -> Release {
 		Release {

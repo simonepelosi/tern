@@ -49,8 +49,8 @@ use crate::{
 		Buffer, DecodedChunk, FrozenSurfaceHeader, Hello, Kind, LiveQuery, MAX_BLOB, MAX_SHEETS,
 		NamedMedia, Program, ProgramFeatures, ProgramSheet, RelayedBlob, Surface, SurfaceBlind,
 		SurfaceEnv, SurfaceFont, SurfaceId, SurfaceMode, SurfaceState, Surfaces, blob_cache,
-		decor_blobs,
 		doc::FrameNamed,
+		drawn_blobs,
 		wire::{self, APC_LIMIT, Joined, MessageRef},
 	},
 };
@@ -154,7 +154,7 @@ impl Screen {
 		std::mem::take(&mut self.tsp.relayed_blobs)
 	}
 
-	/// Takes the blob ids `image` nodes named since the last call that
+	/// Takes the blob ids nodes named since the last call that
 	/// neither the store nor [`crate::Config::blob_cache`] held, each once,
 	/// so a mirror asks its host for them ([`crate::Link::want_blobs`]).
 	pub fn take_missing_blobs(&mut self) -> Vec<String> {
@@ -733,13 +733,7 @@ impl Screen {
 		let blobs: Vec<String> = surface
 			.doc
 			.nodes()
-			.flat_map(|node| {
-				node
-					.prop("blob")
-					.and_then(Value::as_str)
-					.into_iter()
-					.chain(decor_blobs(node.prop("decor")))
-			})
+			.flat_map(|node| drawn_blobs(node.kind(), node.props()))
 			.map(str::to_owned)
 			.collect();
 		if let Some(slot) = self.tsp.surfaces.get_mut(key) {
@@ -1992,6 +1986,7 @@ impl Screen {
 	/// nothing is reported.
 	pub(super) fn surfaces_reset(&mut self) {
 		self.shell.lens = None;
+		self.shell.finished_lens = None;
 		#[cfg(native)]
 		{
 			self.tsp.generation = self.tsp.generation.wrapping_add(1);
@@ -2504,7 +2499,7 @@ impl Screen {
 }
 
 /// Whether `line` holds nothing: no text, anchor or prompt bar.
-fn holds_nothing(line: &Line) -> bool {
+pub(super) fn holds_nothing(line: &Line) -> bool {
 	line.surface.is_none() && has_no_text_or_bar(line)
 }
 
@@ -2674,20 +2669,14 @@ fn queue_ack(acks: &mut Vec<(SurfaceId, u64)>, s: &Surface, seq: u64) {
 /// Collects blobs and media node ids from a wire subtree (used when loading
 /// or splicing frozen/paged transcript chunks outside `apply_frame`).
 fn collect_wire_named(node: &Value, out: &mut FrameNamed) {
-	let kind = node.get("k").and_then(Value::as_str);
-	let props = node.get("p");
-	if kind == Some(Kind::Image.as_str())
-		&& let Some(blob) = props.and_then(|p| p.get("blob")).and_then(Value::as_str)
-	{
-		out.blobs.push(blob.to_owned());
-	}
-	if (kind == Some(Kind::Editor.as_str()) || kind == Some(Kind::Input.as_str()))
-		&& let Some(props) = props
+	let kind = node.get("k").and_then(Value::as_str).and_then(Kind::parse);
+	if let Some(kind) = kind
+		&& let Some(props) = node.get("p").and_then(Value::as_object)
 	{
 		out.blobs
-			.extend(decor_blobs(props.get("decor")).map(str::to_owned));
+			.extend(drawn_blobs(kind, props).map(str::to_owned));
 	}
-	if kind == Some(Kind::Media.as_str())
+	if kind == Some(Kind::Media)
 		&& let Some(id) = node.get("id").and_then(Value::as_str)
 	{
 		out.media.push(Arc::from(id));

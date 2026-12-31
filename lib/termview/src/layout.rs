@@ -70,6 +70,25 @@ impl Grid {
 		// starts the content, and no scrollback, shell row or older block
 		// shows around it.
 		let owner = screen.owning_anchor();
+		if self.chat_transition(screen) {
+			if !self.view.pos.follow && self.view.resume.is_none() {
+				self.view.resume = Some(Resume::FromEnd(self.tail() - self.view.scroll));
+			}
+			self.view.spot = None;
+			self.view.scrolled = None;
+		} else if let Some(Resume::Item { main, .. }) = self.view.resume
+			&& !ui.contains(main)
+		{
+			// The user switched documents before the new one was laid out.
+			self.view.resume = None;
+		}
+		self.view.asleep = owner.and_then(|(_, key)| {
+			screen
+				.surfaces()
+				.get(key)
+				.filter(|s| s.chat())
+				.map(stencil_term::Surface::is_hibernated)
+		});
 		self.surfaces.anchors = if screen.alt_screen() {
 			Vec::new()
 		} else {
@@ -220,9 +239,39 @@ impl Grid {
 				self.view.pos.follow = true;
 			}
 		}
+		let mut awaiting_item = false;
 		let s = if self.view.pos.follow {
 			self.view.clamped = false;
 			self.tail()
+		} else if let Some(resume) = self.view.resume {
+			let tail = self.tail();
+			let want = match resume {
+				Resume::FromEnd(gap) => tail - gap,
+				Resume::Item { main, index, mut offset, within } => {
+					if let Some(anchor) = within {
+						if let Some(el) = ui
+							.item_element(main, index)
+							.filter(|&el| ui.node(el).layout().has_box)
+						{
+							if let Ok(parts) = ui.query_all_in(el, anchor.selector)
+								&& let Some(&part) = parts.get(anchor.index)
+							{
+								offset = ui.offset_in(part, el)[1] + anchor.offset;
+							}
+						} else {
+							awaiting_item = true;
+						}
+					}
+					let origin = ui
+						.parent(main)
+						.map_or_default(|block| ui.offset_in(main, block)[1]);
+					f64::from(
+						origin + ui.node(main).layout().border.top + ui.item_top(main, index) + offset,
+					)
+				},
+			};
+			self.view.clamped = false;
+			want.clamp(0.0, tail)
 		} else {
 			let want = self.view.layout.y(top) + self.view.pos.px;
 			let max = self.view.layout.max_scroll(self.view.view_h);
@@ -235,10 +284,14 @@ impl Grid {
 			s
 		};
 		self.settle(term, s);
+		if self.view.pos.follow || !(self.view.stale || awaiting_item) {
+			self.view.resume = None;
+		}
 		if self.view.pos.follow {
 			self.view.spot = None;
 			self.let_go(ui, None);
 		} else if self.view.spot.is_none()
+			&& !awaiting_item
 			&& !self.view.clamped
 			&& !self.view.stale
 			&& ui.node(self.root).layout().has_box

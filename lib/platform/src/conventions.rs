@@ -240,6 +240,15 @@ pub fn notch_magnification(notches: f64) -> f64 {
 	1.5_f64.powf(notches) - 1.0
 }
 
+/// [`Event::Magnify`](crate::Event::Magnify) delta of a touchpad pinch's
+/// `notches` on Windows. Every step of a pinch is a whole notch there, some
+/// ten of them a pinch, so [`notch_magnification`] would run through all text
+/// sizes at once. Opposite travel undoes the zoom.
+#[cfg(any(windows, test))]
+pub fn pinch_magnification(notches: f64) -> f64 {
+	1.1_f64.powf(notches) - 1.0
+}
+
 /// How close in time and space the presses of one multi-click must be (iOS
 /// counts taps itself: `UITouch.tapCount`).
 #[cfg(not(target_os = "ios"))]

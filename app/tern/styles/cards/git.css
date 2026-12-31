@@ -15,6 +15,11 @@
 	/* ---------- head */
 	.wgc-git-head {
 		align-items: flex-start;
+		padding-bottom: 4px;
+		/* the title's line, so Copy centers on the branch */
+		.wgc-tools {
+			height: 1lh;
+		}
 	}
 	.wgc-git-br {
 		font-size: 13px;
@@ -37,7 +42,6 @@
 		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
-		font: 11px var(--sans);
 		color: var(--t3);
 		&::before {
 			content: '›';
@@ -60,7 +64,7 @@
 		align-items: center;
 		gap: 14px;
 		min-height: 22px;
-		padding: 0 12px 8px 36px;
+		padding: 0 12px 10px 36px;
 		color: var(--t3);
 	}
 	.wgc-git-state,

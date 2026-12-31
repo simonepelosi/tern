@@ -98,6 +98,11 @@ menu items, `tern db`, and every `cx:open` a plugin handler makes.
 - URLs the system hands Tern (a link of a scheme registered to Tern);
 - the `url` of a `tern.route.open` decision.
 
+If the system hands Tern a link and neither Tern nor a plugin handles it,
+Tern won't send a `tern:` URL back to the system. It shows “Tern can't open
+this link” instead. This also applies when a plugin redirects to a `tern:`
+URL. Links clicked inside Tern can still open the registered app.
+
 ## Decisions
 
 A decision is a table with one of `block`, `url`, `path` or `handled` set.

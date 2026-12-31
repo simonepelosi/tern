@@ -977,6 +977,10 @@ impl Host {
 
 	/// No-op: see [`Self::create_webview`].
 	#[cfg(feature = "webview")]
+	pub const fn set_webview_popups(&mut self, _id: WebViewId, _on: bool) {}
+
+	/// No-op: see [`Self::create_webview`].
+	#[cfg(feature = "webview")]
 	pub const fn webview_navigate(&mut self, _id: WebViewId, _url: &str) {}
 
 	/// No-op: see [`Self::create_webview`].

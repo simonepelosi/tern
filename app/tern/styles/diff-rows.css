@@ -92,12 +92,19 @@
 		.kd-r.add .mk,
 		.kd-h.add .mk {
 			background: var(--ok-tint-strong);
-			border-radius: 3px;
 		}
 		.kd-r.del .mk,
 		.kd-h.del .mk {
 			background: var(--bad-tint-strong);
-			border-radius: 3px;
+		}
+		/* a mark is a span per token: one box, round at its ends */
+		.mk-first {
+			border-top-left-radius: 3px;
+			border-bottom-left-radius: 3px;
+		}
+		.mk-last {
+			border-top-right-radius: 3px;
+			border-bottom-right-radius: 3px;
 		}
 	}
 

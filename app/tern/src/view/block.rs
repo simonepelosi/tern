@@ -111,7 +111,7 @@ pub(super) struct Factory {
 	/// Runs once the frame is laid out, while the pane is drawn.
 	pub fit:     Option<fn(&mut Tern, u64)>,
 	pub head:    Option<&'static Head>,
-	pub phone:   Option<(fn(&Tern, u64) -> Vec<super::phone_nav::Crumb>, fn(&mut Tern, u64, usize))>,
+	pub phone:   Option<super::phone_nav::Levels>,
 }
 
 impl Factory {

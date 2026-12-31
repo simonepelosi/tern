@@ -214,7 +214,7 @@ mod tests {
 		);
 		assert_eq!(
 			tool(&nodes, "toolu_AR").props()["target"],
-			"Arguments={1 keys}, workspace=\"docs\""
+			"Arguments={1 key}, workspace=\"docs\""
 		);
 	}
 }

@@ -551,8 +551,11 @@ fn window_requests(app: &mut Tern) {
 	}
 	let auto_updates = app.session.out.take_auto_updates();
 	#[cfg(desktop)]
-	for host in auto_updates {
-		super::hosts::update::auto(app, host);
+	{
+		super::hosts::update::reconcile(app);
+		for host in auto_updates {
+			super::hosts::update::auto(app, host);
+		}
 	}
 	#[cfg(not(desktop))]
 	let _ = auto_updates;

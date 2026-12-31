@@ -562,6 +562,13 @@ impl Predict {
 		self.queue.back().map(|pending| &pending.next)
 	}
 
+	/// The first pending edit while the program still shows its original
+	/// text and caret. Later typing may already be queued behind it.
+	pub(super) fn first_over(&self, text: &str, cursor: usize, now: f64) -> Option<&Echo> {
+		let first = &self.queue.front()?.next;
+		(self.base.is(text, cursor) && !first.is(text, cursor) && !self.expired(now)).then_some(first)
+	}
+
 	pub(super) fn has_splices(&self) -> bool {
 		self.queue.iter().any(|pending| pending.splice.is_some())
 	}

@@ -735,7 +735,7 @@ place (Tern still appends the flag and the session, quoted for `shell`), or
 | `agent` | `omp`, or `acp` for a `tern acp` chat |
 | `session` | omp's session file, or the chat's `<agent>:<session>` |
 | `how` | `restore` (`--restore`, an omp that understands it), `resume` (`--resume`) or `fork` (`--fork`) |
-| `command` | What runs before the flag: `omp` where it was typed in a shell, an agent pane's own command (an omp's without its first prompt), or `tern acp`; an earlier plugin's result |
+| `command` | What runs before the flag: `omp` where it was typed in a shell, an agent pane's own command (an omp's without its first prompt), or `tern acp` with any saved server flags; an earlier plugin's result |
 | `line` | The command line the pane's shell was running, when known |
 
 An agent pane keeps the command a restart ran it with, your result

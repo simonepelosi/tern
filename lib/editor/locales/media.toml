@@ -6297,3 +6297,167 @@ ur = "صفحات"
 vi = "Trang"
 zh-Hans = "页数"
 zh-Hant = "頁數"
+
+[pdf.document]
+en = "PDF document"
+vi = "Tài liệu PDF"
+
+[pdf.document_outline]
+en = "Document outline"
+vi = "Mục lục tài liệu"
+
+[pdf.outline]
+en = "Outline"
+vi = "Mục lục"
+
+[pdf.cycle_zoom]
+en = "Cycle Fit Width / Fit Page / 100%"
+vi = "Chuyển giữa Vừa chiều rộng / Vừa trang / 100%"
+
+[pdf.page]
+en = "Page"
+vi = "Trang"
+
+[pdf.no_results]
+en = "No results"
+vi = "Không có kết quả"
+
+[pdf.unlock_encrypted]
+en = "Unlock encrypted PDF"
+vi = "Mở khóa PDF đã mã hóa"
+
+[pdf.password_protected]
+en = "This PDF is password protected"
+vi = "PDF này được bảo vệ bằng mật khẩu"
+
+[pdf.password_instruction]
+en = "Enter the password to view this document."
+vi = "Nhập mật khẩu để xem tài liệu này."
+
+[pdf.password_placeholder]
+en = "Password"
+vi = "Mật khẩu"
+
+[pdf.password_label]
+en = "PDF password"
+vi = "Mật khẩu PDF"
+
+[pdf.unlock]
+en = "Unlock"
+vi = "Mở khóa"
+
+[pdf.incorrect_password]
+en = "Incorrect password. Please try again."
+vi = "Mật khẩu không đúng. Vui lòng thử lại."
+
+[pdf.unable_to_open]
+en = "Unable to open PDF"
+vi = "Không mở được PDF"
+
+[pdf.open_cancelled]
+en = "PDF open was cancelled."
+vi = "Đã hủy mở PDF."
+
+[av.audio_player]
+en = "Audio player"
+vi = "Trình phát âm thanh"
+
+[av.audio]
+en = "Audio"
+vi = "Âm thanh"
+
+[av.video_player]
+en = "Video player"
+vi = "Trình phát video"
+
+[av.seek_timeline]
+en = "Seek timeline"
+vi = "Thanh tiến trình"
+
+[av.play]
+en = "Play"
+vi = "Phát"
+
+[av.pause]
+en = "Pause"
+vi = "Tạm dừng"
+
+[av.back_10s]
+en = "Back 10s"
+vi = "Lùi 10 giây"
+
+[av.back_10_seconds]
+en = "Back 10 seconds"
+vi = "Lùi 10 giây"
+
+[av.forward_10s]
+en = "Forward 10s"
+vi = "Tiến 10 giây"
+
+[av.forward_10_seconds]
+en = "Forward 10 seconds"
+vi = "Tiến 10 giây"
+
+[av.mute]
+en = "Mute"
+vi = "Tắt tiếng"
+
+[av.unmute]
+en = "Unmute"
+vi = "Bật tiếng"
+
+[av.toggle_mute]
+en = "Toggle mute"
+vi = "Bật/tắt tiếng"
+
+[av.volume]
+en = "Volume"
+vi = "Âm lượng"
+
+[av.playback_speed]
+en = "Playback speed"
+vi = "Tốc độ phát"
+
+[av.toggle_loop]
+en = "Toggle loop"
+vi = "Bật/tắt lặp"
+
+[av.cannot_play_audio]
+en = "Cannot play audio"
+vi = "Không phát được âm thanh"
+
+[av.cannot_play_video]
+en = "Cannot play video"
+vi = "Không phát được video"
+
+[av.previous_frame_hint]
+en = "Previous frame (,)"
+vi = "Khung trước (,)"
+
+[av.previous_frame]
+en = "Previous frame"
+vi = "Khung trước"
+
+[av.next_frame_hint]
+en = "Next frame (.)"
+vi = "Khung sau (.)"
+
+[av.next_frame]
+en = "Next frame"
+vi = "Khung sau"
+
+[av.full_screen_hint]
+en = "Full screen (f)"
+vi = "Toàn màn hình (f)"
+
+[av.full_screen]
+en = "Full screen"
+vi = "Toàn màn hình"
+
+[av.exit_full_screen_hint]
+en = "Exit full screen (f)"
+vi = "Thoát toàn màn hình (f)"
+
+[av.exit_full_screen]
+en = "Exit full screen"
+vi = "Thoát toàn màn hình"

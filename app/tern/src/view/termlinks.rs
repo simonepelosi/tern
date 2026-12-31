@@ -61,10 +61,12 @@ use stencil_platform::{Event, Host};
 use stencil_term::{Screen, SurfaceMode, SurfaceState};
 use stencil_termview::{
 	Grid,
-	pathlink::{Found, at, breaks, expanded},
+	mini::{OutputPath, OutputPaths},
+	pathlink::{Found, MAX_ROWS, Row, at, breaks, expanded, explicit},
 };
 use stencil_ui::{
-	Document, EventKind, Modifiers, NodeId, PointerButton, Tag, css::Property as P, gfx::Rect, ui,
+	Document, EventKind, Modifiers, NodeId, PointerButton, ScrollPhase, SwipeKind, Tag,
+	css::Property as P, gfx::Rect, ui,
 };
 use stencil_window::{Extension, Lent};
 
@@ -98,6 +100,39 @@ pub(in crate::view) fn install(app: &mut Tern) {
 			});
 		});
 	}
+	// Only the document tells a swipe from a palm beside two scrolling fingers
+	// or swipes turned off, so [`Interrupts`] leaves it to this. A swipe holds
+	// the click until its end tells which it was. `Began` holds nothing: one
+	// nobody claims has no end, and a claimed one reports `Changed` with it.
+	// A discrete swipe is only an `Ended`, claimed or not: whoever acts on it
+	// claims it, except the tab peek, which interrupts by itself.
+	app.ui.on_capture(body, EventKind::Swipe, |doc, ev| {
+		if ev.swipe_kind != SwipeKind::Fingers {
+			return;
+		}
+		match ev.phase {
+			ScrollPhase::Changed => super::defer_tracked(doc, |app| {
+				if let Some(open) = &mut app.links.armed {
+					open.swiping = true;
+				}
+			}),
+			ScrollPhase::Ended => super::defer_tracked(doc, |app| {
+				if app.ui.input().swipe_claimed() {
+					interrupt(app);
+				}
+			}),
+			// After what the swipe moved settled: the tab peek may stay open.
+			ScrollPhase::Canceled => super::defer_tracked(doc, |app| {
+				super::defer_tracked(&mut app.ui, |app| {
+					if let Some(open) = &mut app.links.armed {
+						open.swiping = false;
+						answered(app);
+					}
+				});
+			}),
+			ScrollPhase::Began | ScrollPhase::None => {},
+		}
+	});
 }
 
 /// How long a click on a path whose existence is still being checked waits
@@ -106,9 +141,6 @@ const ARM_MS: f64 = 800.0;
 /// The underline's distance above the cell's bottom edge, in cell heights
 /// (just under the baseline at any font size).
 const UNDERLINE_LIFT: f32 = 0.18;
-/// The most visible rows one autowrapped line is read across: a path
-/// longer than this many rows links only in part.
-const MAX_ROWS: u16 = 8;
 /// The most links one pane's visible rows are marked with on the phone
 /// (each path among them is asked about once).
 const MAX_MARKS: usize = 96;
@@ -152,6 +184,8 @@ struct PendingOpen {
 	/// press can make the click a double click (infinite until the release).
 	from:     f64,
 	until:    f64,
+	/// Three fingers are swiping: it opens only if that is `Canceled` in time.
+	swiping:  bool,
 	pane:     u64,
 	path:     Destination,
 	fallback: Option<Destination>,
@@ -236,16 +270,6 @@ struct Over {
 	/// A click here needs no link modifier where [`LinkClick::Click`] says
 	/// so: a mouse with ⇧ up that isn't dragging.
 	plain: bool,
-}
-
-/// A visible line's text, across the rows it autowrapped over.
-#[derive(Default)]
-struct Row {
-	/// Its characters.
-	chars: Vec<char>,
-	/// The first cell of each character, then where the
-	/// last one ends.
-	cells: Vec<u32>,
 }
 
 /// The link under the pointer.
@@ -494,8 +518,14 @@ impl<D: 'static> Extension<D> for Interrupts {
 		// An input method may send only text, the Edit menu only a command.
 		let went_on = match &event {
 			Event::Key { key, down: true, .. } => key.modifier().is_none(),
-			Event::PointerDown { .. } | Event::Text(_) | Event::Command(_) => true,
+			Event::PointerDown { .. }
+			| Event::Text(_)
+			| Event::ReplaceText { .. }
+			| Event::Command(_) => true,
 			Event::Preedit { text, .. } => !text.is_empty(),
+			// These show or change something else without a press or key here. So
+			// does a clicked notification, which `Tern::system_event` hears.
+			Event::Menu(_) | Event::Drop { .. } => true,
 			_ => false,
 		};
 		if went_on && let Some(app) = doc.any().downcast_mut::<Tern>() {
@@ -527,6 +557,7 @@ fn answered(app: &mut Tern) {
 		&& !(open.plain && now >= open.from && app.session.focus_id() != Some(open.pane))
 	{
 		if now >= open.from
+			&& !open.swiping
 			&& let Some(kind) = open.resolve(&app.links.exists)
 		{
 			let Destination { file, line, col } = open.path;
@@ -582,7 +613,7 @@ fn press(app: &mut Tern, over: Over, button: PointerButton, mods: Modifiers, cli
 		let row = app.ui.state::<Row>(over.body)?;
 		let cwd = &app.session.pane(over.pane)?.dir.path;
 		let home = host_home(file.host, &mut app.links.home);
-		row.destination(i, !held, file.host, cwd, home, &mut app.links.written)
+		token_destination(row, i, !held, file.host, cwd, home, &mut app.links.written)
 	});
 	if let Some(token) = &fallback {
 		let file = &token.file;
@@ -595,6 +626,7 @@ fn press(app: &mut Tern, over: Over, button: PointerButton, mods: Modifiers, cli
 		plain: !held,
 		from,
 		until: from + ARM_MS,
+		swiping: false,
 		pane: over.pane,
 		path: Destination { file, line, col },
 		fallback,
@@ -606,7 +638,7 @@ fn press(app: &mut Tern, over: Over, button: PointerButton, mods: Modifiers, cli
 /// modifier opens it once the time for a double click's second press is over,
 /// unless the press dragged a selection.
 fn release(app: &mut Tern, body: NodeId, kept: bool) {
-	let Some(mut open) = app.links.armed.take_if(|open| open.from.is_infinite()) else {
+	let Some(open) = app.links.armed.take_if(|open| open.from.is_infinite()) else {
 		return;
 	};
 	let clicked = kept
@@ -620,12 +652,74 @@ fn release(app: &mut Tern, body: NodeId, kept: bool) {
 	}
 	// Counted from the release, not the press: a second press at the last
 	// moment still arrives first.
+	arm_after_click(app, body, open);
+}
+
+fn arm_after_click(app: &mut Tern, owner: NodeId, mut open: PendingOpen) {
 	let wait = stencil_platform::double_click_time().as_secs_f64() * 1000.0;
 	open.from = app.ui.now + wait;
 	open.until = open.from + ARM_MS;
 	app.links.armed = Some(open);
 	app.ui
-		.after_for(body, wait, |doc| super::defer_tracked(doc, answered));
+		.after_for(owner, wait, |doc| super::defer_tracked(doc, answered));
+}
+
+/// Resolves a Raw output hit on the command's host and waits for the file
+/// checks through the same gate as grid clicks.
+pub(super) fn open_output_path(
+	app: &mut Tern,
+	pane: u64,
+	cwd: Option<&Path>,
+	paths: OutputPaths,
+	mods: Modifiers,
+	owner: NodeId,
+) {
+	// Both clicks can reach the surface before its output queue is drained.
+	if !mods.primary && tern_surface::view::click_selected(&app.ui) {
+		return;
+	}
+	let Some(origin) = app.session.pane(pane).filter(|p| p.dir.host.is_none()) else {
+		return;
+	};
+	let host = hosts::host_of(pane);
+	let cwd = cwd.unwrap_or(&origin.dir.path);
+	let home = host_home(host, &mut app.links.home);
+	let resolve = |candidate: OutputPath| {
+		let mut path = PathBuf::new();
+		pathlink::resolve_in(&mut path, host, &candidate.written, cwd, home);
+		let (line, col) = candidate.position;
+		Destination { file: FileRef { host, path }, line, col }
+	};
+	let from = app.ui.now;
+	let open = PendingOpen {
+		plain: !mods.primary,
+		from,
+		until: from + ARM_MS,
+		swiping: false,
+		pane,
+		path: resolve(paths.first),
+		fallback: paths.fallback.map(resolve),
+		beside: mods.alt,
+	};
+	#[cfg(native)]
+	if !app.links.exists.started() {
+		app.links
+			.exists
+			.start(app.session.waker_for(Capability::Termlinks));
+	}
+	app.links.exists.forget_missing();
+	for destination in std::iter::once(&open.path).chain(open.fallback.as_ref()) {
+		let file = &destination.file;
+		app.links
+			.exists
+			.ask(host, &file.path, |_| app.files.stat(file));
+	}
+	if open.plain {
+		arm_after_click(app, owner, open);
+	} else {
+		app.links.armed = Some(open);
+		answered(app);
+	}
 }
 
 /// Opens `file`, linked in pane `pane`, as ⌘-click does: a file in a file
@@ -808,48 +902,21 @@ fn host_home(host: HostId, home: &mut Option<PathBuf>) -> &Path {
 	}
 }
 
-/// Whether `found` in `chars` reads as a path wherever it stands: it has a
-/// separator or a position. A bare word that happens to name a file does not.
-fn explicit(chars: &[char], found: &Found) -> bool {
-	let path = &chars[found.path.clone()];
-	(found.line.is_some() || path.iter().any(|&c| matches!(c, '/' | '\\')))
-		&& !path.iter().all(|&c| matches!(c, '/' | '\\' | '.' | '~'))
-}
-
-impl Row {
-	/// A single token at `i`. `expanded` skips quoted names whose token
-	/// already has the same spelling, but the quotes still make it explicit.
-	fn token(&self, i: usize, plain: bool) -> Option<Found> {
-		let found = at(&self.chars, i)?;
-		if plain && !explicit(&self.chars, &found) {
-			let open = found.span.start.checked_sub(1)?;
-			let quote = self.chars[open];
-			if !matches!(quote, '"' | '\'')
-				|| self.chars.get(found.span.end) != Some(&quote)
-				|| (open > 0 && !breaks(self.chars[open - 1]))
-			{
-				return None;
-			}
-		}
-		Some(found)
-	}
-
-	fn destination(
-		&self,
-		i: usize,
-		plain: bool,
-		host: HostId,
-		cwd: &Path,
-		home: &Path,
-		written: &mut String,
-	) -> Option<Destination> {
-		let token = self.token(i, plain)?;
-		let mut path = PathBuf::new();
-		written.clear();
-		written.extend(&self.chars[token.path]);
-		pathlink::resolve_in(&mut path, host, written, cwd, home);
-		Some(Destination { file: FileRef { host, path }, line: token.line, col: token.col })
-	}
+fn token_destination(
+	row: &Row,
+	i: usize,
+	plain: bool,
+	host: HostId,
+	cwd: &Path,
+	home: &Path,
+	written: &mut String,
+) -> Option<Destination> {
+	let token = row.token(i, plain)?;
+	let mut path = PathBuf::new();
+	written.clear();
+	written.extend(&row.chars[token.path]);
+	pathlink::resolve_in(&mut path, host, written, cwd, home);
+	Some(Destination { file: FileRef { host, path }, line: token.line, col: token.col })
 }
 
 impl Target {
@@ -949,67 +1016,6 @@ fn cell_at(ui: &mut Document, grid: &Grid, screen: &Screen, x: f32, y: f32) -> O
 	Some((row, col as u16))
 }
 
-impl Row {
-	/// Reads the visible rows of a wrapped line, one after another.
-	fn read(&mut self, screen: &Screen, first: u16, rows: u16) {
-		self.chars.clear();
-		self.cells.clear();
-		let mut next = 0u32;
-		for r in 0..rows {
-			// A row's unreported tail (the blank a wide character left when it
-			// wrapped) is not text: the next row's text follows on directly.
-			let base = u32::from(r) * u32::from(screen.cols());
-			next = next.max(base);
-			for run in screen.runs(first + r) {
-				let col = base + u32::from(run.col);
-				// Cells no run reports (a wide block's others) read as blanks.
-				while next < col {
-					self.chars.push(' ');
-					self.cells.push(next);
-					next += 1;
-				}
-				next = col + u32::from(run.cols);
-				if run.multicell.is_some() {
-					self.chars.push(' ');
-					self.cells.push(col);
-					continue;
-				}
-				// Wide characters take two columns: where the run is wider than
-				// its characters, non-ASCII ones are taken as the wide ones.
-				let count = run.text.chars().count();
-				let mut wide = usize::from(run.cols).saturating_sub(count);
-				let mut at = col;
-				for c in run.text.chars() {
-					self.chars.push(c);
-					self.cells.push(at);
-					at += if zero_width(c) {
-						0
-					} else if wide > 0 && !c.is_ascii() {
-						wide -= 1;
-						2
-					} else {
-						1
-					};
-				}
-			}
-		}
-		self.cells.push(next);
-	}
-
-	/// The character at the given cell of this line.
-	fn index(&self, cell: u32) -> Option<usize> {
-		let starts = &self.cells[..self.chars.len()];
-		let i = starts.partition_point(|&c| c <= cell).checked_sub(1)?;
-		(cell < self.cells[i + 1].max(starts[i] + 1)).then_some(i)
-	}
-}
-
-/// Whether `c` takes no column of its own (combining marks, joiners,
-/// variation selectors).
-const fn zero_width(c: char) -> bool {
-	matches!(c, '\u{0300}'..='\u{036F}' | '\u{200B}'..='\u{200F}' | '\u{20D0}'..='\u{20FF}' | '\u{FE00}'..='\u{FE0F}' | '\u{FE20}'..='\u{FE2F}')
-}
-
 /// Whether a check is under way for the link under the pointer, or for a
 /// path the phone would mark (scenarios wait for the answers).
 pub fn pending(app: &Tern) -> bool {
@@ -1019,7 +1025,7 @@ pub fn pending(app: &Tern) -> bool {
 		|| links
 			.armed
 			.as_ref()
-			.is_some_and(|open| (open.from..=open.until).contains(&app.ui.now))
+			.is_some_and(|open| !open.swiping && (open.from..=open.until).contains(&app.ui.now))
 		|| app.stage.grid_handles().any(|(_, root, _)| {
 			marks_layer(&app.ui, root)
 				.and_then(|layer| app.ui.state::<PaneMarks>(layer))
@@ -1170,7 +1176,7 @@ pub fn fit(app: &mut Tern) {
 		let Some(body) = body_of(ui, root) else {
 			continue;
 		};
-		let b = ui.rect(body).raw();
+		let b = ui.rect_now(body).raw();
 		let vp = ui.viewport;
 		let visible =
 			b.w > 0.0 && b.h > 0.0 && b.x < vp.w && b.y < vp.h && b.x + b.w > 0.0 && b.y + b.h > 0.0;
@@ -1613,6 +1619,7 @@ mod tests {
 			plain:    false,
 			from:     0.0,
 			until:    1.0,
+			swiping:  false,
 			pane:     1,
 			beside:   false,
 			path:     Destination {
@@ -1620,7 +1627,15 @@ mod tests {
 				line: wide.line,
 				col:  wide.col,
 			},
-			fallback: row.destination(target.token.unwrap(), false, host, cwd, cwd, &mut written),
+			fallback: token_destination(
+				&row,
+				target.token.unwrap(),
+				false,
+				host,
+				cwd,
+				cwd,
+				&mut written,
+			),
 		};
 		let token = cwd.join("src").join("main.rs");
 		let visible = |exists: &pathlink::Exists| {
@@ -1659,7 +1674,7 @@ mod tests {
 		exists.forget();
 		locate(&mut target, &exists);
 		click.path.file.path.clone_from(&target.path);
-		click.fallback = row.destination(i, false, host, cwd, cwd, &mut written);
+		click.fallback = token_destination(&row, i, false, host, cwd, cwd, &mut written);
 		exists.ask(host, &target.path, |_| 5);
 		exists.ask(host, &token, |_| 6);
 		assert!(exists.answer(5, Kind::Missing));

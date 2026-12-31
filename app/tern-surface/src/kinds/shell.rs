@@ -51,7 +51,7 @@
 //! span.sf-shell-effects, span.sf-shell-line > [span.sf-shell-t,
 //! span.sf-shell-annotations], span.sf-shell-m, span.sf-shell-tools-gap?]`.
 
-use std::{cell::RefCell, fmt::Write as _, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 use serde_json::{Value, json};
 use stencil_hash::HashMap;
@@ -2133,16 +2133,16 @@ fn draw_notes(
 		}
 		let mut detail = format!("{name} = {recorded}");
 		if let Some(scope) = annotation["scope"].as_str() {
-			let _ = write!(detail, "\nScope: {scope}");
+			detail.push_str(&tr!("shell.annotation_scope", scope = scope));
 		}
 		if let Some(scope) = annotation["scopeId"].as_str() {
-			let _ = write!(detail, "\nScope identity: {scope}");
+			detail.push_str(&tr!("shell.annotation_scope_identity", scope = scope));
 		}
 		if let Some(length) = annotation["fullLength"].as_u64() {
-			let _ = write!(detail, "\nOriginal length: {length}; recorded value may be truncated");
+			detail.push_str(&tr!("shell.annotation_original_length", length = length));
 		}
 		if let Some(seq) = annotation["setterSeq"].as_u64() {
-			let _ = write!(detail, "\nSetter event: {seq}");
+			detail.push_str(&tr!("shell.annotation_setter_event", seq = seq));
 		}
 		let reference = Reference::within(annotation, &row_reference);
 		tip_or_link(cx, note, false, reference, local, detail, steps);

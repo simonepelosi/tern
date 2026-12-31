@@ -776,6 +776,9 @@ fn sync_key_state(app: &mut Tern) {
 /// Computes and stores rows for `query` before [`PaletteHandle::relist`] /
 /// [`PaletteHandle::open`] / [`PaletteHandle::set_query`].
 fn prepare_source(app: &mut Tern, query: &str) {
+	if app.palette.scope == Scope::Hosts {
+		super::hosts::sync_saved(app);
+	}
 	let hits = ranked(app, query.trim());
 	// Running with nothing to list says why, rather than that a query missed.
 	if app.palette.scope == Scope::Running {

@@ -309,6 +309,47 @@ fn check_path_attributes_agree_with_check_attr() -> TestResult {
 	Ok(())
 }
 
+#[test]
+fn check_path_overrides_through_nested_macros() -> TestResult {
+	let dir = tempfile::tempdir()?;
+	let root = dir.path();
+	init(root)?;
+	// Each macro names itself 20 times.
+	let looping = |name: &str| format!("[attr]{name}{}\n", format!(" {name}").repeat(20));
+	let text = format!(
+		"{}{}* text\n* loop\n* outer\n*.txt text\n",
+		looping("loop"),
+		looping("outer").replacen("[attr]outer", "[attr]outer -text", 1),
+	);
+	write(root, &[
+		(".gitattributes", text.as_bytes()),
+		("sub/.gitattributes", b"* outer\n*.txt text\n"),
+		("notes.txt", b"x"),
+		("notes.md", b"x"),
+		("sub/notes.txt", b"x"),
+	])?;
+	let repo = GitRepo::require(root)?;
+	let file = root.join(".gitattributes");
+	// `loop` assigns no `text`, so line 4 is never the one overridden.
+	for (path, line, overrides) in [("notes.txt", 6, 5), ("notes.md", 5, 3), ("sub/notes.txt", 2, 1)]
+	{
+		let verdict = repo.check_path(&file, Flavor::Attributes, path)?;
+		let ours: Vec<(String, State)> = verdict
+			.attrs
+			.iter()
+			.map(|assigned| (assigned.name.clone(), assigned.state.clone()))
+			.collect();
+		assert_eq!(ours, check_attr(root, path), "{path}");
+		let text = verdict
+			.attrs
+			.iter()
+			.find(|a| a.name == "text")
+			.expect("text");
+		assert_eq!((text.line, text.overrides), (line, Some(overrides)), "{path}");
+	}
+	Ok(())
+}
+
 /// A small repository for the census: (repo dir, `.gitignore` path).
 fn census_fixture() -> std::result::Result<tempfile::TempDir, Box<dyn std::error::Error>> {
 	let dir = tempfile::tempdir()?;
@@ -476,6 +517,59 @@ fn attributes_census_finds_large_files_outside_lfs() -> TestResult {
 		Duration::from_secs(30),
 	)?;
 	assert!(!facts.lfs);
+	Ok(())
+}
+
+#[test]
+fn attributes_census_expands_macros_as_check_attr() -> TestResult {
+	let dir = tempfile::tempdir()?;
+	let root = dir.path();
+	init(root)?;
+	// Expanding every mention would take 20^8 steps: `loop` names itself, each
+	// `level` the next one.
+	let mut text = format!("[attr]loop{}\n", " loop".repeat(20));
+	text.extend((0..10).map(|level| {
+		let next = format!(" level{}", level + 1).repeat(20);
+		format!("[attr]level{level}{next}\n")
+	}));
+	text += "\
+[attr]level10 filter=lfs
+[attr]lfs -filter
+[attr]lfs filter=lfs
+[attr]plain -filter
+[attr]ping filter=lfs pong
+[attr]pong -filter ping
+*.loop filter=lfs loop
+*.levels level0
+*.plain lfs plain
+*.lfs plain lfs
+*.again lfs plain lfs
+*.cycle ping
+*.off lfs -lfs
+*.direct lfs filter=other
+";
+	write(root, &[(".gitattributes", text.as_bytes())])?;
+	let names = ["loop", "levels", "plain", "lfs", "again", "cycle", "off", "direct"];
+	for name in names {
+		fs::File::create(root.join(format!("big.{name}")))?.set_len(6 * 1024 * 1024)?;
+	}
+	let facts = GitRepo::require(root)?.census(
+		&root.join(".gitattributes"),
+		&text,
+		Flavor::Attributes,
+		1,
+		&AtomicBool::new(false),
+		Duration::from_secs(30),
+	)?;
+	let lfs = ("filter".to_owned(), State::Value("lfs".to_owned()));
+	for name in names {
+		let covered = !facts
+			.large
+			.iter()
+			.any(|large| large.pattern == format!("*.{name}"));
+		let expected = check_attr(root, &format!("big.{name}")).contains(&lfs);
+		assert_eq!(covered, expected, "{name}");
+	}
 	Ok(())
 }
 

@@ -490,7 +490,7 @@ async fn control_and_pane_backlogs_share_one_remote_attachment_limit() {
 async fn a_stopped_reply_lane_releases_its_backlog_for_other_streams() {
 	let mut writers = Writers::new(Budget::new(512), Codec::None, Arc::default());
 	let stopped = async { Err(io::ErrorKind::BrokenPipe.into()) };
-	let lane = writers.spawn(stopped, PANE_PRIORITY, None);
+	let lane = writers.spawn(stopped, PANE_PRIORITY, Some(Route::Pane(7)), None);
 	let frame = Bytes::from(vec![0; 400]);
 	lane.frames.send(frame.clone()).expect("queued before stop");
 	writers
@@ -498,7 +498,8 @@ async fn a_stopped_reply_lane_releases_its_backlog_for_other_streams() {
 		.join_next()
 		.await
 		.expect("writer")
-		.expect("stopped");
+		.expect("writer task")
+		.expect_err("the failed pane writer reports its error");
 
 	let (opening, canceled) = tokio::sync::oneshot::channel::<()>();
 	let other = writers.spawn(
@@ -507,6 +508,7 @@ async fn a_stopped_reply_lane_releases_its_backlog_for_other_streams() {
 			std::future::pending().await
 		},
 		FRONT_PRIORITY,
+		None,
 		None,
 	);
 	other
@@ -522,6 +524,100 @@ async fn a_stopped_reply_lane_releases_its_backlog_for_other_streams() {
 			.expect("the attachment does not leave stream opens behind")
 			.is_err()
 	);
+}
+
+#[tokio::test]
+async fn stopping_a_reply_stream_ends_the_attachment_only_for_ordered_replies() {
+	use stencil_screen::proto::Event;
+
+	let output =
+		|pane| Reply::Output { pane, seq: 1, bytes: Bytes::from_static(b"output"), credit: 0 };
+	let cases = [
+		(output(7), true),
+		(
+			Reply::History {
+				pane:       7,
+				cols:       80,
+				bytes:      Bytes::from_static(b"history"),
+				top:        0,
+				more:       false,
+				generation: 1,
+				request:    1,
+			},
+			true,
+		),
+		(Reply::Screen { id: 7, event: Event::Cursor(None) }, false),
+		(Reply::Screen { id: 7, event: Event::Audio { seq: 1, data: vec![1] } }, false),
+	];
+	for (reply, must_end) in cases {
+		let route = reply.route();
+		tokio::time::timeout(Duration::from_secs(3), async {
+			let (conn, peer) = super::super::loopback_link().await;
+			let (mut requests, _control) = peer.open_bi().await.expect("control");
+			requests.write_all(b"!").await.expect("opens control");
+			let (control, _requests) = conn.accept_bi().await.expect("server control");
+			let (from_daemon, mut daemon_tx) = tokio::io::duplex(8192);
+			let proxy = tokio::spawn(async move {
+				let mut lanes = Lanes::default();
+				lanes.greeted(wire::LATE_SNAPSHOTS);
+				downstream(
+					&conn,
+					control,
+					from_daemon,
+					&Mutex::new(lanes),
+					Writers::new(Budget::default(), Codec::None, Arc::default()),
+				)
+				.await
+			});
+
+			let frame = reply.encode();
+			write_frame(&mut daemon_tx, &frame)
+				.await
+				.expect("reply frame");
+			let mut stream = peer.accept_uni().await.expect("reply stream");
+			assert_eq!(read_stream_header(&mut stream).await.expect("header"), 7);
+			assert_eq!(
+				read_frame(&mut stream, wire::MAX_FRAME)
+					.await
+					.expect("reply"),
+				frame
+			);
+			stream.stop(9u32.into()).expect("stop reply stream");
+
+			if must_end {
+				let error = proxy
+					.await
+					.expect("proxy task")
+					.expect_err("ordered stream failed");
+				assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+				// The daemon wasn't closed and had no further frame for this lane.
+				drop(daemon_tx);
+			} else {
+				write_frame(&mut daemon_tx, &frame)
+					.await
+					.expect("another media frame");
+				let sibling = output(8).encode();
+				write_frame(&mut daemon_tx, &sibling)
+					.await
+					.expect("sibling pane frame");
+				let mut pane = peer.accept_uni().await.expect("sibling stream");
+				assert_eq!(read_stream_header(&mut pane).await.expect("sibling header"), 8);
+				assert_eq!(
+					read_frame(&mut pane, wire::MAX_FRAME)
+						.await
+						.expect("sibling output"),
+					sibling
+				);
+				drop(daemon_tx);
+				proxy
+					.await
+					.expect("proxy task")
+					.expect("orderly EOF after stopping media");
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("attachment did not handle stopped {route:?} stream"));
+	}
 }
 
 #[test]
@@ -1127,6 +1223,14 @@ fn a_window_updates_a_users_service_over_its_link_from_the_build_index() {
 		std::thread::sleep(Duration::from_millis(20));
 	}
 	assert_eq!(server.updates.restart.exe.lock().as_deref(), Some(install.exe()));
+
+	// The old service is still running until its restart. Another client
+	// must hear the refusal rather than losing the final frame on close.
+	let second = client::update_service(&spec, &options, &Build::from(&offer), &mut |_, _| {
+		panic!("a second download started");
+	});
+	assert_eq!(second, Err(String::from("Another update of this host is under way.")));
+	assert_eq!(downloads.load(Ordering::SeqCst), 1);
 }
 
 /// The system service installs as root no build a client names: it takes

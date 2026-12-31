@@ -15,7 +15,7 @@
 //! one, else the system's, else WebKitGTK 4.1's, rendered
 //! offscreen; each loaded at run time) on subsurfaces of the
 //! window, the web an `<iframe>` over the canvas (cross-origin frames report
-//! no title, history or focus beyond the frame's own `focus`).
+//! no title, history or focus beyond the frame itself).
 //!
 //! A web view sits above everything the app draws, so the app keeps it out
 //! of sight while anything it draws covers the area; a page that shows in
@@ -279,10 +279,16 @@ pub enum WebViewEvent {
 		/// [`WebNav::Forward`] has somewhere to go.
 		forward: bool,
 	},
-	/// The web view gained (`true`) or lost keyboard focus.
+	/// The web view gained (`true`) or lost keyboard focus. A gain alone
+	/// does not imply a click: the app or the page may have requested it.
 	Focus(bool),
+	/// A press in the web view gave it keyboard focus, reported instead of
+	/// `Focus(true)` when the host can identify the press.
+	PointerFocus,
 	/// The page asked for a new window (a `target="_blank"` link,
-	/// `window.open`) at this address; nothing opens unless the app does.
+	/// `window.open`) at this address; nothing opens unless the app does, or
+	/// lets the page open its popups
+	/// ([`Host::set_webview_popups`](crate::Host::set_webview_popups)).
 	NewWindow(String),
 	/// The page asked for a security key or passkey (WebAuthn) and the
 	/// engine refused it: on macOS `WebKit` serves them only to apps holding
@@ -740,20 +746,31 @@ pub fn scrolled(last: &std::cell::Cell<f64>, y: f64) -> Option<WebViewEvent> {
 
 /// The script (run in an isolated content world) showing (`shown`) or
 /// hiding a page's root scrollbars without changing its layout: hidden,
-/// they keep their gutter but draw transparent (`scrollbar-color`, as an
-/// important inline declaration, which content security policies allow);
-/// shown, only a declaration of this script's is removed.
+/// they keep their gutter but draw transparent (`scrollbar-color`); shown,
+/// the page's own colors are back.
+///
+/// The rule sits in a constructed sheet, which content security policies
+/// allow, and never in the page's markup: React compares the attributes of
+/// `<html>` with its own as it hydrates. Its layer puts it above the page's
+/// unlayered `!important` rules. The document keeps the sheet in a property
+/// only the script's world sees.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub const fn scrollbars_script(shown: bool) -> &'static str {
 	if shown {
-		"(()=>{const \
-		 s=document.documentElement&&document.documentElement.style;if(s&&s.getPropertyPriority('\
-		 scrollbar-color')==='important'&&s.getPropertyValue('scrollbar-color')==='transparent \
-		 transparent')s.removeProperty('scrollbar-color')})()"
+		r"(() => {
+const sheet = document.stencilScrollbars;
+if (sheet) document.adoptedStyleSheets = [...document.adoptedStyleSheets].filter((s) => s !== sheet);
+})()"
 	} else {
-		"(()=>{const \
-		 s=document.documentElement&&document.documentElement.style;if(s)s.setProperty('\
-		 scrollbar-color','transparent transparent','important')})()"
+		r"(() => {
+let sheet = document.stencilScrollbars;
+if (!sheet) {
+	sheet = document.stencilScrollbars = new CSSStyleSheet();
+	sheet.replaceSync('@layer{:root{scrollbar-color:transparent transparent!important}}');
+}
+const sheets = [...document.adoptedStyleSheets];
+if (!sheets.includes(sheet)) document.adoptedStyleSheets = [...sheets, sheet];
+})()"
 	}
 }
 

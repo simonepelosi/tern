@@ -239,12 +239,20 @@ impl Screen {
 	}
 
 	/// An `APC npp;…` string: `inner` is what follows `npp;`. Ignored when
-	/// malformed and on the alternate screen.
+	/// malformed and, but for the next prompt's state (`s`), on the alternate
+	/// screen. The shell sends that state only once its command is over, so a
+	/// program that left the alternate screen on was killed (its ssh
+	/// connection dropped): the prompt goes to the main screen, as its text is
+	/// blank columns that show nothing without a bar.
 	pub(super) fn prompt_bar_apc(&mut self, inner: &[u8]) {
+		let message = Message::parse(inner);
 		if self.alt_screen() {
-			return;
+			if !matches!(message, Some(Message::State(_))) {
+				return;
+			}
+			self.leave_killed_program();
 		}
-		match Message::parse(inner) {
+		match message {
 			Some(Message::Prompt(bar)) => self.shell.bars.next = Some(bar),
 			Some(Message::State(state)) => {
 				self
@@ -856,9 +864,9 @@ fn looks_fresh(state: &ShellState) -> bool {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use super::{super::MouseTracking, *};
 	use crate::{
-		Config,
+		Config, CursorShape,
 		prompt_bar::{StyledText, design::Parts, model::Layout},
 	};
 
@@ -1095,6 +1103,35 @@ mod tests {
 		assert_eq!(shown(&s, 0), None);
 		s.feed(b"\x1b[?1049l");
 		assert_eq!(all(&s), [at(0, "~/a", Live)]);
+	}
+
+	#[test]
+	fn a_prompt_after_a_killed_full_screen_program_shows_on_the_main_screen() {
+		let shell = |status, dir| prompt(&format!("{}{}", state(status), next(dir)));
+		let mut s = screen(20, 6, &shell(0, "~/a"));
+		// The program hides the cursor, sets a scroll region, and asks for the
+		// mouse and unambiguous keys; prompt marks alone don't end it.
+		s.feed(
+			format!("ssh h\r\n{C}\x1b[?1049h\x1b[2;3r\x1b[?25l\x1b[?1003;1006h\x1b[>1u").as_bytes(),
+		);
+		s.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07remote");
+		assert!(s.alt_screen());
+		// Its connection drops: it resets nothing, and the shell prompts.
+		s.feed(b"\r\nBroken pipe\r\n\x1b]133;D;255\x07\x1b[5 q");
+		s.feed(shell(255, "~/b").as_bytes());
+		assert!(!s.alt_screen());
+		assert_eq!(all(&s), [at(0, "~/a", Past), at(1, "~/b", Live)]);
+		assert!(s.prompt_bar_up());
+		assert_eq!(s.cursor(), Some((1, 2)), "the cursor shows after the prompt");
+		assert_eq!(s.look.cursor_shape, CursorShape::Beam, "the shape the shell set stays");
+		assert_eq!(s.modes.mouse_tracking, MouseTracking::Off);
+		// Lines scroll the whole screen again.
+		s.feed(b"\r\n1\r\n2\r\n3\r\n4\r\n5");
+		assert_eq!(s.history_len(), 1);
+		assert_eq!(line_text(&s, 5), "5");
+		// The next full-screen program starts with plain keys.
+		s.feed(b"\x1b[?1049h");
+		assert_eq!(s.key_flags(), 0);
 	}
 
 	#[test]
