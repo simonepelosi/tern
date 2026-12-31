@@ -20,6 +20,7 @@ futures-core.workspace = true
 futures-sink.workspace = true
 getrandom.workspace = true
 http.workspace = true
+jiff.workspace = true
 ml-dsa.workspace = true
 noq.workspace = true
 parking_lot.workspace = true

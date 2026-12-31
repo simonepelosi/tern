@@ -2,7 +2,8 @@
 //! ([`crate::settings::Settings::share_sessions`]), which machine remote
 //! panes' browser blocks reach at `localhost`
 //! ([`crate::settings::Settings::remote_localhost`]), the ports forwarded
-//! for the default browser ([`forwarding`]), this Mac and the remote
+//! for the default browser ([`forwarding`]), the STUN servers asked for
+//! direct connections ([`direct`]), this Mac and the remote
 //! hosts whose sessions join the window (connection, who acts there, rename /
 //! trust / retry / disconnect, and Update for one running an older Tern:
 //! [`crate::view::hosts::update`]), saved hosts not connected now (rename /
@@ -19,9 +20,9 @@ use std::path::PathBuf;
 
 use stencil_kit::prefs::{self as kit, actions, section};
 #[cfg(cloud)]
-use stencil_kit::prefs::{Steps, stepper, text};
+use stencil_kit::prefs::{Steps, stepper};
 #[cfg(native)]
-use stencil_kit::prefs::{segmented, switch};
+use stencil_kit::prefs::{segmented, switch, text};
 use stencil_ui::{Document, NodeId, Tag, ui};
 use tern_icons::Icon;
 
@@ -115,6 +116,7 @@ pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) 
 		);
 		#[cfg(desktop)]
 		forwarding(doc, prefs, model);
+		direct(doc, prefs, model);
 		let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.hosts.notices"));
 		switch(
 			doc,
@@ -541,6 +543,42 @@ fn known_path(model: &TernPrefsModel) -> Option<PathBuf> {
 			.then(crate::daemon::remote::known_hosts_path)
 			.flatten()
 	})
+}
+
+/// Direct connections: whether the built-in STUN servers tell this device's
+/// public address, else which do (nobody when the list is empty).
+#[cfg(native)]
+fn direct(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
+	use stencil_i18n::tr;
+
+	let sec = section(doc, prefs, &tr!("prefs.hosts.direct_connections"));
+	switch(
+		doc,
+		prefs,
+		model,
+		sec,
+		&tr!("prefs.hosts.built_in_stun_servers"),
+		&tr!("prefs.hosts.built_in_stun_servers_hint"),
+		|s| s.stun_servers.is_none(),
+		|s, v| s.stun_servers = (!v).then(Vec::new),
+	);
+	if model.settings.stun_servers.is_some() {
+		text(
+			doc,
+			prefs,
+			model,
+			sec,
+			&tr!("prefs.hosts.your_stun_servers"),
+			&tr!("prefs.hosts.your_stun_servers_hint"),
+			"stun.example.com stun.example.net:3479",
+			|s| {
+				s.stun_servers
+					.as_ref()
+					.map_or_default(|servers| servers.join(" "))
+			},
+			|s, v| s.stun_servers = Some(v.split_whitespace().map(str::to_owned).collect()),
+		);
+	}
 }
 
 /// Send to cloud: who runs the machine (and, self-hosted, where and with

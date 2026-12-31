@@ -4585,6 +4585,7 @@ impl Session {
 		self.apply_prompt_config();
 		self.apply_omp_dir();
 		self.apply_background_profiling();
+		self.apply_stun_servers();
 		self.touch();
 	}
 
@@ -4599,6 +4600,16 @@ impl Session {
 				self.settings.background_profiling,
 				&self.settings.profile_digest_url,
 			);
+		}
+	}
+
+	/// Has connections to remote hosts ask the STUN servers
+	/// [`crate::settings::Settings::stun_servers`] names (a headless
+	/// session's settings never reach them).
+	fn apply_stun_servers(&self) {
+		#[cfg(native)]
+		if !self.ephemeral {
+			crate::daemon::remote::use_stun_servers(&self.settings);
 		}
 	}
 
@@ -4647,6 +4658,7 @@ impl Session {
 		self.apply_prompt_config();
 		self.apply_omp_dir();
 		self.apply_background_profiling();
+		self.apply_stun_servers();
 		self.tell_viewer_settings();
 		if self.ephemeral {
 			return;

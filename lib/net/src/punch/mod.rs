@@ -22,6 +22,6 @@ pub mod types;
 
 pub use connect::{Bound, Punched, Puncher, bind};
 pub use types::{
-	HostInfo, Method, MethodOutcome, Nat, Offer, ProbeReport, PunchConfig, PunchError,
-	RouterMapping, WireSignal,
+	HostInfo, InvalidStunServer, Method, MethodOutcome, Nat, Offer, ProbeReport, PunchConfig,
+	PunchError, RouterMapping, StunServer, WireSignal,
 };

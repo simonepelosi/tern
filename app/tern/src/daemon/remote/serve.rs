@@ -733,6 +733,11 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			proxy: args.relay.proxy.clone(),
 			user_agent: Some(user_agent()),
 		});
+		// A user's own service follows their settings; the system's has none.
+		let mut finds = args.punch;
+		if args.user && finds.stun_servers.is_none() {
+			finds.stun_servers = super::relay::stun_servers(&crate::settings::Settings::load());
+		}
 		// The link lives as long as the endpoint: until the service stops.
 		let punch::Bound { endpoint, link, direct, punch } = match gate::bind_dual_stack(
 			config,
@@ -740,7 +745,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			DEFAULT_PORT,
 			relaying,
 			Candidates::Interfaces,
-			args.punch,
+			finds,
 		) {
 			Ok(bound) => bound,
 			Err(error) => {

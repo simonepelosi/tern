@@ -278,7 +278,7 @@ async fn easy_and_hard_port_guess_connects_directly() {
 	let relay = LoopbackRelay::start().await.expect("a v3 relay");
 	for (a_nat, b_nat) in [(Nat::Hard, Nat::Easy), (Nat::Easy, Nat::Hard)] {
 		let guess = |nat, defaults| PunchConfig {
-			stun_servers: Some(vec![stun_addr]),
+			stun_servers: Some(vec![stun_addr.into()]),
 			allow_relay_fallback: false,
 			tier2_delay: Duration::from_millis(50),
 			port_guess_sockets: 8,
@@ -372,4 +372,199 @@ async fn probe_matrix_reports_every_method() {
 	);
 	let table = report.to_string();
 	assert!(table.contains("Method") && table.contains(&shim.addr().to_string()), "{table}");
+}
+
+/// When the relay wins while port guessing is still pending/running, the
+/// relayed connection is returned at once, carries traffic immediately, and
+/// then moves in place to the guessed direct path for both client roles
+/// (hard and easy) while keeping the relayed path as standby.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relayed_connection_moves_to_guessed_direct_path() {
+	let stun = UdpSocket::bind(LOOPBACK).await.expect("a STUN socket");
+	let stun_addr = stun.local_addr().expect("the STUN address");
+	let reflector = tokio::spawn(reflect(stun));
+	let relay = LoopbackRelay::start().await.expect("a v3 relay");
+	for (a_nat, b_nat) in [(Nat::Hard, Nat::Easy), (Nat::Easy, Nat::Hard)] {
+		let cfg = |nat, defaults| PunchConfig {
+			stun_servers: Some(vec![stun_addr.into()]),
+			allow_relay_fallback: true,
+			tier2_delay: Duration::from_millis(300),
+			tier3_delay: Duration::ZERO,
+			port_guess_sockets: 8,
+			force_nat: Some(nat),
+			..defaults
+		};
+		let b = node(
+			&relay,
+			key(),
+			LOOPBACK,
+			Candidates::Interfaces,
+			cfg(b_nat, PunchConfig::for_server()),
+		);
+		serve(&b);
+		let a = node(
+			&relay,
+			key(),
+			LOOPBACK,
+			Candidates::Interfaces,
+			cfg(a_nat, PunchConfig::for_client()),
+		);
+		linked(&[&a, &b]).await;
+		tokio::join!(discovered(&a), discovered(&b));
+
+		let conn = timeout(WAIT, a.connect(b.id(), BENCH))
+			.await
+			.expect("dial ends")
+			.unwrap_or_else(|err| panic!("{a_nat} dialing {b_nat}: {err}"));
+		assert_eq!(conn.path(), PathKind::Relayed, "{a_nat} dialing {b_nat} starts relayed");
+		assert_eq!(
+			a.punch().active_port_guesses(),
+			1,
+			"{a_nat} dialing {b_nat}: port guess continues in background"
+		);
+		let stable_id = conn.stable_id();
+
+		// First use on the relayed path works immediately without waiting
+		// for guessing.
+		support::echo(&conn).await;
+
+		let mut changes = conn.path_changes();
+		timeout(WAIT, async {
+			while changes.borrow_and_update().kind != PathKind::Direct {
+				changes.changed().await.expect("path changes open");
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{a_nat} dialing {b_nat}: moved to guessed direct path"));
+
+		assert_eq!(conn.stable_id(), stable_id, "same live connection moved in place");
+		assert!(conn.quic().path(noq::PathId::ZERO).is_some(), "relayed path stays open as standby");
+		timeout(WAIT, async {
+			while !b
+				.connections()
+				.iter()
+				.any(|info| info.peer.node == a.id() && info.path == PathKind::Direct)
+			{
+				sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{a_nat} dialing {b_nat}: host also moved to direct path"));
+
+		// Guess slots are released on both ends once the path is proved.
+		timeout(Duration::from_secs(2), async {
+			while a.punch().active_port_guesses() != 0 || b.punch().active_port_guesses() != 0 {
+				sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{a_nat} dialing {b_nat}: guess slots released"));
+
+		// Multi-datagram traffic flows both ways on the guessed direct path.
+		timeout(WAIT, async {
+			let (mut send, mut recv) = conn.open_bi().await.expect("an echo stream");
+			send.write_all(&[ECHO]).await.expect("echo tag");
+			let paste = [42; 4096];
+			send.write_all(&paste).await.expect("a paste");
+			let mut reply = [0; 4096];
+			recv.read_exact(&mut reply).await.expect("the paste echoed");
+			assert_eq!(reply, paste);
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{a_nat} dialing {b_nat}: guessed path carries data"));
+
+		conn.close(0, b"done");
+		drop(conn);
+		timeout(Duration::from_secs(2), async {
+			while a.punch().active_sidecars() != 0 {
+				sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("{a_nat} dialing {b_nat}: client sidecar released on close"));
+	}
+	reflector.abort();
+}
+
+/// When background port guessing never succeeds (host stops or drops probes),
+/// closing the connection cancels it at once, and otherwise it stops at its
+/// deadline leaving the relayed connection working with no slots or sidecars
+/// left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_background_port_guess_leaves_relayed_connection_running_and_cleans_up() {
+	let stun = UdpSocket::bind(LOOPBACK).await.expect("a STUN socket");
+	let stun_addr = stun.local_addr().expect("the STUN address");
+	let reflector = tokio::spawn(reflect(stun));
+	let relay = LoopbackRelay::start().await.expect("a v3 relay");
+
+	// Host advertises port guessing but takes no guess slot, simulating an
+	// old host whose attempt already ended or a blocked path.
+	let b = node(&relay, key(), LOOPBACK, Candidates::Interfaces, PunchConfig {
+		stun_servers: Some(vec![stun_addr.into()]),
+		max_concurrent_port_guess: 0,
+		port_guess_sockets: 8,
+		force_nat: Some(Nat::Easy),
+		..PunchConfig::for_server()
+	});
+	serve(&b);
+
+	let client_cfg = || PunchConfig {
+		stun_servers: Some(vec![stun_addr.into()]),
+		allow_relay_fallback: true,
+		max_concurrent_port_guess: 1,
+		tier2_delay: Duration::from_millis(50),
+		tier3_delay: Duration::ZERO,
+		port_guess_sockets: 8,
+		force_nat: Some(Nat::Hard),
+		..PunchConfig::for_client()
+	};
+
+	// Closing the connection cancels background guessing immediately.
+	let a_close = node(&relay, key(), LOOPBACK, Candidates::Interfaces, client_cfg());
+	linked(&[&a_close, &b]).await;
+	tokio::join!(discovered(&a_close), discovered(&b));
+	let conn = timeout(WAIT, a_close.connect(b.id(), BENCH))
+		.await
+		.expect("dial ends")
+		.expect("relayed");
+	assert_eq!(conn.path(), PathKind::Relayed);
+	// Let guessing pass tier2_delay and bind its sockets before closing.
+	sleep(Duration::from_millis(80)).await;
+	assert_eq!(a_close.punch().active_port_guesses(), 1);
+	conn.close(0, b"done");
+	drop(conn);
+	timeout(Duration::from_secs(1), async {
+		while a_close.punch().active_port_guesses() != 0 {
+			sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("closing connection stops background port guess immediately");
+	assert_eq!(a_close.punch().active_sidecars(), 0);
+
+	// Otherwise background guessing expires at its deadline, releasing its
+	// slot and sockets while the relayed connection keeps carrying traffic.
+	let a_expire = node(&relay, key(), LOOPBACK, Candidates::Interfaces, client_cfg());
+	linked(&[&a_expire, &b]).await;
+	discovered(&a_expire).await;
+	let conn = timeout(WAIT, a_expire.connect(b.id(), BENCH))
+		.await
+		.expect("dial ends")
+		.expect("relayed");
+	assert_eq!(conn.path(), PathKind::Relayed);
+	assert_eq!(a_expire.punch().active_port_guesses(), 1);
+
+	timeout(Duration::from_secs(13), async {
+		while a_expire.punch().active_port_guesses() != 0 {
+			sleep(Duration::from_millis(50)).await;
+		}
+	})
+	.await
+	.expect("background port guess ends at its deadline");
+	assert_eq!(a_expire.punch().active_sidecars(), 0);
+	assert_eq!(conn.path(), PathKind::Relayed);
+	support::echo(&conn).await;
+
+	conn.close(0, b"done");
+	reflector.abort();
 }

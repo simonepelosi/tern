@@ -17,28 +17,30 @@
 //!   every frame (see `anim`) and play on the document clock. SVG frames use
 //!   the same intrinsic sizing as rasters; their figure tokens (`var(--fg)` …)
 //!   draw in the palette the image holds (`--fig-*`, `content.css`), as figures
-//!   do; a transparent one drawn for the other appearance stands on the ground
-//!   it was drawn for ([`plate`]). `alt` names it. Children are drawn over the
-//!   picture in `div.sf-img-over` (the slot). A blob that is missing (not sent,
-//!   or evicted) or does not decode shows a calm placeholder card instead:
-//!   `div.sf-image.missing > div.sf-img-card > (image icon + alt)`. DOM when
-//!   shown: `div.sf-image > img.sf-img-frame + div.sf-img-over`. The upload is
-//!   shared by blob id within the view (a thumbnail's crop, [`thumb`], apart
-//!   from the whole picture); [`unmount`] returns it to a bounded idle cache so
-//!   scrolling an image away and back does not decode it again. Raster misses
-//!   decode on a bounded native worker pool, showing a loading card until a
-//!   weak-view callback installs the pixels. wasm defers decoding to the view's
-//!   next timer turn. A blob arriving after its image drew (a program may send
-//!   the frame first) shows on the next sync ([`arrived`]). `builtin` names an
-//!   image Tern ships ([`BUILTIN_IMAGES`]), drawn instead of any blob. A click
-//!   on a drawn blob image (`.sf-zoom`, a zoom-in cursor) zooms it (the `zoom`
-//!   action: [`crate::Output::Zoom`]) unless the node has a click action of its
-//!   own; an `annotate` one ([`crate::Output::Annotate`]) marks it
-//!   `.sf-annotate` and lays a pen over the picture (`div.sf-img-edit`, after
-//!   the slot) that shows on hover.
+//!   do; a transparent picture, SVG or still, drawn for the other appearance
+//!   stands on the ground it was drawn for ([`plate`]). `alt` names it.
+//!   Children are drawn over the picture in `div.sf-img-over` (the slot). A
+//!   blob that is missing (not sent, or evicted) or does not decode shows a
+//!   calm placeholder card instead: `div.sf-image.missing > div.sf-img-card >
+//!   (image icon + alt)`. DOM when shown: `div.sf-image > img.sf-img-frame +
+//!   div.sf-img-over`. The upload is shared by blob id within the view (a
+//!   thumbnail's crop, [`thumb`], apart from the whole picture); [`unmount`]
+//!   returns it to a bounded idle cache so scrolling an image away and back
+//!   does not decode it again. Raster misses decode on a bounded native worker
+//!   pool, showing a loading card until a weak-view callback installs the
+//!   pixels. wasm defers decoding to the view's next timer turn. A blob
+//!   arriving after its image drew (a program may send the frame first) shows
+//!   on the next sync ([`arrived`]). `builtin` names an image Tern ships
+//!   ([`BUILTIN_IMAGES`]), drawn instead of any blob. A click on a drawn blob
+//!   image (`.sf-zoom`, a zoom-in cursor) zooms it (the `zoom` action:
+//!   [`crate::Output::Zoom`]) unless the node has a click action of its own; an
+//!   `annotate` one ([`crate::Output::Annotate`]) marks it `.sf-annotate` and
+//!   lays a pen over the picture (`div.sf-img-edit`, after the slot) that shows
+//!   on hover.
 
 use std::{
 	cell::{Cell, RefCell},
+	convert::identity,
 	rc::{Rc, Weak},
 	sync::{
 		Arc,
@@ -55,7 +57,7 @@ use stencil_image::{Crop, Format, Limits};
 use stencil_markdown::Options;
 use stencil_markdown_view::MarkdownHandle;
 use stencil_math::Size;
-use stencil_media::{Look, Options as SvgOptions, Svg as MediaSvg, SvgFonts};
+use stencil_media::{Backdrop, Look, Options as SvgOptions, Svg as MediaSvg, SvgFonts};
 use stencil_term::{Blob, Kind, Node, Surfaces};
 use stencil_ui::{
 	AvailableSpace, Document, EventKind, InlineStyle, NodeId, PaintCx, Painted, Tag,
@@ -324,6 +326,8 @@ struct Decoded {
 	frames:  Vec<(Vec<u8>, u32)>,
 	/// How many times the animation plays: 0 forever.
 	plays:   u32,
+	/// What a transparent still reads on ([`plate`]).
+	ground:  Backdrop,
 }
 
 /// All views in a window share the cost of generating mipmaps and uploading
@@ -360,7 +364,7 @@ impl UploadBatch {
 enum Cut {
 	/// All of it, for an `image` node.
 	Whole,
-	/// The small middle part a thumbnail shows ([`thumb::crop`]).
+	/// The small part a thumbnail shows ([`thumb::still`]).
 	Thumb,
 }
 
@@ -533,7 +537,7 @@ impl ImageCache {
 			})?;
 			self.decoding -= 1;
 			image.data = match decoded {
-				Some(Decoded { width, height, natural, frames, plays }) => {
+				Some(Decoded { width, height, natural, frames, plays, ground }) => {
 					let mut bytes = 0;
 					let mut keys = Vec::with_capacity(frames.len());
 					let mut delays = Vec::with_capacity(frames.len());
@@ -547,7 +551,8 @@ impl ImageCache {
 							bytes: pixels,
 						}));
 					}
-					let frames = FrameSet { owner, keys: keys.into(), delays: delays.into(), plays };
+					let frames =
+						FrameSet { owner, keys: keys.into(), delays: delays.into(), plays, ground };
 					CachedData::Ready(Upload { frames: Rc::new(frames), pixels: natural, bytes })
 				},
 				None => CachedData::Missing(Missing::Undecodable),
@@ -683,12 +688,12 @@ fn decode(bytes: &[u8], cut: Cut, side: u32) -> Option<Decoded> {
 		return Some(animation);
 	}
 	let size = [info.width, info.height];
-	let crop = match cut {
-		Cut::Whole => Crop::fit(size, side),
-		Cut::Thumb => thumb::crop(size),
+	let bitmap = match cut {
+		Cut::Whole => format.shrink(bytes, Crop::fit(size, side))?,
+		Cut::Thumb => thumb::still(format, bytes, size)?,
 	};
-	let bitmap = format.shrink(bytes, crop)?;
 	let (width, height) = (bitmap.width, bitmap.height);
+	let ground = Backdrop::of(&bitmap, identity);
 	Some(Decoded {
 		width,
 		height,
@@ -698,6 +703,7 @@ fn decode(bytes: &[u8], cut: Cut, side: u32) -> Option<Decoded> {
 		},
 		frames: vec![(bytemuck::allocation::cast_vec(bitmap.pixels), 0)],
 		plays: 1,
+		ground,
 	})
 }
 
@@ -727,7 +733,8 @@ fn animation(format: Format, bytes: &[u8], side: u32) -> Option<Decoded> {
 	if frames.len() == 1 {
 		frames[0].1 = 0;
 	}
-	(!frames.is_empty()).then_some(Decoded { width, height, natural, frames, plays })
+	let ground = Backdrop::None;
+	(!frames.is_empty()).then_some(Decoded { width, height, natural, frames, plays, ground })
 }
 
 /// The natural CSS size of an image: `w`/`h` when given (one of them
@@ -1145,6 +1152,7 @@ fn painted(ui: &mut Document, frames: Rc<FrameSet>, pixels: (u32, u32), radius: 
 		let start = Rc::clone(&start);
 		ui.set_painter_timeline(frame, Some(Rc::new(move |now, elapsed| start.set(now - elapsed))));
 	}
+	plate::mark(ui, frame, frames.ground);
 	ui.set_painted(frame, Picture { frames, natural, radius, start });
 	frame
 }

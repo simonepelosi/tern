@@ -3,6 +3,7 @@
 //! and frozen timelines hold it), asking for a repaint only when the next
 //! frame is due and the image is in view.
 
+use stencil_media::Backdrop;
 use stencil_ui::{Document, ImageKey, NodeId};
 
 /// An upload's frames: one for a still.
@@ -15,6 +16,8 @@ pub(super) struct FrameSet {
 	pub delays: Box<[u32]>,
 	/// How many times the animation plays: 0 forever.
 	pub plays:  u32,
+	/// What a transparent still reads on.
+	pub ground: Backdrop,
 }
 
 impl FrameSet {

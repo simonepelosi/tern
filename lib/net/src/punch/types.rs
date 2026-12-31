@@ -1,8 +1,10 @@
 //! Shared types for NAT traversal and its signaling protocol.
 
 use std::{
+	borrow::Cow,
 	fmt,
 	net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+	str::FromStr,
 	time::Duration,
 };
 
@@ -286,12 +288,69 @@ impl WireSignal {
 	}
 }
 
+/// A STUN server by name or `IPv4` address. A name is resolved again for
+/// every discovery round.
+///
+/// Written `stun.example.com`, `stun.example.com:3479` or `192.0.2.1:3478`,
+/// optionally after `stun:`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StunServer {
+	/// A host name or `IPv4` address.
+	pub(super) host: Cow<'static, str>,
+	/// Its UDP port.
+	pub(super) port: u16,
+}
+
+/// Text that names no [`StunServer`].
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0:?} is not a STUN server: write its name or IPv4 address, with :port if not 3478")]
+pub struct InvalidStunServer(String);
+
+impl StunServer {
+	/// The port a server named without one is asked on (RFC 8489 §18.6).
+	const DEFAULT_PORT: u16 = 3478;
+
+	/// The server `host` on `port`.
+	pub(super) const fn new(host: &'static str, port: u16) -> Self {
+		Self { host: Cow::Borrowed(host), port }
+	}
+}
+
+impl From<SocketAddr> for StunServer {
+	fn from(addr: SocketAddr) -> Self {
+		Self { host: Cow::Owned(addr.ip().to_string()), port: addr.port() }
+	}
+}
+
+impl FromStr for StunServer {
+	type Err = InvalidStunServer;
+
+	fn from_str(text: &str) -> Result<Self, Self::Err> {
+		let invalid = || InvalidStunServer(text.to_owned());
+		let server = text.trim();
+		let server = server.strip_prefix("stun:").unwrap_or(server);
+		let (host, port) = match server.split_once(':') {
+			Some((host, port)) => (host, port.parse().map_err(|_| invalid())?),
+			None => (server, Self::DEFAULT_PORT),
+		};
+		let named = !host.is_empty()
+			&& host
+				.bytes()
+				.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+		if !named || port == 0 {
+			return Err(invalid());
+		}
+		Ok(Self { host: Cow::Owned(host.to_owned()), port })
+	}
+}
+
 /// Settings for discovering addresses and starting punch attempts.
 #[derive(Clone, Debug)]
 pub struct PunchConfig {
 	/// `None` uses the built-in public STUN servers; an empty list disables
-	/// STUN.
-	pub stun_servers:              Option<Vec<SocketAddr>>,
+	/// STUN. [`Puncher::set_stun_servers`](super::Puncher::set_stun_servers)
+	/// changes it later.
+	pub stun_servers:              Option<Vec<StunServer>>,
 	/// Whether to request a port mapping from the local router.
 	pub portmap:                   bool,
 	/// Whether to connect through the relay when direct methods fail.
@@ -329,12 +388,13 @@ impl PunchConfig {
 		}
 	}
 
-	/// Defaults for a dialing client, with router mapping disabled.
+	/// Defaults for a dialing client.
 	///
-	/// Router discovery can trigger the Local Network dialog on `iOS`.
+	/// Router mapping is enabled on desktop targets and disabled on mobile
+	/// targets, where gateway discovery can trigger the Local Network dialog.
 	pub const fn for_client() -> Self {
 		let mut config = Self::for_server();
-		config.portmap = false;
+		config.portmap = cfg!(desktop);
 		config
 	}
 }
@@ -447,6 +507,33 @@ pub enum PunchError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn stun_servers_read_as_people_write_them() {
+		let server = |text: &str| {
+			text
+				.parse::<StunServer>()
+				.map(|server| (server.host.into_owned(), server.port))
+		};
+		for (text, host, port) in [
+			("stun.example.com", "stun.example.com", 3478),
+			(" stun:stun.example.com:3479 ", "stun.example.com", 3479),
+			("192.0.2.1:19302", "192.0.2.1", 19302),
+		] {
+			assert_eq!(server(text), Ok((host.to_owned(), port)), "{text:?}");
+		}
+		for text in [
+			"",
+			":3478",
+			"stun.example.com:",
+			"stun.example.com:0",
+			"a:b:1",
+			"[2001:db8::1]:3478",
+			"a/b",
+		] {
+			assert!(server(text).is_err(), "{text:?}");
+		}
+	}
 
 	#[test]
 	fn method_names_round_trip() {

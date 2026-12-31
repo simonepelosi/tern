@@ -8668,6 +8668,7 @@ dependencies = [
  "futures-sink",
  "getrandom 0.4.3",
  "http",
+ "jiff",
  "libc",
  "ml-dsa",
  "noq",

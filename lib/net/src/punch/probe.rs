@@ -38,11 +38,29 @@ pub const QUIC_MIN_DATAGRAM: usize = 1200;
 pub const LINGER: Duration = Duration::from_millis(500);
 /// The longest tag a probe carries; longer tags are cut to this.
 pub const MAX_TAG: usize = 200;
+/// Maximum small [`Kind::Ping`] probes [`punch_shared`] sends to an
+/// [`Target::Unvouched`] candidate before a probe carrying the attempt's
+/// tag arrives from it.
+///
+/// Five ~48-byte pings (about 240 bytes in total, smaller than the sealed
+/// knock) prevent reflection and amplification while tolerating initial
+/// packet loss.
+pub const UNVOUCHED_PINGS: u8 = 5;
+/// Cadence of budgeted [`Kind::Ping`] probes to a [`Target::Unvouched`]
+/// candidate: every sixth [`PUNCH_INTERVAL`] tick (450 ms).
+///
+/// The first ping leaves immediately to open the host's NAT before the
+/// client even receives the answer; the five pings span 0..1800 ms, keeping
+/// the mapping open across the client's 2 s direct punch window before
+/// relay fallback at roughly two packets per second.
+pub const UNVOUCHED_INTERVAL: Duration = Duration::from_millis(450);
 
 /// Magic, kind and tag length.
 const HEADER: usize = PUNCH_MAGIC.len() + 2;
 /// Spray cadence of [`punch_shared`].
 const PUNCH_INTERVAL: Duration = Duration::from_millis(75);
+/// How many [`PUNCH_INTERVAL`] ticks separate two unvouched pings.
+const UNVOUCHED_STRIDE: u32 = 6;
 /// Answering after both directions carried a 1200-byte probe, for
 /// retransmits already in flight.
 const SETTLE: Duration = Duration::from_millis(100);
@@ -287,9 +305,53 @@ impl Drop for ProbeInbox {
 	}
 }
 
+/// A candidate address for [`punch_shared`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+	/// Backed by the relay or the peer's pinned key: probed at full cadence.
+	Vouched(SocketAddr),
+	/// Claimed in another address family than the relay observed: probed with
+	/// at most [`UNVOUCHED_PINGS`] small [`Kind::Ping`]s at
+	/// [`UNVOUCHED_INTERVAL`] until a probe carrying the attempt's tag
+	/// arrives from it.
+	Unvouched(SocketAddr),
+}
+
+impl Target {
+	/// The candidate's socket address.
+	#[must_use]
+	pub const fn addr(self) -> SocketAddr {
+		match self {
+			Self::Vouched(addr) | Self::Unvouched(addr) => addr,
+		}
+	}
+
+	/// Whether this candidate is vouched for.
+	#[must_use]
+	pub const fn is_vouched(self) -> bool {
+		matches!(self, Self::Vouched(_))
+	}
+}
+
+/// An unvouched candidate with a remaining [`Kind::Ping`] budget.
+struct Unvouched {
+	addr:      SocketAddr,
+	remaining: u8,
+}
+
+/// `addr` with an IPv4-mapped address as plain `IPv4`.
+const fn canonical(addr: SocketAddr) -> SocketAddr {
+	SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
 /// Sprays pings every 75ms over the shared socket, learns peer-reflexive
 /// paths, and confirms on the first pong; then requires a 1200-byte probe to
 /// round-trip, since QUIC cannot use the path otherwise.
+///
+/// [`Target::Unvouched`] candidates receive at most [`UNVOUCHED_PINGS`]
+/// small [`Kind::Ping`] probes spaced by [`UNVOUCHED_INTERVAL`] (and never
+/// [`Kind::Big`]) until a probe carrying the attempt's tag arrives from that
+/// address; from then on they are promoted to normal targets.
 ///
 /// Returns as soon as the sized probe round-trips. A background task keeps
 /// answering pings and sized probes for up to [`LINGER`] (or a short settle
@@ -302,12 +364,33 @@ impl Drop for ProbeInbox {
 pub async fn punch_shared(
 	udp: &UdpHandle,
 	inbox: ProbeInbox,
-	mut targets: Vec<SocketAddr>,
+	targets: Vec<Target>,
 	deadline: Instant,
 ) -> Result<SocketAddr, ProbeError> {
 	let probes = Probes::new(inbox.tag());
+	let mut vouched = Vec::new();
+	let mut unvouched: Vec<Unvouched> = Vec::new();
+	for target in targets {
+		match target {
+			Target::Vouched(addr) => {
+				let key = canonical(addr);
+				if !vouched.iter().any(|&v| canonical(v) == key) {
+					vouched.push(addr);
+				}
+			},
+			Target::Unvouched(addr) => {
+				let key = canonical(addr);
+				if !unvouched.iter().any(|u| canonical(u.addr) == key) {
+					unvouched.push(Unvouched { addr, remaining: UNVOUCHED_PINGS });
+				}
+			},
+		}
+	}
+	unvouched.retain(|u| !vouched.iter().any(|&v| canonical(v) == canonical(u.addr)));
+
 	let mut confirmed: Option<SocketAddr> = None;
 	let mut answered_big = false;
+	let mut ticks: u32 = 0;
 	let mut tick = interval(PUNCH_INTERVAL);
 	tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 	loop {
@@ -320,24 +403,41 @@ pub async fn punch_shared(
 					let _ = udp.send_raw(peer, probes.packet(Kind::Big)).await;
 				}
 				None => {
-					for &target in &targets {
+					for &target in &vouched {
 						// A candidate may be unroutable while another one works.
 						let _ = udp.send_raw(target, probes.packet(Kind::Ping)).await;
 					}
+					if ticks.is_multiple_of(UNVOUCHED_STRIDE) && !unvouched.is_empty() {
+						for target in &mut unvouched {
+							target.remaining -= 1;
+							let _ = udp.send_raw(target.addr, probes.packet(Kind::Ping)).await;
+						}
+						unvouched.retain(|target| target.remaining > 0);
+					}
+					ticks = ticks.wrapping_add(1);
 				}
 			},
 			event = inbox.recv() => {
 				let (kind, source) = event.ok_or(ProbeError::Closed)?;
+				let key = canonical(source);
+				unvouched.retain(|target| canonical(target.addr) != key);
 				match kind {
 					Kind::Ping => {
 						let _ = udp.send_raw(source, probes.packet(Kind::Pong)).await;
-						if targets.len() < MAX_TARGETS && !targets.contains(&source) {
-							targets.push(source);
+						if vouched.len() < MAX_TARGETS
+							&& !vouched.iter().any(|&v| canonical(v) == key)
+						{
+							vouched.push(source);
 						}
 					}
 					Kind::Big => {
 						let _ = udp.send_raw(source, probes.packet(Kind::BigPong)).await;
 						answered_big = true;
+						if vouched.len() < MAX_TARGETS
+							&& !vouched.iter().any(|&v| canonical(v) == key)
+						{
+							vouched.push(source);
+						}
 					}
 					Kind::Pong if confirmed.is_none() => {
 						confirmed = Some(source);
@@ -765,11 +865,84 @@ mod tests {
 		let (inbox_a, inbox_b) = (a.demux.register(tag.clone()), b.demux.register(tag));
 		let deadline = Instant::now() + WAIT;
 		let (to_b, to_a) = tokio::join!(
-			punch_shared(&a.udp, inbox_a, vec![b.udp.local_addr()], deadline),
-			punch_shared(&b.udp, inbox_b, vec![a.udp.local_addr()], deadline),
+			punch_shared(&a.udp, inbox_a, vec![Target::Vouched(b.udp.local_addr())], deadline),
+			punch_shared(&b.udp, inbox_b, vec![Target::Vouched(a.udp.local_addr())], deadline),
 		);
 		assert_eq!(to_b.unwrap(), b.udp.local_addr());
 		assert_eq!(to_a.unwrap(), a.udp.local_addr());
+	}
+
+	#[tokio::test]
+	async fn punch_shared_caps_unvouched_target_to_ping_budget() {
+		let host = node();
+		let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+		let sink_addr = sink.local_addr().unwrap();
+		let tag = attempt_tag("unvouched-budget", Method::UdpPunch);
+		let probes = Probes::new(&tag);
+		let wrong = Probes::new(&attempt_tag("wrong-tag", Method::UdpPunch));
+		let inbox = host.demux.register(tag);
+		let deadline = Instant::now()
+			+ UNVOUCHED_INTERVAL * u32::from(UNVOUCHED_PINGS)
+			+ Duration::from_millis(600);
+		let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+		let collector = tokio::spawn(async move {
+			let mut got = Vec::new();
+			let mut buf = [0u8; BUFFER];
+			loop {
+				tokio::select! {
+					_ = &mut done_rx => break,
+					recv = sink.recv_from(&mut buf) => {
+						let (len, from) = recv.unwrap();
+						let now = Instant::now();
+						if got.is_empty() {
+							// A probe carrying another tag must not promote the target.
+							let _ = sink.send_to(wrong.packet(Kind::Ping), from).await;
+						}
+						got.push((now, buf[..len].to_vec()));
+					}
+				}
+			}
+			got
+		});
+		let result =
+			punch_shared(&host.udp, inbox, vec![Target::Unvouched(sink_addr)], deadline).await;
+		let _ = done_tx.send(());
+		let got = collector.await.unwrap();
+		assert!(matches!(result, Err(ProbeError::Timeout)));
+		assert_eq!(got.len(), usize::from(UNVOUCHED_PINGS));
+		for (_, packet) in &got {
+			assert_eq!(probes.parse(packet), Some(Kind::Ping));
+			assert!(packet.len() < QUIC_MIN_DATAGRAM);
+		}
+		let span = got.last().unwrap().0.saturating_duration_since(got[0].0);
+		let min_span =
+			UNVOUCHED_INTERVAL * u32::from(UNVOUCHED_PINGS - 1) - Duration::from_millis(150);
+		assert!(span >= min_span, "pings arrived too fast: {span:?} < {min_span:?}");
+	}
+
+	#[tokio::test]
+	async fn punch_shared_promotes_unvouched_target_after_tagged_probe() {
+		let (host, client) = (node(), node());
+		let tag = attempt_tag("unvouched-promote", Method::UdpPunch);
+		let (host_inbox, client_inbox) =
+			(host.demux.register(tag.clone()), client.demux.register(tag));
+		let deadline = Instant::now() + WAIT;
+		let (to_client, to_host) = tokio::join!(
+			punch_shared(
+				&host.udp,
+				host_inbox,
+				vec![Target::Unvouched(client.udp.local_addr())],
+				deadline,
+			),
+			punch_shared(
+				&client.udp,
+				client_inbox,
+				vec![Target::Vouched(host.udp.local_addr())],
+				deadline,
+			),
+		);
+		assert_eq!(to_client.unwrap(), client.udp.local_addr());
+		assert_eq!(to_host.unwrap(), host.udp.local_addr());
 	}
 
 	#[tokio::test]

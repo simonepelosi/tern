@@ -1879,24 +1879,24 @@
 		--c4: var(--fig-c4);
 		--c5: var(--fig-c5);
 		--c6: var(--fig-c6);
-		/* a transparent SVG drawn for one ground (media/plate.rs), image or thumbnail: once
-		   measured, on that ground where the theme's would hide it, as the image viewer shows it */
-		&.sf-plate-light,
-		&.sf-plate-dark {
-			border-radius: 6px;
-			transition:
-				background-color 0.15s var(--ease),
-				filter 0.15s var(--ease);
-		}
-		&.sf-plate-light {
-			background: light-dark(transparent, var(--plate-light));
-		}
-		&.sf-plate-dark {
-			background: light-dark(var(--plate-dark), transparent);
-		}
+	}
+	/* a transparent picture drawn for one ground (media/plate.rs), image or thumbnail: once
+	   measured, on that ground where the theme's would hide it, as the image viewer shows it */
+	.sf-plate-light,
+	.sf-plate-dark {
+		border-radius: 6px;
+		transition:
+			background-color 0.15s var(--ease),
+			filter 0.15s var(--ease);
+	}
+	.sf-plate-light {
+		background: light-dark(transparent, var(--plate-light));
+	}
+	.sf-plate-dark {
+		background: light-dark(var(--plate-dark), transparent);
 	}
 	/* an image on white dims a little in dark */
-	[data-theme='dark'] .sf-img-svg.sf-plate-light {
+	[data-theme='dark'] .sf-plate-light {
 		filter: brightness(0.9);
 	}
 	/* the node's children, drawn over the picture; only they take the pointer */
