@@ -121,6 +121,20 @@ fn arguments_parse_and_authorized_keys_are_user_mode_only() {
 	let no_stun = parse(&args(&["--no-stun"])).expect("parses").punch;
 	assert_eq!(no_stun.stun_servers, Some(Vec::new()));
 	assert!(no_stun.portmap);
+	// A list that names no server asks nobody, not the built-in ones.
+	let named = |servers: Option<&[&str]>| {
+		let servers = servers.map(|servers| servers.iter().map(|&s| s.to_owned()).collect());
+		super::super::relay::stun_servers(&crate::settings::Settings {
+			stun_servers: servers,
+			..Default::default()
+		})
+	};
+	assert_eq!(named(None), None);
+	assert_eq!(named(Some(&["not a server"])), Some(Vec::new()));
+	assert_eq!(
+		named(Some(&["oops:", "192.0.2.1:3479"])),
+		Some(vec!["192.0.2.1:3479".parse().expect("a server")])
+	);
 	let no_portmap = parse(&args(&["--no-portmap"])).expect("parses").punch;
 	assert!(no_portmap.stun_servers.is_none());
 	assert!(!no_portmap.portmap);

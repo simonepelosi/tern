@@ -450,6 +450,8 @@ pub use rekey::{rekey, rekey_settings};
 #[cfg(native)]
 #[doc(hidden)]
 pub use relay::use_relay;
+#[cfg(native)]
+pub use relay::use_stun_servers;
 #[cfg(desktop)]
 pub use setup::{Setup, SetupDone, SetupEvent, SetupOptions, SetupStep};
 #[cfg(desktop)]

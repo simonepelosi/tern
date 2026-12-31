@@ -578,6 +578,13 @@ pub struct Settings {
 	/// Which machine browser blocks and inline pages of a remote host's
 	/// panes reach at `localhost` (Settings › Hosts › Browser blocks).
 	pub remote_localhost:        RemoteLocalhost,
+	/// The STUN servers that tell this machine's public address, for direct
+	/// connections to and from remote hosts (Settings › Hosts › Direct
+	/// connections), each `name[:port]` or an IPv4 address: `None` for the
+	/// built-in ones, nobody when empty. An entry that names no server is
+	/// left out, never replaced by a built-in one
+	/// (`crate::daemon::remote::use_stun_servers`).
+	pub stun_servers:            Option<Vec<String>>,
 	/// Programs writing the clipboard and the primary selection (OSC 52,
 	/// OSC 5522), kitty's `clipboard_control` `write-clipboard
 	/// write-primary`. Programs never read them.

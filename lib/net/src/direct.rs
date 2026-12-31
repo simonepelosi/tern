@@ -49,14 +49,18 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use futures_core::Stream;
-use noq::{PathEvent, PathId, PathStatus};
+use noq::{PathError, PathEvent, PathId, PathStatus};
 use parking_lot::RwLock;
-use tokio::sync::watch;
+use tokio::{
+	sync::{oneshot, watch},
+	task::AbortHandle,
+};
 
 use crate::{
 	Conn,
 	conn::{ActivePath, PathState},
 	live,
+	punch::mux::{SidecarGuard, UdpHandle},
 	relay::{self, RelayLink, proto},
 	tailscale,
 	tls::KEEP_ALIVE,
@@ -104,6 +108,112 @@ const CANDIDATES: u8 = 1;
 /// How many paths a connection may hold (noq's multipath limit; the
 /// transport says so).
 pub(crate) const MAX_PATHS: u32 = 8;
+/// How long to retry opening a guessed direct path after a transient
+/// path-slot or CID exhaustion error right after handshake.
+const GUESS_OPEN_RETRY: Duration = Duration::from_secs(2);
+
+/// The hard end's winning port-guess socket, either waiting to be attached
+/// or already attached to the endpoint's mux.
+pub(crate) enum GuessedSidecar {
+	/// Not yet attached to the endpoint's mux.
+	Socket {
+		/// The mux handle to attach to.
+		udp:    UdpHandle,
+		/// The winning UDP socket.
+		socket: tokio::net::UdpSocket,
+		/// Idle lifetime after the last datagram.
+		idle:   Duration,
+	},
+	/// Already attached during the dial race.
+	Attached(SidecarGuard),
+}
+
+/// A direct path found by port guessing, ready to open on a live
+/// connection.
+pub(crate) struct GuessedPath {
+	/// The peer's address on the guessed path.
+	pub(crate) peer:    SocketAddr,
+	/// On the hard end, the winning socket or its sidecar guard.
+	pub(crate) sidecar: Option<GuessedSidecar>,
+}
+
+impl GuessedPath {
+	/// Attaches any unattached hard-side socket as a guarded sidecar and
+	/// returns its guard.
+	pub(crate) fn attach_guarded(self) -> Option<SidecarGuard> {
+		let peer = self.peer;
+		self.sidecar.map(|sidecar| match sidecar {
+			GuessedSidecar::Socket { udp, socket, idle } => {
+				udp.attach_sidecar_guarded(socket, peer, idle)
+			},
+			GuessedSidecar::Attached(guard) => guard,
+		})
+	}
+}
+
+/// A background port-guess attempt handed to [`Direct`] when the relay won
+/// the initial race first.
+///
+/// Dropping it aborts the background task (or detaches any ready sidecar)
+/// so its sockets and concurrency slot are released at once.
+pub(crate) enum BackgroundGuess {
+	/// Probing is still running in a background task.
+	Running {
+		/// Delivers the guessed path or failure reason.
+		rx:    oneshot::Receiver<Result<GuessedPath, String>>,
+		/// Aborts the background task on drop.
+		abort: AbortHandle,
+	},
+	/// Probing already found a path before the relay won.
+	Ready(Option<GuessedPath>),
+}
+
+impl BackgroundGuess {
+	/// Wraps a running background port-guess task.
+	pub(crate) const fn running(
+		rx: oneshot::Receiver<Result<GuessedPath, String>>,
+		abort: AbortHandle,
+	) -> Self {
+		Self::Running { rx, abort }
+	}
+
+	/// Wraps an already-proved guessed path.
+	pub(crate) const fn ready(path: GuessedPath) -> Self {
+		Self::Ready(Some(path))
+	}
+
+	/// Awaits the background task's outcome; cancel-safe across `select!`.
+	pub(crate) async fn next(&mut self) -> Result<GuessedPath, String> {
+		match self {
+			Self::Running { rx, .. } => rx
+				.await
+				.unwrap_or_else(|_| Err(String::from("port guess cancelled"))),
+			Self::Ready(path) => path
+				.take()
+				.ok_or_else(|| String::from("port guess already consumed")),
+		}
+	}
+}
+
+impl Drop for BackgroundGuess {
+	fn drop(&mut self) {
+		if let Self::Running { abort, .. } = self {
+			abort.abort();
+		}
+	}
+}
+
+impl fmt::Debug for BackgroundGuess {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		match self {
+			Self::Running { .. } => f.write_str("BackgroundGuess::Running"),
+			Self::Ready(path) => f
+				.debug_tuple("BackgroundGuess::Ready")
+				.field(&path.as_ref().map(|p| p.peer))
+				.finish(),
+		}
+	}
+}
 
 /// The addresses an end advertises as its direct candidates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -504,14 +614,20 @@ impl Direct {
 	/// [`Conn::path`] follows the path carrying it from now on. Runs on the
 	/// current tokio runtime.
 	pub fn dialed(&self, conn: &Conn) -> Conn {
-		self.watch(conn, Side::Dialer)
+		self.watch(conn, Side::Dialer, None)
+	}
+
+	/// Like [`Direct::dialed`], handing off a background port-guess attempt
+	/// that was still running when the relay won.
+	pub(crate) fn dialed_with_guess(&self, conn: &Conn, guess: Option<BackgroundGuess>) -> Conn {
+		self.watch(conn, Side::Dialer, guess)
 	}
 
 	/// `conn`, which this endpoint accepted, looking for direct paths once
 	/// the application authorised its peer ([`Conn::advertise_direct`]).
 	/// Runs on the current tokio runtime.
 	pub fn accepted(&self, conn: &Conn) -> Conn {
-		self.watch(conn, Side::Acceptor)
+		self.watch(conn, Side::Acceptor, None)
 	}
 
 	/// The endpoint may send to `to` for a minute: a dial's first flight.
@@ -564,7 +680,7 @@ impl Direct {
 	/// `conn` with live path state, and the task that keeps it; `conn`
 	/// itself when it was made on a direct way (nothing to move to, so
 	/// nothing is sent or armed: it keeps its handshake's path).
-	fn watch(&self, conn: &Conn, side: Side) -> Conn {
+	fn watch(&self, conn: &Conn, side: Side, guess: Option<BackgroundGuess>) -> Conn {
 		let quic = conn.quic();
 		let relayed = quic
 			.path(PathId::ZERO)
@@ -575,7 +691,7 @@ impl Direct {
 		}
 		let state = Arc::new(PathState::live(ActivePath::of(quic, PathId::ZERO)));
 		let watched = Conn::with_paths(quic.clone(), Arc::clone(&state));
-		tokio::spawn(run(quic.weak_handle(), state, side, self.clone()));
+		tokio::spawn(run(quic.weak_handle(), state, side, self.clone(), guess));
 		watched
 	}
 }
@@ -710,36 +826,38 @@ struct Track {
 /// dialer's probing rounds.
 struct Book {
 	/// Which end this is.
-	side:      Side,
+	side:         Side,
 	/// The endpoint's direct paths.
-	direct:    Direct,
+	direct:       Direct,
 	/// The live path state the connection's handles read.
-	state:     Arc<PathState>,
+	state:        Arc<PathState>,
 	/// The established paths.
-	paths:     HashMap<PathId, Track>,
+	paths:        HashMap<PathId, Track>,
 	/// Paths established and not yet looked at.
-	pending:   Vec<PathId>,
+	pending:      Vec<PathId>,
 	/// The path carrying the connection.
-	selected:  Option<PathId>,
+	selected:     Option<PathId>,
 	/// The path the peer marked available last: where an acceptor carries
 	/// the connection ([`follow`]).
-	chosen:    Option<PathId>,
+	chosen:       Option<PathId>,
 	/// The candidates this end advertises now.
-	locals:    Vec<SocketAddr>,
+	locals:       Vec<SocketAddr>,
 	/// The peer's candidates (a dialer's view).
-	remotes:   Vec<SocketAddr>,
+	remotes:      Vec<SocketAddr>,
 	/// Whether the peer's candidates changed since the last look.
-	refresh:   bool,
+	refresh:      bool,
 	/// When the next probing round is due (a dialer's, while one can run:
 	/// no direct path carries the connection and both ends have candidates;
 	/// [`Book::round_due`]).
-	round_at:  Option<Instant>,
+	round_at:     Option<Instant>,
 	/// Rounds since the connection last left a direct path.
-	rounds:    u32,
+	rounds:       u32,
 	/// Whether the acceptor advertises (its peer was authorised).
-	open:      bool,
+	open:         bool,
 	/// When the acceptor last took the dialer's candidates.
-	permitted: Option<Instant>,
+	permitted:    Option<Instant>,
+	/// A guessed path awaiting retry after a transient path-open failure.
+	pending_open: Option<(SocketAddr, Instant)>,
 }
 
 /// The next item of `stream`.
@@ -751,6 +869,14 @@ async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
 async fn next_observed(observed: &mut Option<watch::Receiver<Option<SocketAddr>>>) -> bool {
 	match observed {
 		Some(rx) => rx.changed().await.is_ok(),
+		None => std::future::pending().await,
+	}
+}
+
+/// Waits for `guess` to yield a path or finish, when one is running.
+async fn next_guess(guess: &mut Option<BackgroundGuess>) -> Result<GuessedPath, String> {
+	match guess.as_mut() {
+		Some(guess) => guess.next().await,
 		None => std::future::pending().await,
 	}
 }
@@ -769,7 +895,13 @@ async fn read_one(weak: &noq::WeakConnectionHandle) -> Option<Bytes> {
 /// probes for direct ones (the dialer) or advertises once authorised (the
 /// acceptor), until the connection ends. Holds the connection only while
 /// it reads a datagram (at most [`READ_FOR`]).
-async fn run(weak: noq::WeakConnectionHandle, state: Arc<PathState>, side: Side, direct: Direct) {
+async fn run(
+	weak: noq::WeakConnectionHandle,
+	state: Arc<PathState>,
+	side: Side,
+	direct: Direct,
+	mut guess: Option<BackgroundGuess>,
+) {
 	let Some(quic) = weak.upgrade() else {
 		return;
 	};
@@ -789,6 +921,7 @@ async fn run(weak: noq::WeakConnectionHandle, state: Arc<PathState>, side: Side,
 		rounds: 0,
 		open: false,
 		permitted: None,
+		pending_open: None,
 	};
 	if quic.get_local_nat_traversal_addresses().is_err() {
 		// No multipath or NAT traversal with this peer (an older one): the
@@ -814,9 +947,13 @@ async fn run(weak: noq::WeakConnectionHandle, state: Arc<PathState>, side: Side,
 	book.step(&quic, Instant::now(), false);
 	drop(quic);
 	loop {
+		if !book.relayed_selected() {
+			guess = None;
+		}
 		let wake = book.wake(Instant::now());
 		let reading = side == Side::Acceptor && book.open && book.relayed_selected();
 		let mut datagram = None;
+		let mut guessed = None;
 		let mut local_changed = false;
 		tokio::select! {
 			_ = &mut closed => return,
@@ -846,6 +983,13 @@ async fn run(weak: noq::WeakConnectionHandle, state: Arc<PathState>, side: Side,
 					observed_changed = None;
 				}
 			},
+			found = next_guess(&mut guess), if guess.is_some() => {
+				guess = None;
+				match found {
+					Ok(path) => guessed = Some(path),
+					Err(reason) => tracing::debug!(%reason, "background port guess ended"),
+				}
+			},
 			read = read_one(&weak), if reading => datagram = read,
 			() = sleep_until(wake) => {},
 		}
@@ -866,6 +1010,9 @@ async fn run(weak: noq::WeakConnectionHandle, state: Arc<PathState>, side: Side,
 		}
 		if let Some(datagram) = datagram {
 			book.permit_from(&quic, &datagram, now);
+		}
+		if let Some(found) = guessed {
+			book.open_guessed(&quic, found, now);
 		}
 		book.step(&quic, now, local_arrived);
 	}
@@ -889,9 +1036,11 @@ impl Book {
 	}
 
 	/// When the task should look again by itself: every [`TICK`] while the
-	/// connection has more than one path, and when a round is due.
+	/// connection has more than one path or a guessed path open is retrying,
+	/// and when a round is due.
 	fn wake(&self, now: Instant) -> Option<Instant> {
-		let tick = (self.paths.len() >= 2 || !self.pending.is_empty()).then_some(now + TICK);
+		let tick = (self.paths.len() >= 2 || !self.pending.is_empty() || self.pending_open.is_some())
+			.then_some(now + TICK);
 		match (tick, self.round_at) {
 			(Some(tick), Some(round)) => Some(tick.min(round)),
 			(tick, round) => tick.or(round),
@@ -1041,8 +1190,60 @@ impl Book {
 		if local_arrived && self.side == Side::Dialer {
 			self.rounds = 0;
 		}
+		if !self.relayed_selected() {
+			self.pending_open = None;
+		} else if let Some((peer, retry_until)) = self.pending_open {
+			self.try_open_guessed(quic, peer, retry_until, now);
+		}
 		if self.round_due(left_direct, arrived || (local_arrived && self.side == Side::Dialer), now) {
 			self.probe(quic, now);
+		}
+	}
+
+	/// Attaches any hard-side sidecar (or permits `peer` on the easy side)
+	/// and opens a multipath direct path to `found.peer` on `quic`.
+	fn open_guessed(&mut self, quic: &noq::Connection, found: GuessedPath, now: Instant) {
+		if !self.relayed_selected() {
+			return;
+		}
+		let peer = found.peer;
+		if let Some(guard) = found.attach_guarded() {
+			guard.tie_to(quic);
+		} else if let Some(permits) = &self.direct.0.permits {
+			permits.permit(peer, PERMIT_FOR, now);
+		}
+		self.try_open_guessed(quic, peer, now + GUESS_OPEN_RETRY, now);
+	}
+
+	/// Calls `open_path_ensure` for a guessed `peer` as [`PathStatus::Backup`]
+	/// so `Direct` selects and promotes it once `PathEvent::Established`
+	/// fires, retrying transient CID/path-id exhaustion until `retry_until`.
+	fn try_open_guessed(
+		&mut self,
+		quic: &noq::Connection,
+		peer: SocketAddr,
+		retry_until: Instant,
+		now: Instant,
+	) {
+		let open = quic.open_path_ensure(peer, PathStatus::Backup);
+		if let Some(id) = open.path_id() {
+			tracing::debug!(%peer, ?id, "opening guessed direct path");
+			self.pending_open = None;
+			return;
+		}
+		let waker = std::task::Waker::noop();
+		let mut cx = std::task::Context::from_waker(waker);
+		let mut open = std::pin::pin!(open);
+		if let std::task::Poll::Ready(Err(error)) = open.as_mut().poll(&mut cx) {
+			let transient =
+				matches!(error, PathError::RemoteCidsExhausted | PathError::MaxPathIdReached);
+			if transient && now < retry_until {
+				tracing::debug!(%peer, %error, "deferring guessed direct path open");
+				self.pending_open = Some((peer, retry_until));
+			} else {
+				tracing::debug!(%peer, %error, "cannot open guessed direct path");
+				self.pending_open = None;
+			}
 		}
 	}
 
@@ -1417,6 +1618,7 @@ mod tests {
 			rounds: 0,
 			open: true,
 			permitted: None,
+			pending_open: None,
 		}
 	}
 
@@ -1725,6 +1927,129 @@ mod relay_tests {
 		.expect("acceptor permitted dialer candidate from probe datagram");
 
 		drop(sink_sock);
+		dialer.endpoint.close(0u32.into(), b"done");
+		acceptor.endpoint.close(0u32.into(), b"done");
+	}
+
+	/// Selecting a direct path aborts any background port-guessing task at
+	/// once so its sockets and slot are released immediately.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn direct_selection_aborts_background_port_guess() {
+		let relay = start_relay().await;
+		let acceptor_key = NodeKey::generate_ephemeral_with_legacy().expect("acceptor key");
+		let dialer_key = NodeKey::generate_ephemeral_with_legacy().expect("dialer key");
+		let tls_opts = opts();
+		let server_cfg = tls::server_config(&acceptor_key, &tls_opts).expect("server config");
+
+		let acceptor_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("acceptor socket");
+		let acceptor_addr = acceptor_sock.local_addr().expect("acceptor addr");
+		drop(acceptor_sock);
+		let acceptor_sock = UdpSocket::bind(acceptor_addr).expect("rebind acceptor");
+		let acceptor_relaying = Relaying {
+			identity:   RelayIdentity::of(&acceptor_key).with_legacy_until(u64::MAX),
+			target:     RelayTarget::new(relay.url()),
+			proxy:      ProxyMode::Off,
+			user_agent: None,
+		};
+		let acceptor = punch::bind(
+			acceptor_sock,
+			noq::EndpointConfig::default(),
+			Some(server_cfg),
+			Some(acceptor_relaying),
+			Candidates::Fixed(vec![acceptor_addr]),
+			PunchConfig {
+				stun_servers: Some(Vec::new()),
+				portmap: false,
+				..PunchConfig::for_server()
+			},
+		)
+		.expect("acceptor bind");
+
+		let dialer_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("dialer socket");
+		let dialer_addr = dialer_sock.local_addr().expect("dialer addr");
+		let dialer_relaying = Relaying {
+			identity:   RelayIdentity::of(&dialer_key).with_legacy_until(u64::MAX),
+			target:     RelayTarget::new(relay.url()),
+			proxy:      ProxyMode::Off,
+			user_agent: None,
+		};
+		let dialer = punch::bind(
+			dialer_sock,
+			noq::EndpointConfig::default(),
+			None,
+			Some(dialer_relaying),
+			Candidates::Fixed(vec![dialer_addr]),
+			PunchConfig {
+				stun_servers: Some(Vec::new()),
+				portmap: false,
+				..PunchConfig::for_client()
+			},
+		)
+		.expect("dialer bind");
+		wait_linked(&relay, 2).await;
+
+		let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+		let (_tx, rx) = oneshot::channel();
+		let task = tokio::spawn(async move {
+			let _sentinel = dropped_tx;
+			std::future::pending::<()>().await;
+		});
+		let bg = BackgroundGuess::running(rx, task.abort_handle());
+
+		let accept_fut = async {
+			let incoming = tokio::time::timeout(WAIT, acceptor.endpoint.accept())
+				.await
+				.expect("accept timeout")
+				.expect("incoming");
+			let quic = tokio::time::timeout(WAIT, incoming)
+				.await
+				.expect("handshake timeout")
+				.expect("handshake ok");
+			acceptor.direct.accepted(&Conn::from(quic))
+		};
+		let dial_fut = async {
+			let link = dialer.link.as_ref().expect("dialer link");
+			let peer = acceptor_key.legacy_id().expect("legacy id");
+			let reaching = link.reaching(peer, WAIT).await.expect("reaching");
+			let client_cfg = tls::node_client_config(
+				&dialer_key,
+				Some(peer),
+				Arc::new(Mutex::new(None)),
+				&tls_opts,
+				None,
+			)
+			.expect("client cfg");
+			let quic = tokio::time::timeout(
+				WAIT,
+				dialer
+					.endpoint
+					.connect_with(client_cfg, reaching.addr(), "stencil-node")
+					.expect("connect_with"),
+			)
+			.await
+			.expect("connect timeout")
+			.expect("connect ok");
+			dialer.direct.dialed_with_guess(&Conn::from(quic), Some(bg))
+		};
+		let (server_conn, client_conn) = tokio::join!(accept_fut, dial_fut);
+		server_conn.advertise_direct();
+
+		let mut changes = client_conn.path_changes();
+		tokio::time::timeout(WAIT, async {
+			while changes.borrow_and_update().kind != crate::PathKind::Direct {
+				changes.changed().await.expect("path changes open");
+			}
+		})
+		.await
+		.expect("connection moved to direct path");
+
+		// Dropping `BackgroundGuess` aborts the background task immediately,
+		// closing `dropped_tx`.
+		tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+			.await
+			.expect("background guess aborted once direct path was selected")
+			.expect_err("sentinel dropped on abort");
+
 		dialer.endpoint.close(0u32.into(), b"done");
 		acceptor.endpoint.close(0u32.into(), b"done");
 	}

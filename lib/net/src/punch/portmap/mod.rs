@@ -17,6 +17,18 @@ use tokio::{
 
 const LIFETIME: u32 = 600;
 
+/// Whether a router mapping may fall back to a permanent `UPnP` lease.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeasePolicy {
+	/// Allow a permanent lease if the gateway rejects finite leases (SOAP fault
+	/// 725).
+	#[default]
+	AllowPermanent,
+	/// Require a finite lease so mappings expire if the process exits without
+	/// unmapping.
+	FiniteOnly,
+}
+
 /// A router mapping protocol.
 #[derive(
 	Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -204,7 +216,8 @@ impl Drop for Mapping {
 	}
 }
 
-/// Maps `port` on the IPv4 gateway using the given protocol and LAN address.
+/// Maps `port` on the IPv4 gateway using the given protocol, LAN address and
+/// lease policy.
 ///
 /// # Errors
 /// Returns an error if an address is missing or the gateway does not grant a
@@ -214,6 +227,7 @@ pub async fn map(
 	gateway: Ipv4Addr,
 	lan: Ipv4Addr,
 	port: u16,
+	policy: LeasePolicy,
 ) -> Result<Mapping, PortmapError> {
 	if gateway.is_unspecified() {
 		return Err(PortmapError::NoGateway);
@@ -225,7 +239,7 @@ pub async fn map(
 		return Err(protocol_error(protocol.name(), "cannot map UDP port zero"));
 	}
 	match protocol {
-		Protocol::Upnp => upnp::map(gateway, lan, port).await,
+		Protocol::Upnp => upnp::map(gateway, lan, port, policy).await,
 		Protocol::NatPmp => natpmp::map(gateway, lan, port).await,
 		Protocol::Pcp => pcp::map(gateway, lan, port).await,
 	}
@@ -235,8 +249,13 @@ pub async fn map(
 ///
 /// # Errors
 /// Returns an error if none of the protocols can supply a mapping.
-pub async fn map_any(gateway: Ipv4Addr, lan: Ipv4Addr, port: u16) -> Result<Mapping, PortmapError> {
-	let mut result = map(Protocol::Pcp, gateway, lan, port).await;
+pub async fn map_any(
+	gateway: Ipv4Addr,
+	lan: Ipv4Addr,
+	port: u16,
+	policy: LeasePolicy,
+) -> Result<Mapping, PortmapError> {
+	let mut result = map(Protocol::Pcp, gateway, lan, port, policy).await;
 	let mut private = [None; 2];
 	for (next, fallback) in [Protocol::NatPmp, Protocol::Upnp]
 		.into_iter()
@@ -251,7 +270,7 @@ pub async fn map_any(gateway: Ipv4Addr, lan: Ipv4Addr, port: u16) -> Result<Mapp
 			*fallback = Some(mapping.protocol);
 			let _ = mapping.delete().await;
 		}
-		result = map(next, gateway, lan, port).await;
+		result = map(next, gateway, lan, port, policy).await;
 	}
 	let last_error = match result {
 		Ok(mapping) => {
@@ -264,7 +283,7 @@ pub async fn map_any(gateway: Ipv4Addr, lan: Ipv4Addr, port: u16) -> Result<Mapp
 		Err(error) => Some(error),
 	};
 	for protocol in private.into_iter().flatten() {
-		if let Ok(mapping) = map(protocol, gateway, lan, port).await {
+		if let Ok(mapping) = map(protocol, gateway, lan, port, policy).await {
 			return Ok(mapping);
 		}
 	}
@@ -273,7 +292,7 @@ pub async fn map_any(gateway: Ipv4Addr, lan: Ipv4Addr, port: u16) -> Result<Mapp
 	} else {
 		// UPnP succeeded with a private address, but the more preferred
 		// protocols' private mappings could not be reacquired.
-		map(Protocol::Upnp, gateway, lan, port).await
+		map(Protocol::Upnp, gateway, lan, port, policy).await
 	}
 }
 

@@ -25,7 +25,7 @@ use super::{
 use crate::{
 	BiStream, Conn, ConnectionError, Interfaces, KeyFiles, Network, NodeId, NodeIdKind, PeerInfo,
 	VarInt, Way,
-	punch::{Method, PunchError},
+	punch::PunchError,
 	race::{self, Resolved},
 	relay::RelayError,
 	tls::{self, Presented, TlsOpts},
@@ -585,12 +585,7 @@ impl Inner {
 			.map_err(|error| WayError::Tls(Arc::new(error)))?;
 		match self.punch.connect(peer, config, SERVER_NAME, REACH).await {
 			Ok(punched) => {
-				let conn = Conn::from(punched.conn);
-				let conn = if punched.method == Method::Relay {
-					self.direct.dialed(&conn)
-				} else {
-					conn
-				};
+				let conn = punched.into_conn(&self.direct);
 				Ok(Ok(Shaken { conn, network: None }))
 			},
 			Err(PunchError::Relay(error)) => Err(WayError::Relay(error)),

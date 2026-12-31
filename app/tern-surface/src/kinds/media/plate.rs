@@ -1,5 +1,6 @@
-//! Plates: the ground a transparent SVG picture was drawn for, under it where
-//! the theme's would hide it (a chart drawn for a light page, in a dark chat).
+//! Plates: the ground a transparent picture was drawn for, under it where the
+//! theme's would hide it (a chart drawn for a light page, in a dark chat).
+//! A raster's is measured as it decodes ([`super::decode`]); an SVG's here.
 //!
 //! What an SVG blob reads on is measured once per view as the image viewer
 //! measures it ([`Backdrop::of_svg`]): parsed on a worker, drawn at the next
@@ -119,7 +120,7 @@ impl Plates {
 }
 
 /// Classes `picture` by the solid ground it reads on, if any.
-fn mark(ui: &mut Document, picture: NodeId, backdrop: Backdrop) {
+pub(super) fn mark(ui: &mut Document, picture: NodeId, backdrop: Backdrop) {
 	match backdrop {
 		Backdrop::Light => ui.add_class(picture, "sf-plate-light"),
 		Backdrop::Dark => ui.add_class(picture, "sf-plate-dark"),

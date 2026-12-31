@@ -468,6 +468,7 @@ async fn hold(net: &Net, conn: &PeerConn, state: &watch::Sender<LinkState>) -> O
 					} else {
 						net.0.endpoint.handle_network_change(Some(Arc::new(InPlace)));
 					}
+					net.0.punch.refresh();
 				} else {
 					set(state, LinkState::Connected);
 				}

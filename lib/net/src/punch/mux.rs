@@ -44,7 +44,10 @@ use noq::{
 	udp::{RecvMeta, Transmit, UdpSocketState},
 };
 use parking_lot::{RwLock, RwLockReadGuard};
-use tokio::io::Interest;
+use tokio::{
+	io::Interest,
+	sync::{Notify, oneshot},
+};
 
 use super::stun;
 use crate::{
@@ -231,6 +234,78 @@ struct Sidecar {
 	/// When it last carried a datagram either way (milliseconds since
 	/// [`Sidecars::epoch`]).
 	last_active: AtomicU64,
+	/// Wakes the reader task to exit when replaced or detached.
+	stop:        Notify,
+}
+
+/// Keeps a guarded sidecar attached until dropped or bound to a live
+/// connection ([`SidecarGuard::tie_to`]).
+#[must_use]
+pub(crate) struct SidecarGuard {
+	sidecars: Arc<Sidecars>,
+	key:      SocketAddr,
+	sidecar:  Arc<Sidecar>,
+	bind:     Option<oneshot::Sender<noq::OnClosed>>,
+}
+
+impl SidecarGuard {
+	/// Binds this sidecar's lifetime to `conn`: it stops as soon as `conn`
+	/// closes (or after its idle window, or if replaced).
+	pub(crate) fn tie_to(mut self, conn: &noq::Connection) {
+		if let Some(tx) = self.bind.take() {
+			let _ = tx.send(conn.on_closed());
+		}
+	}
+}
+
+impl Drop for SidecarGuard {
+	fn drop(&mut self) {
+		if self.bind.take().is_some() {
+			let mut peers = self.sidecars.peers.write();
+			if peers
+				.get(&self.key)
+				.is_some_and(|held| Arc::ptr_eq(held, &self.sidecar))
+			{
+				peers.remove(&self.key);
+			}
+			self.sidecar.stop.notify_one();
+		}
+	}
+}
+
+impl fmt::Debug for SidecarGuard {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SidecarGuard")
+			.field("peer", &self.key)
+			.finish_non_exhaustive()
+	}
+}
+
+/// How a sidecar reader task knows its connection has ended.
+enum SidecarLife {
+	/// Ends only on idle timeout or replacement.
+	Idle,
+	/// Waiting for [`SidecarGuard::tie_to`] (or drop to stop at once).
+	Guarded(oneshot::Receiver<noq::OnClosed>),
+	/// Stops as soon as the bound connection closes.
+	Bound(Pin<Box<noq::OnClosed>>),
+}
+
+/// Resolves once `life` ends; cancel-safe across `select!` iterations.
+async fn sidecar_life_ended(life: &mut SidecarLife) {
+	loop {
+		match life {
+			SidecarLife::Idle => std::future::pending().await,
+			SidecarLife::Guarded(rx) => match (&mut *rx).await {
+				Ok(on_closed) => *life = SidecarLife::Bound(Box::pin(on_closed)),
+				Err(_) => return,
+			},
+			SidecarLife::Bound(on_closed) => {
+				let _ = on_closed.as_mut().await;
+				return;
+			},
+		}
+	}
 }
 
 impl Sidecars {
@@ -357,6 +432,37 @@ impl UdpHandle {
 	/// neither way carries a datagram for `idle`, and replaces any sidecar
 	/// `peer` had.
 	pub fn attach_sidecar(&self, socket: tokio::net::UdpSocket, peer: SocketAddr, idle: Duration) {
+		let _ = self.attach_sidecar_inner(socket, peer, idle, SidecarLife::Idle);
+	}
+
+	/// Like [`UdpHandle::attach_sidecar`], returning a [`SidecarGuard`]
+	/// that detaches the sidecar on drop unless tied to a connection.
+	pub(crate) fn attach_sidecar_guarded(
+		&self,
+		socket: tokio::net::UdpSocket,
+		peer: SocketAddr,
+		idle: Duration,
+	) -> SidecarGuard {
+		let (tx, rx) = oneshot::channel();
+		let (key, sidecar) = self.attach_sidecar_inner(socket, peer, idle, SidecarLife::Guarded(rx));
+		SidecarGuard { sidecars: Arc::clone(&self.sidecars), key, sidecar, bind: Some(tx) }
+	}
+
+	/// How many port-guess sidecars are currently attached.
+	#[cfg(any(test, feature = "testing"))]
+	pub(crate) fn sidecar_count(&self) -> usize {
+		self.sidecars.peers.read().len()
+	}
+
+	/// Registers `socket` for `peer` and spawns its reader task until
+	/// `idle`, replacement, or `life` ending.
+	fn attach_sidecar_inner(
+		&self,
+		socket: tokio::net::UdpSocket,
+		peer: SocketAddr,
+		idle: Duration,
+		mut life: SidecarLife,
+	) -> (SocketAddr, Arc<Sidecar>) {
 		let key = canonical(peer);
 		// The address noq knows the peer by: its UDP socket's family.
 		let from = in_family(self.local_addr(), key);
@@ -368,21 +474,31 @@ impl UdpHandle {
 			socket,
 			to,
 			last_active: AtomicU64::new(sidecars.millis(Instant::now())),
+			stop: Notify::new(),
 		});
-		sidecars.peers.write().insert(key, Arc::clone(&sidecar));
+		let previous = sidecars.peers.write().insert(key, Arc::clone(&sidecar));
+		if let Some(previous) = previous {
+			previous.stop.notify_one();
+		}
+		let task_sidecar = Arc::clone(&sidecar);
 		let tx = self.sidecar_tx.clone();
 		tokio::spawn(async move {
 			let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
 			let mut buf = vec![0_u8; SIDECAR_BUF];
 			let mut wait = idle;
 			loop {
-				match tokio::time::timeout(wait, sidecar.socket.recv_from(&mut buf)).await {
+				let recv = tokio::select! {
+					() = task_sidecar.stop.notified() => break,
+					() = sidecar_life_ended(&mut life) => break,
+					recv = tokio::time::timeout(wait, task_sidecar.socket.recv_from(&mut buf)) => recv,
+				};
+				match recv {
 					Ok(Ok((len, sender))) => {
 						if canonical(sender) != key {
 							continue;
 						}
 						let now = sidecars.millis(Instant::now());
-						sidecar.last_active.store(now, Ordering::Relaxed);
+						task_sidecar.last_active.store(now, Ordering::Relaxed);
 						wait = idle;
 						let datagram = &buf[..len];
 						// Stray STUN and probes are no QUIC: noq never sees them.
@@ -402,12 +518,12 @@ impl UdpHandle {
 						break;
 					},
 					Err(_) => {
-						if tx.is_disconnected() || !sidecars.holds(key, &sidecar) {
+						if tx.is_disconnected() || !sidecars.holds(key, &task_sidecar) {
 							break;
 						}
 						let quiet = sidecars
 							.millis(Instant::now())
-							.saturating_sub(sidecar.last_active.load(Ordering::Relaxed));
+							.saturating_sub(task_sidecar.last_active.load(Ordering::Relaxed));
 						if quiet >= idle_ms {
 							break;
 						}
@@ -418,11 +534,12 @@ impl UdpHandle {
 			let mut peers = sidecars.peers.write();
 			if peers
 				.get(&key)
-				.is_some_and(|held| Arc::ptr_eq(held, &sidecar))
+				.is_some_and(|held| Arc::ptr_eq(held, &task_sidecar))
 			{
 				peers.remove(&key);
 			}
 		});
+		(key, sidecar)
 	}
 }
 
@@ -992,5 +1109,24 @@ mod tests {
 		.expect("the idle sidecar goes");
 		noq_sends(&mux, peer_addr, &[0xc3; 24]).await;
 		assert_eq!(next_datagram(&peer).await, (vec![0xc3; 24], handle.local_addr()));
+	}
+
+	/// Dropping an untied [`SidecarGuard`] detaches its sidecar at once,
+	/// without waiting for the idle window.
+	#[tokio::test]
+	async fn guarded_sidecar_stops_on_drop() {
+		let (_mux, handle) = loopback_mux();
+		let peer = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+			.await
+			.expect("a peer");
+		let peer_addr = peer.local_addr().expect("its address");
+		let sidecar = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+			.await
+			.expect("a sidecar");
+
+		let guard = handle.attach_sidecar_guarded(sidecar, peer_addr, Duration::from_secs(90));
+		assert_eq!(handle.sidecar_count(), 1);
+		drop(guard);
+		assert_eq!(handle.sidecar_count(), 0);
 	}
 }

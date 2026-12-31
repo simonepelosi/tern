@@ -656,6 +656,14 @@ fn relay_checks(
 				.public_v4
 				.map_or_else(|| String::from("no public IPv4"), |ip| ip.to_string());
 			report.add(Check::ok("nat", format!("{} ({public})", info.nat)));
+		} else if let Some(public) = info.public_v4 {
+			report.add(Check::warn(
+				"nat",
+				stencil_i18n::tr!(
+					"daemon.remote_doctor.nat_single_server",
+					public = stencil_i18n::Arg::display(&public),
+				),
+			));
 		}
 	}
 	if punch {

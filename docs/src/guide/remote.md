@@ -151,11 +151,11 @@ From a shell:
   (macOS) and runs that copy, which updates itself. Run it again to move an
   older system service onto the copy.
 - `tern remote serve --user` runs the service in the foreground. To find
-  its outside address, the service asks public STUN servers (Cloudflare,
-  Google, Twilio) about every five minutes, keeps the mapping open with up
-  to two that answered in between, and asks the router to forward its port
-  (NAT-PMP, PCP, UPnP). `--no-stun` and `--no-portmap` turn those off, for
-  a host that clients reach on its LAN or VPN address or through the relay.
+  its outside address, the service asks [STUN servers](#direct-connections)
+  about every five minutes, keeps the mapping open with up to two that
+  answered in between, and asks the router to forward its port (NAT-PMP,
+  PCP, UPnP). `--no-stun` and `--no-portmap` turn those off, for a host that
+  clients reach on its LAN or VPN address or through the relay.
 - `tern remote host-key --user` prints the host key again.
 - `tern remote pair` prints a code that pairs a phone with this computer,
   as **Connect from mobile…** shows it, for a computer without a window.
@@ -205,6 +205,23 @@ A paired computer reaches the phone while the app is closed: an agent that
 starts waiting for you sends a notification, and while agents work a Live
 Activity (iOS) or an ongoing notification (Android) shows what they do.
 Settings › Agents › Notifications › Live Activity turns that off.
+
+## Direct connections
+
+A connection made through the relay moves to a direct one when both sides can
+reach each other. To offer an address that works from outside your network,
+Tern asks public STUN servers what address it is seen at: those of
+Cloudflare, Google, Twilio and Nextcloud and, only on a computer set to a time
+zone of mainland China, Xiaomi's and Bilibili's when fewer than two of the
+others answer. They see your IP address, never what you connect to.
+
+Settings › Hosts › Direct connections › **Built-in STUN servers**, turned
+off, asks your own servers instead: `stun_servers` in `settings.json`, such as
+`["stun.example.com", "192.0.2.1:3479"]` (port 3478 unless given). Name two or
+more, since telling how your router maps ports takes two answers. An empty
+list asks none, and more connections stay on the relay. `tern remote serve
+--user` follows the setting from its next start; for the system service, use
+`--no-stun`.
 
 ## When a host doesn't connect
 

@@ -716,6 +716,7 @@ fn discrete(settings: &Settings) -> Settings {
 		font_family_bold: String::new(),
 		font_family_italic: String::new(),
 		font_family_bold_italic: String::new(),
+		stun_servers: settings.stun_servers.as_ref().map(|_| Vec::new()),
 		code_font: String::new(),
 		ui_font: String::new(),
 		program_icons: std::collections::BTreeMap::new(),
@@ -928,6 +929,7 @@ impl PrefsModel for TernPrefsModel {
 				|| old.files.math_input != next.files.math_input
 				|| old.hibernate.enabled != next.hibernate.enabled
 				|| old.renderer != next.renderer
+				|| old.stun_servers.is_some() != next.stun_servers.is_some()
 				|| old.tabs != next.tabs;
 			let old_chrome = old.window_chrome();
 			let new_chrome = next.window_chrome();

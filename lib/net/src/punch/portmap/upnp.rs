@@ -14,7 +14,9 @@ use tokio::{
 };
 use url::{Host, Position, Url};
 
-use super::{LIFETIME, Mapping, PortmapError, Protocol, external_ipv4, protocol_error};
+use super::{
+	LIFETIME, LeasePolicy, Mapping, PortmapError, Protocol, external_ipv4, protocol_error,
+};
 
 /// Protocol name used in display and errors.
 pub(super) const NAME: &str = "UPnP";
@@ -58,13 +60,17 @@ pub(super) struct Lease {
 	service: String,
 	lan:     Ipv4Addr,
 	port:    u16,
+	policy:  LeasePolicy,
 }
 
 impl Lease {
-	/// Adds or renews this lease, retrying with a permanent lease if required.
+	/// Adds or renews this lease, retrying with a permanent lease only when
+	/// `policy` allows it.
 	pub(super) async fn add(&self) -> Result<Duration, PortmapError> {
 		match self.add_for(LIFETIME).await {
-			Err(PortmapError::SoapFault { code: 725, .. }) => {
+			Err(PortmapError::SoapFault { code: 725, .. })
+				if self.policy == LeasePolicy::AllowPermanent =>
+			{
 				self.add_for(0).await?;
 				Ok(Duration::ZERO)
 			},
@@ -106,9 +112,20 @@ pub(super) async fn map(
 	gateway: Ipv4Addr,
 	lan: Ipv4Addr,
 	port: u16,
+	policy: LeasePolicy,
 ) -> Result<Mapping, PortmapError> {
 	let location = discover(gateway, lan).await?;
-	let reply = get(&location).await?;
+	map_at(&location, gateway, lan, port, policy).await
+}
+
+async fn map_at(
+	location: &Endpoint,
+	gateway: Ipv4Addr,
+	lan: Ipv4Addr,
+	port: u16,
+	policy: LeasePolicy,
+) -> Result<Mapping, PortmapError> {
+	let reply = get(location).await?;
 	if reply.status != 200 {
 		return Err(PortmapError::Http {
 			status: reply.status,
@@ -116,7 +133,7 @@ pub(super) async fn map(
 		});
 	}
 	let xml = xml_string(reply.body)?;
-	let lease = wan_service(&xml, &location, gateway, lan, port)?;
+	let lease = wan_service(&xml, location, gateway, lan, port, policy)?;
 	let ip = soap(&lease, "GetExternalIPAddress", "", |root| {
 		let address = text(root, "NewExternalIPAddress")
 			.ok_or_else(|| protocol_error(NAME, "response has no external IPv4 address"))?;
@@ -133,7 +150,11 @@ pub(super) async fn map(
 		lease: Some(super::Lease::Upnp(lease)),
 	};
 	if let Err(error) = mapping.renew().await {
-		let _ = mapping.delete().await;
+		if matches!(error, PortmapError::SoapFault { .. }) {
+			mapping.lease = None;
+		} else {
+			let _ = mapping.delete().await;
+		}
 		return Err(error);
 	}
 	Ok(mapping)
@@ -181,6 +202,7 @@ fn wan_service(
 	gateway: Ipv4Addr,
 	lan: Ipv4Addr,
 	port: u16,
+	policy: LeasePolicy,
 ) -> Result<Lease, PortmapError> {
 	let doc = parse_xml(xml)?;
 	let root = doc.root_element();
@@ -198,7 +220,7 @@ fn wan_service(
 				.ok_or_else(|| protocol_error(NAME, "WAN service has no controlURL"))?;
 			let base = text(root, "URLBase");
 			let control = resolve(location, base.as_deref(), &control, gateway)?;
-			return Ok(Lease { control, service: kind.into_owned(), lan, port });
+			return Ok(Lease { control, service: kind.into_owned(), lan, port, policy });
 		}
 	}
 	Err(protocol_error(
@@ -605,5 +627,158 @@ mod tests {
 			resolve(&location, Some("http://127.0.0.1/"), "/ctl", GATEWAY),
 			Err(PortmapError::InvalidUrl(_))
 		));
+	}
+
+	#[tokio::test]
+	async fn permanent_only_upnp_router_rejects_client_and_maps_host() {
+		use std::sync::Arc;
+
+		use parking_lot::Mutex;
+		use tokio::net::TcpListener;
+
+		let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+			.await
+			.expect("bind fake router");
+		let router_port = listener.local_addr().expect("router addr").port();
+		let added: Arc<Mutex<Vec<(u16, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+		let server_added = Arc::clone(&added);
+
+		let server = tokio::spawn(async move {
+			while let Ok((mut stream, _)) = listener.accept().await {
+				let added = Arc::clone(&server_added);
+				tokio::spawn(async move {
+					let mut reader = BufReader::new(&mut stream);
+					let mut head = String::new();
+					let mut content_length = 0_usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+							return;
+						}
+						if let Some((k, v)) = line.split_once(':')
+							&& k.eq_ignore_ascii_case("content-length")
+						{
+							content_length = v.trim().parse().unwrap_or(0);
+						}
+						let done = line == "\r\n";
+						head.push_str(&line);
+						if done {
+							break;
+						}
+					}
+					let mut body_bytes = vec![0; content_length];
+					if content_length > 0 && reader.read_exact(&mut body_bytes).await.is_err() {
+						return;
+					}
+					let body = String::from_utf8_lossy(&body_bytes);
+					let (status, reply_body) = if head.starts_with("GET /desc.xml ") {
+						(
+							"200 OK",
+							String::from(
+								"<?xml version=\"1.0\"?\
+								 ><root><device><serviceList><service><serviceType>urn:schemas-upnp-org:\
+								 service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL></\
+								 service></serviceList></device></root>",
+							),
+						)
+					} else if body.contains("GetExternalIPAddress") {
+						(
+							"200 OK",
+							String::from(
+								"<?xml version=\"1.0\"?><s:Envelope><s:Body><u:\
+								 GetExternalIPAddressResponse \
+								 xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"\
+								 ><NewExternalIPAddress>203.0.113.10</NewExternalIPAddress></u:\
+								 GetExternalIPAddressResponse></s:Body></s:Envelope>",
+							),
+						)
+					} else if body.contains("AddPortMapping") {
+						let doc = parse_xml(&body).expect("valid AddPortMapping XML");
+						let root = doc.root_element();
+						let port: u16 = text(root, "NewExternalPort")
+							.expect("port")
+							.parse()
+							.expect("u16");
+						let duration: u32 = text(root, "NewLeaseDuration")
+							.expect("duration")
+							.parse()
+							.expect("u32");
+						if duration != 0 {
+							(
+								"500 Internal Server Error",
+								String::from(
+									"<?xml version=\"1.0\"?><s:Envelope><s:Body><s:Fault><detail><u:\
+									 UPnPError><errorCode>725</\
+									 errorCode><errorDescription>OnlyPermanentLeasesSupported</\
+									 errorDescription></u:UPnPError></detail></s:Fault></s:Body></s:\
+									 Envelope>",
+								),
+							)
+						} else {
+							added.lock().push((port, duration));
+							(
+								"200 OK",
+								String::from(
+									"<?xml version=\"1.0\"?><s:Envelope><s:Body><u:AddPortMappingResponse \
+									 xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/></s:\
+									 Body></s:Envelope>",
+								),
+							)
+						}
+					} else {
+						(
+							"200 OK",
+							String::from(
+								"<?xml version=\"1.0\"?><s:Envelope><s:Body><u:DeletePortMappingResponse \
+								 xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"/></s:Body></s:\
+								 Envelope>",
+							),
+						)
+					};
+					let response = format!(
+						"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: \
+						 close\r\n\r\n{reply_body}",
+						reply_body.len()
+					);
+					let _ = stream.write_all(response.as_bytes()).await;
+				});
+			}
+		});
+
+		let location =
+			Endpoint::parse(&format!("http://127.0.0.1:{router_port}/desc.xml"), Ipv4Addr::LOCALHOST)
+				.expect("desc URL");
+
+		// A client requires a finite lease: 725 is rejected and nothing is added.
+		let err = map_at(
+			&location,
+			Ipv4Addr::LOCALHOST,
+			Ipv4Addr::LOCALHOST,
+			42424,
+			LeasePolicy::FiniteOnly,
+		)
+		.await
+		.err()
+		.expect("client must reject permanent-only UPnP router");
+		assert!(matches!(err, PortmapError::SoapFault { code: 725, .. }));
+		assert!(added.lock().is_empty(), "client must not add a permanent mapping");
+
+		// A host allows permanent leases on 725-only routers and gets its
+		// mapping.
+		let mapping = map_at(
+			&location,
+			Ipv4Addr::LOCALHOST,
+			Ipv4Addr::LOCALHOST,
+			42425,
+			LeasePolicy::AllowPermanent,
+		)
+		.await
+		.expect("host gets permanent mapping on 725-only router");
+		assert_eq!(mapping.external, SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 42425));
+		assert_eq!(mapping.lifetime, Duration::ZERO);
+		assert_eq!(*added.lock(), [(42425, 0)]);
+		mapping.delete().await.expect("delete host mapping");
+
+		server.abort();
 	}
 }

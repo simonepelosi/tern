@@ -1427,10 +1427,12 @@ impl Dialer {
 		Ok(made)
 	}
 
-	/// Asks the process's relay client, if initialised, to prove its link now.
+	/// Asks the process's relay client, if initialised, to prove its link
+	/// and refresh its NAT discovery now.
 	fn check_relay(&self) {
 		if let Some(client) = &*self.relay.lock() {
 			client.link.check();
+			client.punch.refresh();
 		}
 	}
 }
