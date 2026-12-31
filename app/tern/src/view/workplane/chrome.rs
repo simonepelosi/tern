@@ -40,8 +40,22 @@ use crate::{
 	view::menus,
 };
 
-/// How often the clocks of sheets whose agents work tick (ms).
-const TICK_MS: f64 = 1000.0;
+/// How often the clocks of working sheets under a minute tick (ms), while
+/// [`duration`] shows tenths (`12.3s`).
+const TICK_MS: f64 = 200.0;
+/// How often the clocks of working sheets at or past a minute tick (ms), once
+/// [`duration`] shows whole seconds (`1m 02s`).
+const TICK_SLOW_MS: f64 = 1000.0;
+/// Elapsed threshold at which [`duration`] switches from tenths to whole
+/// seconds.
+const SLOW_AFTER: Duration = Duration::from_secs(60);
+
+/// Clock refresh period for live sheets: 200 ms while any live sheet is under
+/// a minute (where [`duration`] displays tenths), and 1000 ms once all live
+/// sheets display whole seconds.
+const fn tick_interval(sub_minute: bool) -> f64 {
+	if sub_minute { TICK_MS } else { TICK_SLOW_MS }
+}
 /// What a click on a sheet or tile does not go in through: its controls,
 /// its head and its resize grips.
 const CONTROLS: &str = "button, a, input, textarea, select, [role='button'], [role='link'], \
@@ -62,11 +76,16 @@ pub(super) enum Badge {
 #[derive(Debug, Default)]
 pub(super) struct Chrome {
 	/// Pane identities to release when a card leaves this plane.
-	panes:            HashSet<u64>,
+	panes:             HashSet<u64>,
 	/// The tiles whose files their agents just wrote.
-	badges:           HashMap<u64, Badge>,
+	badges:            HashMap<u64, Badge>,
 	/// Ticks the clocks while an agent works.
-	pub(super) timer: Option<TimerId>,
+	pub(super) timer:  Option<TimerId>,
+	/// Whether the window was occluded on the last [`sync`].
+	pub(super) hidden: bool,
+	/// Number of [`sync`] runs on this plane (tests).
+	#[cfg(test)]
+	pub(super) syncs:  usize,
 }
 
 /// Inputs borrowed only while presenting a pane on a plane.
@@ -88,15 +107,18 @@ enum Face {
 struct SheetFace {
 	/// The transcript is expensive to walk. Re-read it only once per screen
 	/// version.
-	facts: Option<(u64, Facts)>,
-	title: String,
+	facts:   Option<(u64, Facts)>,
+	title:   String,
 	/// A completed turn keeps its last elapsed time.
-	time:  String,
-	live:  bool,
-	kind:  String,
-	act:   String,
-	n:     String,
-	arts:  usize,
+	time:    String,
+	/// Current turn's elapsed duration while [`Self::live`], used to choose
+	/// [`TICK_MS`] under a minute vs [`TICK_SLOW_MS`] once in whole seconds.
+	elapsed: Option<Duration>,
+	live:    bool,
+	kind:    String,
+	act:     String,
+	n:       String,
+	arts:    usize,
 }
 
 enum TileKind {
@@ -235,11 +257,6 @@ impl RetainedComponent for Card {
 }
 
 impl Chrome {
-	/// Whether any pane currently wears a card on this Workplane.
-	pub(super) fn has_panes(&self) -> bool {
-		!self.panes.is_empty()
-	}
-
 	/// Takes what it put on the panes away, as its Workplane goes.
 	pub(super) fn release(&self, ui: &mut UiDoc, stage: &Stage, plane: u64) {
 		for &pane in &self.panes {
@@ -316,9 +333,15 @@ pub(super) fn sync(app: &mut Tern, id: u64) {
 	};
 	let view_root = view.root;
 	let mut chrome = std::mem::take(&mut view.chrome);
+	chrome.hidden = ui.occluded();
+	#[cfg(test)]
+	{
+		chrome.syncs += 1;
+	}
 	chrome.prune(ui, stage, id, tab);
 	let now = stencil_time::clock::now();
 	let mut live = false;
+	let mut sub_minute = false;
 	for sheet in &tab.sheets {
 		for pane in sheet.panes() {
 			let (Some(root), Some(block)) = (stage.pane_root(pane), session.pane(pane)) else {
@@ -338,15 +361,18 @@ pub(super) fn sync(app: &mut Tern, id: u64) {
 			} else {
 				ui.mount_component::<Card>(root, props);
 			}
-			live |= matches!(
-				ui.component_state::<Card>(root),
-				Some(Some(Card { face: Face::Sheet(sheet), .. })) if sheet.live
-			);
+			if let Some(Some(Card { face: Face::Sheet(sheet), .. })) = ui.component_state::<Card>(root)
+				&& sheet.live
+			{
+				live = true;
+				sub_minute |= sheet.elapsed.is_none_or(|d| d < SLOW_AFTER);
+			}
 		}
 	}
-	if live && !ui.occluded() {
+	if live && !chrome.hidden {
 		if chrome.timer.is_none() {
-			chrome.timer = Some(ui.after_for(view_root, TICK_MS, move |doc| {
+			let delay = tick_interval(sub_minute);
+			chrome.timer = Some(ui.after_for(view_root, delay, move |doc| {
 				doc.emit(view_root, super::WorkplaneAction::TickChrome);
 			}));
 		}
@@ -458,8 +484,13 @@ impl SheetFace {
 		// A document outlives its program as that left it.
 		self.live =
 			block.alive() && (block.working() || facts.working.is_some() || facts.running > 0);
-		if let Some(since) = block.signals.since.filter(|_| self.live) {
-			self.time = duration(Duration::try_from(now.duration_since(since)).unwrap_or_default());
+		self.elapsed = block
+			.signals
+			.since
+			.filter(|_| self.live)
+			.map(|since| Duration::try_from(now.duration_since(since)).unwrap_or_default());
+		if let Some(elapsed) = self.elapsed {
+			self.time = duration(elapsed);
 		}
 		self.act = if self.live && facts.running > 0 {
 			tr!("stage.workplane.waiting_on", count = facts.running)
@@ -675,5 +706,21 @@ mod tests {
 				"c": [{ "id": "r.0", "k": "md", "p": { "text": "Done." } }] }],
 		]));
 		assert_eq!(facts, Facts::default());
+	}
+
+	#[test]
+	fn live_sheet_clock_interval_matches_duration_precision_boundary() {
+		let under = SLOW_AFTER - Duration::from_millis(100);
+		assert!(
+			duration(under).contains('.'),
+			"durations below SLOW_AFTER show tenths and need the fast tick: {}",
+			duration(under)
+		);
+		assert!(
+			!duration(SLOW_AFTER).contains('.'),
+			"durations at SLOW_AFTER show whole seconds and can tick at 1 Hz: {}",
+			duration(SLOW_AFTER)
+		);
+		assert!(tick_interval(true) < tick_interval(false));
 	}
 }

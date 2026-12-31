@@ -792,26 +792,23 @@ fn mount(
 	let threads = threads::Threads::mount(ui, world);
 	input::install(ui, root, id);
 	ui.on_action::<WorkplaneAction>(root, move |doc, action| {
-		let action = *action;
-		if matches!(action, WorkplaneAction::TickChrome) {
-			// Periodic clock tick patches only card components; avoid marking
-			// the entire window stale via untracked `defer`.
-			super::defer_tracked(doc, move |app| {
-				if let Some(view) = app.stage.registered_mut::<WorkplaneView>(id) {
-					view.chrome.timer = None;
-				}
-				if shown(app) == Some(id) {
-					chrome::sync(app, id);
-				}
-			});
-			return true;
+		match *action {
+			WorkplaneAction::TickChrome => {
+				// Periodic clock tick patches only card components; avoid
+				// marking the entire window stale via untracked `defer`.
+				super::defer_tracked(doc, move |app| {
+					if let Some(view) = app.stage.registered_mut::<WorkplaneView>(id) {
+						view.chrome.timer = None;
+					}
+					if shown(app) == Some(id) {
+						chrome::sync(app, id);
+					}
+				});
+			},
+			WorkplaneAction::Measure => super::defer(doc, move |app| measure(app, id)),
+			WorkplaneAction::ShowHint => super::defer(doc, move |app| show_hint(app, id)),
+			WorkplaneAction::SaveCamera => super::defer(doc, move |app| save_camera(app, id)),
 		}
-		super::defer(doc, move |app| match action {
-			WorkplaneAction::Measure => measure(app, id),
-			WorkplaneAction::ShowHint => show_hint(app, id),
-			WorkplaneAction::SaveCamera => save_camera(app, id),
-			WorkplaneAction::TickChrome => unreachable!(),
-		});
 		true
 	});
 	ui.after_layout(root, move |doc| {
@@ -1426,11 +1423,9 @@ pub fn tick(app: &mut Tern) -> bool {
 	{
 		if Some(id) == active
 			&& let Some(view) = app.stage.registered::<WorkplaneView>(id)
+			&& view.chrome.hidden != occluded
 		{
-			let has_timer = view.chrome.timer.is_some();
-			if (occluded && has_timer) || (!occluded && !has_timer && view.chrome.has_panes()) {
-				chrome::sync(app, id);
-			}
+			chrome::sync(app, id);
 		}
 		// The camera first: the surface's recede and the rings' cards
 		// follow where it is this frame.
@@ -1895,5 +1890,71 @@ mod tests {
 		assert!(!away(999.0 + SIGHT, 0.0) && away(1001.0 + SIGHT, 0.0), "the right edge");
 		assert!(!away(0.0, 1.0 - tall - SIGHT) && away(0.0, -1.0 - tall - SIGHT), "the top edge");
 		assert!(!away(0.0, 599.0 + SIGHT) && away(0.0, 601.0 + SIGHT), "the bottom edge");
+	}
+
+	#[test]
+	fn idle_visible_workplane_tick_does_not_resync_chrome() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let mut app = Tern::new(crate::session::Session::new(
+			crate::settings::Settings::default(),
+			dir.path().to_path_buf(),
+			true,
+		));
+		let sheet = app.session.focus_id().expect("initial shell pane");
+		let plane = app.session.new_workplane();
+		assert!(app.session.lay(sheet, plane, None), "lay idle shell sheet on plane");
+		app.render();
+
+		let before = app
+			.stage
+			.registered::<WorkplaneView>(plane)
+			.expect("mounted plane")
+			.chrome
+			.syncs;
+		for _ in 0..100 {
+			tick(&mut app);
+		}
+		let after_idle = app
+			.stage
+			.registered::<WorkplaneView>(plane)
+			.expect("mounted plane")
+			.chrome
+			.syncs;
+		assert_eq!(after_idle, before, "idle ticks must not re-sync chrome");
+
+		// Flipping occlusion syncs once on each edge and stays quiet after.
+		app.ui.set_occluded(true);
+		tick(&mut app);
+		let after_hide = app
+			.stage
+			.registered::<WorkplaneView>(plane)
+			.expect("mounted plane")
+			.chrome
+			.syncs;
+		assert_eq!(after_hide, before + 1, "hiding syncs once");
+		for _ in 0..10 {
+			tick(&mut app);
+		}
+		assert_eq!(
+			app.stage
+				.registered::<WorkplaneView>(plane)
+				.unwrap()
+				.chrome
+				.syncs,
+			after_hide,
+			"repeated occluded ticks stay quiet"
+		);
+
+		app.ui.set_occluded(false);
+		tick(&mut app);
+		assert_eq!(
+			app.stage
+				.registered::<WorkplaneView>(plane)
+				.unwrap()
+				.chrome
+				.syncs,
+			after_hide + 1,
+			"returning from occlusion syncs once"
+		);
 	}
 }

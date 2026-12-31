@@ -172,6 +172,8 @@ pub struct Git {
 	/// Pending auto-fetch check timer, armed only while auto-fetch is enabled
 	/// and at least one repository or local fast-forward target exists.
 	fetch_timer: Option<TimerId>,
+	/// Whether the window was occluded on the last [`sync_timers`].
+	hidden:      bool,
 }
 
 /// An operation [`run_undoable`] started, until it lands.
@@ -919,9 +921,7 @@ fn refresh_changed(app: &mut Tern) {
 /// returns whether another frame is wanted.
 pub fn tick(app: &mut Tern, now_ms: f64) -> bool {
 	let _span = tracing::trace_span!("git_tick").entered();
-	if app.ui.occluded() && app.git.poll_timer.is_some() {
-		sync_timers(app);
-	} else if !app.ui.occluded() && app.session.window_focused && app.git.poll_timer.is_none() {
+	if app.git.hidden != app.ui.occluded() {
 		sync_timers(app);
 	}
 	let mut more = false;
@@ -1012,7 +1012,9 @@ fn poll_shown(app: &mut Tern) {
 /// blurred, occluded, or git-less window stays completely timer-free.
 fn sync_timers(app: &mut Tern) {
 	let owner = app.stage.root();
-	let want_poll = app.session.window_focused && !app.ui.occluded() && !shown_roots(app).is_empty();
+	let hidden = app.ui.occluded();
+	app.git.hidden = hidden;
+	let want_poll = app.session.window_focused && !hidden && !shown_roots(app).is_empty();
 	if want_poll {
 		if app.git.poll_timer.is_none() {
 			app.git.poll_timer = Some(app.ui.after_for(owner, POLL_MS, move |doc| {
@@ -1725,13 +1727,39 @@ mod tests {
 	#[test]
 	fn git_poll_timer_cancels_on_blur_and_occlusion() {
 		let dir = tempfile::tempdir().expect("a directory");
+		init(dir.path());
 		let mut app = app_in(dir.path().to_path_buf());
 		app.session.window_focused = true;
 		app.render();
 		assert!(app.git.poll_timer.is_none(), "no poll timer without visible git views");
 
-		// Even when auto-fetch is configured, no timer runs while no repos or
-		// fast-forward targets require it, and enabling fast-forward arms it.
+		open(&mut app);
+		app.render();
+		assert!(app.git.poll_timer.is_some(), "poll timer arms while a git block is visible");
+
+		stencil_window::Doc::window_focus(&mut app, false);
+		assert!(app.git.poll_timer.is_none(), "blurring cancels the poll timer");
+
+		stencil_window::Doc::window_focus(&mut app, true);
+		assert!(app.git.poll_timer.is_some(), "refocusing re-arms the poll timer");
+
+		app.ui.set_occluded(true);
+		tick(&mut app, 16.0);
+		assert!(app.git.poll_timer.is_none(), "occlusion cancels the poll timer");
+
+		app.ui.set_occluded(false);
+		tick(&mut app, 32.0);
+		assert!(app.git.poll_timer.is_some(), "returning from occlusion re-arms the poll timer");
+	}
+
+	#[test]
+	fn git_auto_fetch_timer_arms_only_when_needed() {
+		let dir = tempfile::tempdir().expect("a directory");
+		let mut app = app_in(dir.path().to_path_buf());
+		app.session.window_focused = true;
+		app.render();
+		assert!(app.git.fetch_timer.is_none(), "no auto-fetch timer by default");
+
 		app.session.settings.git.auto_fetch_minutes = 5;
 		let git_cfg = app.session.settings.git.clone();
 		app.session.repos.configure(&git_cfg);
@@ -1740,6 +1768,7 @@ mod tests {
 			app.git.fetch_timer.is_none(),
 			"no auto-fetch timer when fast-forward is off and no repos are open"
 		);
+
 		app.session.settings.git.fast_forward_default = true;
 		let git_cfg = app.session.settings.git.clone();
 		app.session.repos.configure(&git_cfg);
@@ -1750,16 +1779,11 @@ mod tests {
 			"auto-fetch timer arms when fast-forward and interval are active"
 		);
 
-		// Disabling auto-fetch cancels the timer cleanly.
 		app.session.settings.git.auto_fetch_minutes = 0;
 		let git_cfg = app.session.settings.git.clone();
 		app.session.repos.configure(&git_cfg);
 		app.render();
 		assert!(app.git.fetch_timer.is_none(), "disabling auto-fetch cancels timer");
-
-		// Blurring cancels any armed poll timer.
-		window_focus(&mut app, false);
-		assert!(app.git.poll_timer.is_none());
 	}
 
 	/// The window's `n`th element matching `selector`, once there is one.
