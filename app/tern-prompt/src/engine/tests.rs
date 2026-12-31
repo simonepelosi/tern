@@ -528,3 +528,43 @@ fn env_keys_cover_the_catalog() {
 	}
 	assert!(keys.is_sorted_by(|a, b| a < b));
 }
+
+#[test]
+fn pausing_timers_stops_periodic_wakes_and_resuming_recomputes() {
+	static TICKS: AtomicUsize = AtomicUsize::new(0);
+	static TICK: Probe = Probe {
+		name:    "tick",
+		watch:   Watch { every: Some(Duration::from_millis(20)), ..Watch::NONE },
+		compute: |_| text(TICKS.fetch_add(1, Ordering::SeqCst).to_string()),
+	};
+	let (engine, _wakes) = engine(vec![&TICK]);
+	engine.open(1, vec!["tick".into()]);
+	engine.observe(1, Path::new("/"), &state(), true);
+	wait_count(&TICKS, 2);
+
+	engine.set_timers_active(1, false);
+	let paused_at = TICKS.load(Ordering::SeqCst);
+	thread::sleep(Duration::from_millis(160));
+	assert!(TICKS.load(Ordering::SeqCst) <= paused_at + 1, "periodic ticks must stop while paused");
+
+	let before_resume = TICKS.load(Ordering::SeqCst);
+	engine.set_timers_active(1, true);
+	wait_count(&TICKS, before_resume + 2);
+}
+
+#[test]
+fn time_cadence_override_slows_time_segment_ticks() {
+	static TICKS: AtomicUsize = AtomicUsize::new(0);
+	static TIME: Probe = Probe {
+		name:    "time",
+		watch:   Watch { every: Some(Duration::from_millis(20)), ..Watch::NONE },
+		compute: |_| text(TICKS.fetch_add(1, Ordering::SeqCst).to_string()),
+	};
+	let (engine, _wakes) = engine(vec![&TIME]);
+	engine.open(1, vec!["time".into()]);
+	engine.set_time_cadence(1, Some(Duration::from_secs(60)));
+	engine.observe(1, Path::new("/"), &state(), true);
+	wait_count(&TICKS, 1);
+	thread::sleep(Duration::from_millis(120));
+	assert_eq!(TICKS.load(Ordering::SeqCst), 1, "60 s cadence must not tick every 20 ms");
+}

@@ -52,6 +52,19 @@ pub fn prompt_env() -> (String, String) {
 	(String::from(PROMPT_ENV), Engine::env_keys().join(":"))
 }
 
+/// Periodic cadence for the `time` segment under `config`: 1 s when the clock
+/// displays seconds, 60 s otherwise (aligned to minute boundaries by the
+/// engine).
+fn time_cadence(config: &PromptConfig) -> Option<std::time::Duration> {
+	match config.resolve().clock {
+		stencil_term::prompt_bar::design::Clock::H24Seconds => {
+			Some(std::time::Duration::from_secs(1))
+		},
+		stencil_term::prompt_bar::design::Clock::H24
+		| stencil_term::prompt_bar::design::Clock::H12 => Some(std::time::Duration::from_secs(60)),
+	}
+}
+
 /// A control file's content for `config`: `<style>\t<columns>\n`, the
 /// style's name and the blank columns its prompt takes
 /// ([`PromptConfig::prompt_columns`]: the frame's start and the prompt
@@ -208,6 +221,7 @@ impl Prompts {
 			engine.close(pane);
 		}
 		engine.open(pane, config.elements());
+		engine.set_time_cadence(pane, time_cadence(config));
 		engine.observe(pane, cwd, &ShellState::default(), false);
 	}
 
@@ -246,6 +260,16 @@ impl Prompts {
 		}
 		if let Some(engine) = &self.engine {
 			engine.set_elements(pane, config.elements());
+			engine.set_time_cadence(pane, time_cadence(config));
+		}
+	}
+
+	/// Sets whether periodic (`Watch::every`) prompt timers run for `pane`
+	/// (paused when the pane is unseen or its prompt bar is down while a
+	/// command runs).
+	pub fn set_timers_active(&self, pane: u64, active: bool) {
+		if let Some(engine) = &self.engine {
+			engine.set_timers_active(pane, active);
 		}
 	}
 

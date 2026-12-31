@@ -694,11 +694,12 @@ impl Daemon {
 					.unseen
 					.insert(pane, live.as_ref().map(|(key, _)| *key));
 			}
-			let Some((_, sf)) = live else {
-				continue;
-			};
-			let event = serde_json::json!({"ev": "visible", "sf": sf, "visible": seen});
-			p.term.respond(|s| s.surface_event(&event));
+			let prompt_up = p.term.screen().prompt_bar_up();
+			if let Some((_, sf)) = live {
+				let event = serde_json::json!({"ev": "visible", "sf": sf, "visible": seen});
+				p.term.respond(|s| s.surface_event(&event));
+			}
+			self.prompts.set_timers_active(pane, seen && prompt_up);
 		}
 	}
 

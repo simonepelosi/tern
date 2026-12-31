@@ -2004,6 +2004,8 @@ impl Daemon {
 		};
 		if let Some((state, new_prompt)) = observed {
 			self.prompt_observe(id, state, new_prompt);
+		} else if !shadow {
+			self.sync_prompt_timers(id);
 		}
 		let Some(pane) = self.panes.get_mut(&id) else {
 			return;

@@ -166,20 +166,27 @@ enum Done {
 /// One pane.
 struct Pane {
 	/// The segments it shows, in layout order.
-	shown:   Vec<usize>,
-	cwd:     Option<PathBuf>,
-	state:   Arc<ShellState>,
+	shown:         Vec<usize>,
+	/// Whether periodic (`Watch::every`) timers should run for this pane
+	/// (paused when no window shows the pane or while a command is running).
+	timers_active: bool,
+	/// Optional override for the `time` segment's periodic cadence (e.g. 60 s
+	/// when the prompt clock hides seconds, `None` to use the segment's
+	/// default 1 s).
+	time_every:    Option<Duration>,
+	cwd:           Option<PathBuf>,
+	state:         Arc<ShellState>,
 	/// Every value as computed.
-	work:    Values,
+	work:          Values,
 	/// What `drain` hands out: `work`, except while directory-dependent
 	/// values for a new directory are still settling.
-	public:  Arc<Values>,
+	public:        Arc<Values>,
 	/// What `drain` handed out last.
-	drained: Option<Arc<Values>>,
-	dirty:   bool,
-	hold:    Option<Hold>,
+	drained:       Option<Arc<Values>>,
+	dirty:         bool,
+	hold:          Option<Hold>,
 	/// Per-segment state, indexed by catalog position.
-	segs:    Vec<Option<SegState>>,
+	segs:          Vec<Option<SegState>>,
 }
 
 /// Directory-dependent values settling after a directory change.
@@ -332,6 +339,8 @@ impl Engine {
 		let mut st = self.shared.state.lock();
 		let old = st.panes.insert(pane, Pane {
 			shown,
+			timers_active: true,
+			time_every: None,
 			cwd: None,
 			state: Arc::default(),
 			work,
@@ -486,6 +495,69 @@ impl Engine {
 		drop(guard);
 		if wake {
 			shared.wake.wake();
+		}
+	}
+
+	/// Sets whether `pane`'s periodic (`Watch::every`) timers are active.
+	/// Pausing stops periodic wakeups (e.g. for hidden panes or while a
+	/// command is running); resuming recomputes periodic segments once and
+	/// re-arms their timers.
+	pub fn set_timers_active(&self, pane: u64, active: bool) {
+		let shared = &*self.shared;
+		let mut guard = shared.state.lock();
+		let st = &mut *guard;
+		let Some(p) = st.panes.get_mut(&pane) else {
+			return;
+		};
+		if p.timers_active == active {
+			return;
+		}
+		p.timers_active = active;
+		if !active {
+			for seg in p.segs.iter_mut().flatten() {
+				seg.timer = 0;
+			}
+			return;
+		}
+		let started = p.cwd.is_some();
+		if !started {
+			return;
+		}
+		let periodic: Vec<usize> = p
+			.shown
+			.iter()
+			.copied()
+			.filter(|&seg| shared.watches[seg].every.is_some())
+			.collect();
+		for seg in periodic {
+			st.request(shared, pane, seg, None);
+			st.arm_every(shared, pane, seg);
+		}
+	}
+
+	/// Overrides the `time` segment's periodic tick cadence for `pane` (for
+	/// example `Some(Duration::from_secs(60))` when the clock omits seconds).
+	pub fn set_time_cadence(&self, pane: u64, every: Option<Duration>) {
+		let shared = &*self.shared;
+		let mut guard = shared.state.lock();
+		let st = &mut *guard;
+		let Some(&time_seg) = shared.by_name.get("time") else {
+			return;
+		};
+		let Some(p) = st.panes.get_mut(&pane) else {
+			return;
+		};
+		if p.time_every == every {
+			return;
+		}
+		p.time_every = every;
+		if p.cwd.is_some() && p.shown.contains(&time_seg) {
+			if p.timers_active {
+				st.request(shared, pane, time_seg, None);
+				st.arm_every(shared, pane, time_seg);
+			} else if let Some(s) = p.seg_mut(time_seg) {
+				s.timer = 0;
+			}
 		}
 	}
 
@@ -854,10 +926,25 @@ impl State {
 
 	/// Arms `seg`'s `every` timer for `pane` (replacing an armed one).
 	fn arm_every(&mut self, shared: &Shared, pane: u64, seg: usize) {
-		let Some(every) = shared.watches[seg].every.filter(|e| !e.is_zero()) else {
+		let Some(p) = self.panes.get_mut(&pane) else {
 			return;
 		};
-		let Some(s) = self.panes.get_mut(&pane).and_then(|p| p.seg_mut(seg)) else {
+		if !p.timers_active {
+			if let Some(s) = p.seg_mut(seg) {
+				s.timer = 0;
+			}
+			return;
+		}
+		let is_time = shared.by_name.get("time") == Some(&seg);
+		let raw_every = if is_time {
+			p.time_every.or(shared.watches[seg].every)
+		} else {
+			shared.watches[seg].every
+		};
+		let Some(every) = raw_every.filter(|e| !e.is_zero()) else {
+			return;
+		};
+		let Some(s) = p.seg_mut(seg) else {
 			return;
 		};
 		self.next_gen += 1;
