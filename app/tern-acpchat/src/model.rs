@@ -613,19 +613,37 @@ impl ToolStatus {
 	}
 }
 
+/// Most bytes retained in [`TermBuf::output`] per tool call (head trimmed on
+/// UTF-8 boundaries when streaming output exceeds this cap).
+pub const MAX_TERM_BUF_BYTES: usize = 512 << 10;
+
 /// Terminal output an agent streams in a tool's `_meta` (`terminal_info`,
 /// `terminal_output`, `terminal_exit`: the Zed convention), kept for display.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TermBuf {
 	/// The terminal's id.
 	pub id:     String,
-	/// Everything it printed.
+	/// Everything it printed (capped at [`MAX_TERM_BUF_BYTES`]).
 	pub output: String,
 	/// Its exit code, once it exited.
 	pub exit:   Option<i32>,
 	/// Whether it exited, also when no exit code came (Claude reports none
 	/// for a command that went to the background).
 	pub ended:  bool,
+}
+
+impl TermBuf {
+	/// Appends `data`, keeping at most [`MAX_TERM_BUF_BYTES`] of the tail on a
+	/// valid UTF-8 boundary.
+	pub fn push_output(&mut self, data: &str) {
+		self.output.push_str(data);
+		if self.output.len() > MAX_TERM_BUF_BYTES {
+			let cut = self
+				.output
+				.ceil_char_boundary(self.output.len() - MAX_TERM_BUF_BYTES);
+			self.output.drain(..cut);
+		}
+	}
 }
 
 /// One tool call, merged from `tool_call` and its `tool_call_update`s.
@@ -682,6 +700,10 @@ pub struct Tool {
 	/// A state note the card shows (`disconnected`: a subagent whose session
 	/// ended without a result, `needs input`: one waiting for the user).
 	pub note:       Option<&'static str>,
+	/// Bumped whenever this call, one of its nested children, its terminal, or
+	/// its fold state changes so [`crate::view::Main`] reuses unchanged tool
+	/// subtrees across streaming chunks.
+	pub rev:        u64,
 }
 
 impl Tool {
@@ -708,6 +730,7 @@ impl Tool {
 			term: None,
 			images: Vec::new(),
 			note: None,
+			rev: 0,
 		}
 	}
 

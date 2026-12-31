@@ -1680,3 +1680,80 @@ fn preempted_turn_ends_without_abort_error_and_cancels_open_tools() {
 	let nodes = render(&t);
 	assert!(with_role(&nodes[1], "omp.assistant.abort").is_empty());
 }
+
+#[test]
+fn term_buf_caps_output_on_utf8_boundary_and_terminal_changed_indexes_in_o1() {
+	let mut t = Transcript::new();
+	t.submit("run", 0, 1_000);
+	let long_chunk = "é".repeat(crate::model::MAX_TERM_BUF_BYTES);
+	apply(
+		&mut t,
+		json!({
+			"sessionUpdate": "tool_call",
+			"toolCallId": "c1",
+			"kind": "execute",
+			"status": "in_progress",
+			"title": "big",
+			"content": [{"type": "terminal", "terminalId": "term-42"}],
+			"_meta": {"terminal_output": {"terminal_id": "term-42", "data": long_chunk}}
+		}),
+		1_100,
+	);
+	let tool = t.tool("c1").expect("tool");
+	let out = &tool.term.as_ref().expect("term").output;
+	assert!(out.len() <= crate::model::MAX_TERM_BUF_BYTES);
+	assert!(out.ends_with('é'));
+
+	let rev_before = t.items()[1].rev;
+	let tool_rev_before = t.tool("c1").unwrap().rev;
+	t.terminal_changed("term-42");
+	assert_eq!(t.items()[1].rev, rev_before + 1);
+	assert_eq!(t.tool("c1").unwrap().rev, tool_rev_before + 1);
+	// Unrelated terminal id leaves revisions untouched.
+	t.terminal_changed("term-unknown");
+	assert_eq!(t.items()[1].rev, rev_before + 1);
+}
+
+#[test]
+fn identical_tool_update_content_skips_reuploading_images() {
+	let mut t = Transcript::new();
+	t.submit("img", 0, 1_000);
+	let uploads = std::cell::Cell::new(0usize);
+	let mut upload = |_bytes: Vec<u8>, _mime: &str| {
+		let n = uploads.get() + 1;
+		uploads.set(n);
+		Some(format!("blob-{n}"))
+	};
+	let img_content = json!([{
+		"type": "content",
+		"content": {
+			"type": "image",
+			"mimeType": "image/png",
+			"data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+		}
+	}]);
+	let call: acp::SessionUpdate = serde_json::from_value(json!({
+		"sessionUpdate": "tool_call",
+		"toolCallId": "img1",
+		"kind": "read",
+		"status": "in_progress",
+		"title": "Read image",
+		"content": img_content,
+	}))
+	.unwrap();
+	t.apply(call, 1_100, &mut upload);
+	assert_eq!(uploads.get(), 1);
+
+	// Re-sending the exact same content during a status update skips
+	// re-uploading.
+	let patch: acp::SessionUpdate = serde_json::from_value(json!({
+		"sessionUpdate": "tool_call_update",
+		"toolCallId": "img1",
+		"status": "completed",
+		"content": img_content,
+	}))
+	.unwrap();
+	t.apply(patch, 1_200, &mut upload);
+	assert_eq!(uploads.get(), 1, "unchanged tool content must not re-upload images");
+	assert_eq!(t.tool("img1").unwrap().image(0), Some("blob-1"));
+}

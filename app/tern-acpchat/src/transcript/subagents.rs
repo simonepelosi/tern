@@ -658,16 +658,14 @@ impl Transcript {
 				_ => false,
 			}
 		};
-		let entries: Vec<usize> = self
+		let calls: Vec<String> = self
 			.tools
-			.iter()
-			.filter(|(call, _)| self.tool(call).is_some_and(names))
-			.map(|(_, loc)| loc.entry)
+			.keys()
+			.filter(|call| self.tool(call).is_some_and(names))
+			.cloned()
 			.collect();
-		for entry in entries {
-			if let Some(item) = self.items.get_mut(entry) {
-				item.rev += 1;
-			}
+		for call in calls {
+			let _ = self.with_tool(&call, |_| {});
 		}
 	}
 

@@ -108,6 +108,31 @@ fn read_run(blocks: &[Block]) -> Vec<&Tool> {
 		.collect()
 }
 
+/// Cached settled tool-call subtrees within one turn entry so streaming
+/// text/tool chunks reuse unchanged tool `Node<Msg>` instances by `Arc`
+/// identity (allowing `tern-sdk`'s reconciler to skip them in O(1)).
+#[derive(Default)]
+pub struct ToolCache {
+	/// `cwd` the cached nodes were formatted against.
+	cwd:      std::path::PathBuf,
+	/// Global expand-all state the cached nodes were built with.
+	expanded: bool,
+	/// Cached single-tool blocks: `tool.id -> (tool.rev, Node)`.
+	singles:  stencil_hash::HashMap<String, (u64, Node<Msg>)>,
+}
+
+impl ToolCache {
+	/// Clears cached nodes when global formatting inputs (`cwd`, expand-all)
+	/// changed.
+	fn sync_context(&mut self, cwd: &std::path::Path, expanded: bool) {
+		if self.cwd != cwd || self.expanded != expanded {
+			self.cwd = cwd.to_path_buf();
+			self.expanded = expanded;
+			self.singles.clear();
+		}
+	}
+}
+
 /// The `main` blocks of entry `index` (`item`): one keyed `key` (its id is
 /// `main.<key>`), or a turn's ([`turn`]).
 pub fn entry(
@@ -117,9 +142,12 @@ pub fn entry(
 	key: &str,
 	cx: &Context<'_>,
 	assignments: impl Iterator<Item = (usize, Node<Msg>)>,
+	tool_cache: Option<&mut ToolCache>,
 ) -> Vec<Node<Msg>> {
 	let node = match &item.entry {
-		Entry::Turn(turn) => return self::turn(transcript, turn, item.id, key, cx, assignments),
+		Entry::Turn(turn) => {
+			return self::turn(transcript, turn, item.id, key, cx, assignments, tool_cache);
+		},
 		Entry::Welcome => super::welcome::node(key, cx),
 		Entry::News(None) => return assignments.map(|(_, node)| node).collect(),
 		Entry::News(Some(notes)) => super::news::node(transcript, notes, item.id, key),
@@ -244,8 +272,12 @@ fn turn(
 	key: &str,
 	cx: &Context<'_>,
 	assignments: impl Iterator<Item = (usize, Node<Msg>)>,
+	mut tool_cache: Option<&mut ToolCache>,
 ) -> Vec<Node<Msg>> {
 	let live = turn.status == TurnStatus::Live;
+	if let Some(cache) = tool_cache.as_deref_mut() {
+		cache.sync_context(cx.cwd, transcript.folds.expanded());
+	}
 	let tcx = tools::Cx::new(cx, transcript, &transcript.folds);
 	let mut out = Layout {
 		turn:   key,
@@ -312,7 +344,29 @@ fn turn(
 			},
 			Block::Image(blob) => out.part(at, ui::image().key(block_key).blob(blob.as_str()).into()),
 			Block::Attachment(a) => out.part(at, attachment(a, block_key)),
-			Block::Tool(tool) => out.block(tools::node(tool, &tcx)),
+			Block::Tool(tool) => {
+				// Settled tools (and tools whose children/terminals didn't
+				// bump `tool.rev`) reuse their cached `Node<Msg>` directly.
+				// Running tools may embed `cx.now - started` ages, so only
+				// settled calls are cached across timestamps.
+				let cacheable = tool.status.settled() && tool.children.is_empty();
+				let node = if cacheable && let Some(cache) = tool_cache.as_deref_mut() {
+					if let Some((rev, cached)) = cache.singles.get(&tool.id)
+						&& *rev == tool.rev
+					{
+						cached.clone()
+					} else {
+						let built = tools::node(tool, &tcx);
+						cache
+							.singles
+							.insert(tool.id.clone(), (tool.rev, built.clone()));
+						built
+					}
+				} else {
+					tools::node(tool, &tcx)
+				};
+				out.block(node);
+			},
 			Block::Plan(entries) => {
 				out.block(tools::plan(entries, entry, live, transcript.fold(&format!("plan-{entry}"))));
 			},

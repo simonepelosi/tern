@@ -95,7 +95,8 @@ pub struct Context<'a> {
 	pub logo:     Option<&'a str>,
 }
 
-/// The `main` region's nodes, cached per entry revision.
+/// The `main` region's nodes, cached per entry revision and per-tool node
+/// within active turns so streaming chunks reuse unchanged tool subtrees.
 #[derive(Default)]
 pub struct Main {
 	/// `(id, rev)` of the entry each of `blocks` was built from, in order.
@@ -108,6 +109,9 @@ pub struct Main {
 	native:     Option<(u64, u64)>,
 	/// Each entry's blocks, in transcript order.
 	blocks:     Vec<Vec<Node<Msg>>>,
+	/// Per-entry cached tool-call `Node<Msg>` subtrees `(tool_rev, node)`,
+	/// allowing O(1) pointer reuse inside a long streaming turn.
+	tool_cache: HashMap<u64, transcript::ToolCache>,
 	/// The `main` root over `blocks`, rebuilt only when one of them changes.
 	root:       Option<Node<Msg>>,
 	/// The name, version and logo the welcome card was built with.
@@ -223,7 +227,6 @@ impl Main {
 		let tail_rev = child.map_or(0, Observed::tail_rev);
 		let mut changed = !same || self.tail_rev != tail_rev;
 		self.tail_rev = tail_rev;
-		let render = |index, item| entry_blocks(transcript, index, item, cx, child);
 		if same {
 			for (index, item) in items.iter().enumerate() {
 				if stale(item, self.built[index].1) {
@@ -231,7 +234,9 @@ impl Main {
 					{
 						self.rebuilt += 1;
 					}
-					self.blocks[index] = render(index, item);
+					let cache = matches!(item.entry, Entry::Turn(_))
+						.then(|| self.tool_cache.entry(item.id).or_default());
+					self.blocks[index] = entry_blocks(transcript, index, item, cx, child, cache);
 					self.built[index].1 = item.rev;
 					changed = true;
 				}
@@ -251,12 +256,17 @@ impl Main {
 						{
 							self.rebuilt += 1;
 						}
-						render(index, item)
+						let cache = matches!(item.entry, Entry::Turn(_))
+							.then(|| self.tool_cache.entry(item.id).or_default());
+						entry_blocks(transcript, index, item, cx, child, cache)
 					},
 				};
 				self.built.push((item.id, item.rev));
 				self.blocks.push(blocks);
 			}
+			self
+				.tool_cache
+				.retain(|id, _| self.built.iter().any(|&(live, _)| live == *id));
 		}
 		match &self.root {
 			Some(root) if !changed => root.clone(),
@@ -299,6 +309,7 @@ fn entry_blocks(
 	item: &Item,
 	cx: &Context<'_>,
 	child: Option<Observed<'_>>,
+	tool_cache: Option<&mut transcript::ToolCache>,
 ) -> Vec<Node<Msg>> {
 	transcript::entry(
 		transcript,
@@ -307,6 +318,7 @@ fn entry_blocks(
 		&format!("e{}", item.id),
 		cx,
 		assignments(child, index),
+		tool_cache,
 	)
 }
 
@@ -827,5 +839,70 @@ mod tests {
 			assert_eq!(main.rebuilt, 1, "a streamed chunk rebuilds only the live turn");
 			assert_eq!(root.child_nodes().len(), entries);
 		}
+	}
+
+	#[test]
+	fn settled_tool_nodes_reuse_cached_subtrees_across_streaming_chunks() {
+		let mut t = Transcript::new();
+		t.submit("work", 0, 1_000);
+		let call: acp::SessionUpdate = serde_json::from_value(json!({
+			"sessionUpdate": "tool_call",
+			"toolCallId": "t1",
+			"kind": "execute",
+			"status": "completed",
+			"title": "echo hi",
+			"rawInput": {"command": "echo hi"},
+		}))
+		.unwrap();
+		t.apply(call, 1_100, &mut |_, _| None);
+
+		let lookup = |_: &str| None;
+		let mut main = Main::new();
+		let cx1 = Context {
+			cwd:      Path::new("/work/app"),
+			now:      2_000,
+			terminal: &lookup,
+			name:     "Agent",
+			version:  "",
+			logo:     None,
+		};
+		let r1 = main.nodes(&t, &cx1);
+		let tool1 = r1
+			.child_nodes()
+			.iter()
+			.find(|n| n.kind() == "tool")
+			.expect("tool node")
+			.clone();
+
+		// Streaming a text chunk rebuilds the live turn but reuses the settled
+		// tool's Node Arc.
+		let chunk: acp::SessionUpdate = serde_json::from_value(json!({
+			"sessionUpdate": "agent_message_chunk",
+			"content": {"type": "text", "text": "Done."},
+		}))
+		.unwrap();
+		t.apply(chunk, 1_200, &mut |_, _| None);
+		let cx2 = Context { now: 3_000, ..cx1 };
+		let r2 = main.nodes(&t, &cx2);
+		let tool2 = r2
+			.child_nodes()
+			.iter()
+			.find(|n| n.kind() == "tool")
+			.expect("tool node")
+			.clone();
+		assert_eq!(
+			tool1.props(),
+			tool2.props(),
+			"settled tool node preserved across streaming chunks"
+		);
+		// Toggling the tool invalidates its cached node.
+		t.toggle("t1", false);
+		let r3 = main.nodes(&t, &cx2);
+		let tool3 = r3
+			.child_nodes()
+			.iter()
+			.find(|n| n.kind() == "tool")
+			.expect("tool node");
+		assert_eq!(tool3.props()["collapsed"], json!(false));
 	}
 }

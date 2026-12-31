@@ -492,6 +492,11 @@ impl Folds {
 			.or_else(|| self.expanded.then_some(false))
 	}
 
+	/// Whether Expand all is currently active.
+	pub const fn expanded(&self) -> bool {
+		self.expanded
+	}
+
 	fn expand_all(&mut self) -> bool {
 		self.expanded = !self.expanded;
 		self.overrides.clear();
@@ -524,6 +529,9 @@ pub struct Transcript {
 	submission:    Option<usize>,
 	/// Where each tool call is.
 	tools:         HashMap<String, Loc>,
+	/// Client terminal id -> tool call ids referencing that terminal, for O(1)
+	/// [`Self::terminal_changed`] invalidation.
+	terminals:     HashMap<String, Vec<String>>,
 	/// Running shell calls in display order. Never populated by history replay.
 	jobs:          Vec<String>,
 	/// Threads (Codex collab threads, subagent sessions) → the call their
@@ -709,6 +717,10 @@ impl Transcript {
 		self.segments.clear();
 		self.submission = None;
 		self.tools.retain(|_, loc| loc.entry < keep);
+		self.terminals.retain(|_, calls| {
+			calls.retain(|id| self.tools.contains_key(id));
+			!calls.is_empty()
+		});
 		self.jobs.clear();
 		self.threads.clear();
 		self.compactions.retain(|_, loc| loc.entry < keep);
@@ -1354,13 +1366,18 @@ impl Transcript {
 				.chain(turn.nested.iter_mut());
 			let mut changed = false;
 			for tool in tools.filter(|tool| calls.contains(&tool.id)) {
+				let mut tool_changed = false;
 				if let Some(term) = tool.term.as_mut().filter(|term| !term.ended) {
 					term.ended = true;
-					changed = true;
+					tool_changed = true;
 				}
 				if !tool.status.settled() {
 					tool.status = ToolStatus::Cancelled;
 					tool.took = Some(now.saturating_sub(tool.started));
+					tool_changed = true;
+				}
+				if tool_changed {
+					tool.rev += 1;
 					changed = true;
 				}
 			}
@@ -1391,40 +1408,49 @@ impl Transcript {
 		}
 	}
 
-	/// A terminal's output or exit changed: the entries showing it rebuild.
-	pub fn terminal_changed(&mut self, terminal: &str) {
-		for item in &mut self.items {
-			let Entry::Turn(turn) = &item.entry else {
-				continue;
-			};
-			let shows = turn
-				.blocks
-				.iter()
-				.filter_map(|b| match b {
-					Block::Tool(tool) => Some(&**tool),
-					_ => None,
-				})
-				.chain(&turn.nested)
-				.any(|tool| tool.terminals().any(|t| t == terminal));
-			if shows {
-				item.rev += 1;
+	/// Registers every terminal id currently referenced by `tool` so
+	/// [`Self::terminal_changed`] resolves in O(1).
+	pub(super) fn index_tool_terminals(&mut self, call_id: &str, terminals: Vec<String>) {
+		for term_id in terminals {
+			let entry = self.terminals.entry(term_id).or_default();
+			if !entry.iter().any(|c| c == call_id) {
+				entry.push(call_id.to_owned());
 			}
+		}
+	}
+
+	/// A terminal's output or exit changed: the calls and entries showing it
+	/// rebuild.
+	pub fn terminal_changed(&mut self, terminal: &str) {
+		let Some(calls) = self.terminals.get(terminal).cloned() else {
+			return;
+		};
+		for call_id in calls {
+			let _ = self.with_tool(&call_id, |_| {});
 		}
 	}
 
 	/// The user folded (`collapsed`) or unfolded the tool node `key`.
 	pub fn toggle(&mut self, key: &str, collapsed: bool) {
 		self.folds.overrides.insert(key.to_owned(), collapsed);
+		let tool_id = self
+			.tools
+			.contains_key(key)
+			.then_some(key)
+			.or_else(|| {
+				key.split_once('/')
+					.map(|(id, _)| id)
+					.filter(|id| self.tools.contains_key(*id))
+			})
+			.map(str::to_owned);
+		if let Some(id) = tool_id {
+			let _ = self.with_tool(&id, |_| {});
+			return;
+		}
 		let call = key
 			.strip_suffix("/compaction")
 			.and_then(|id| self.compactions.get(id))
-			.or_else(|| key.strip_suffix("/plan").and_then(|id| self.plans.get(id)))
-			.or_else(|| self.tools.get(key))
-			.or_else(|| {
-				// A node inside a call's (`<toolCallId>/agent`,
-				// `<toolCallId>/<thread>`).
-				key.split_once('/').and_then(|(id, _)| self.tools.get(id))
-			});
+			.or_else(|| key.strip_suffix("/plan").and_then(|id| self.plans.get(id)));
 		let index = call.map(|loc| loc.entry).or_else(|| {
 			key.strip_prefix("plan-")
 				.or_else(|| Some(key.strip_prefix("news-")?.split_once('/')?.0))
@@ -2117,6 +2143,7 @@ const fn finish_call(tool: &mut Tool, status: ToolStatus, now: u64) {
 	if status.settled() && tool.took.is_none() {
 		tool.took = Some(now.saturating_sub(tool.started));
 	}
+	tool.rev += 1;
 }
 
 /// Tool content without the items meant for the model only.
@@ -2268,6 +2295,7 @@ fn settle(turn: &mut Turn, unsettled: ToolStatus, spared: &HashSet<String>, now:
 		if !tool.status.settled() && !spared.contains(&tool.id) {
 			tool.status = unsettled;
 			tool.took = Some(now.saturating_sub(tool.started));
+			tool.rev += 1;
 		}
 	};
 	for block in &mut turn.blocks {
@@ -2453,7 +2481,7 @@ fn terminal_meta(tool: &mut Tool, meta: &acp::Meta) {
 			buf.id = id;
 		}
 		if let Some(data) = out.get("data").and_then(Value::as_str) {
-			buf.output.push_str(data);
+			buf.push_output(data);
 		}
 	}
 	if let Some(exit) = meta.get("terminal_exit") {

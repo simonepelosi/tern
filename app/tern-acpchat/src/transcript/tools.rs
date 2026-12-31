@@ -14,6 +14,7 @@ impl Transcript {
 		};
 		let tool = slot_mut(turn, loc.slot)?;
 		item.rev += 1;
+		tool.rev += 1;
 		let out = f(tool);
 		let mut parent = tool.parent.clone();
 		let mut hops = 0;
@@ -29,7 +30,10 @@ impl Transcript {
 			};
 			item.rev += 1;
 			if let Entry::Turn(turn) = &mut item.entry {
-				parent = slot_mut(turn, loc.slot).and_then(|t| t.parent.clone());
+				parent = slot_mut(turn, loc.slot).and_then(|t| {
+					t.rev += 1;
+					t.parent.clone()
+				});
 			}
 		}
 		Some(out)
@@ -107,7 +111,9 @@ impl Transcript {
 			tool.took = Some(0);
 		}
 		let threads = receiver_threads(&tool);
+		let terms: Vec<String> = tool.terminals().map(str::to_owned).collect();
 		self.place(tool, parent, now);
+		self.index_tool_terminals(&id, terms);
 		self.track_job(&id);
 		self.claim_threads(&id, threads);
 	}
@@ -132,9 +138,9 @@ impl Transcript {
 				.agents
 				.iter()
 				.any(|a| matches!(a.log, Log::Local(_)) && a.call == id);
-		let threads = self.with_tool(&id, |tool| {
+		let updated = self.with_tool(&id, |tool| {
 			let f = update.fields;
-			let content_changed = f.content.is_some();
+			let mut content_changed = false;
 			if let Some(name) = meta_name(update.meta.as_ref()).or(f.name) {
 				tool.given = Some(name);
 			}
@@ -145,7 +151,11 @@ impl Transcript {
 				tool.title = title;
 			}
 			if let Some(content) = f.content {
-				tool.content = shown(content);
+				let next = shown(content);
+				if next != tool.content {
+					tool.content = next;
+					content_changed = true;
+				}
 			}
 			if let Some(locations) = f.locations {
 				tool.locations = locations;
@@ -169,10 +179,12 @@ impl Transcript {
 			if content_changed {
 				tool.images = upload(&tool.content, read_image(tool, live), blob);
 			}
-			receiver_threads(tool)
+			let terms: Vec<String> = tool.terminals().map(str::to_owned).collect();
+			(receiver_threads(tool), terms)
 		});
 		self.track_job(&id);
-		if let Some(threads) = threads {
+		if let Some((threads, terms)) = updated {
+			self.index_tool_terminals(&id, terms);
 			self.claim_threads(&id, threads);
 		}
 	}
