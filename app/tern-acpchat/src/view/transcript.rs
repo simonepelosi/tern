@@ -299,6 +299,10 @@ fn turn(
 		);
 	}
 	let mut assignments = assignments.peekable();
+	// Collect observed subagent tool ids lazily once per turn so cacheability
+	// checks stay O(1) per call instead of scanning `observed()` for each one.
+	// Uses `std::collections::HashSet` because `tool.id` is peer-supplied.
+	let mut observed: Option<std::collections::HashSet<&str>> = None;
 	let mut i = 0;
 	while i < turn.blocks.len() {
 		let at = i;
@@ -350,10 +354,15 @@ fn turn(
 				// bump `tool.rev`) reuse their cached `Node<Msg>` directly.
 				// Running tools may embed `cx.now - started` ages, so only
 				// settled calls are cached across timestamps.
-				let cacheable = tool.status.settled()
+				let node = if let Some(cache) = tool_cache.as_deref_mut()
+					&& tool.status.settled()
 					&& tool.children.is_empty()
-					&& !transcript.observed().any(|o| o.tool.id == tool.id);
-				let node = if cacheable && let Some(cache) = tool_cache.as_deref_mut() {
+					&& !observed
+						.get_or_insert_with(|| {
+							transcript.observed().map(|o| o.tool.id.as_str()).collect()
+						})
+						.contains(tool.id.as_str())
+				{
 					if let Some((rev, cached)) = cache.singles.get(&tool.id)
 						&& *rev == tool.rev
 					{
