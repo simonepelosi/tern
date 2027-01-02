@@ -576,7 +576,8 @@ impl AnonBox {
 
 	/// Whether a single-line unwrapped LTR paragraph of this box can reuse an
 	/// unbounded (offset `0.0`) layout across container widths by shifting the
-	/// published IFC origin horizontally.
+	/// published IFC origin horizontally. Not with a negative advance (a
+	/// margin's): content before it can reach past the max-content width.
 	fn align_shift_eligible(&self) -> bool {
 		let para = &self.para;
 		matches!(para.align, text::Align::Center | text::Align::Right)
@@ -585,6 +586,13 @@ impl AnonBox {
 			&& para.wrap == text::Wrap::Normal
 			&& para.fit.is_none()
 			&& para.line_clamp.is_none()
+			&& !self.items.iter().any(|item| {
+				matches!(
+					item,
+					text::InlineItem::Box { width, .. } | text::InlineItem::Edge { width, .. }
+						if *width < 0.0
+				)
+			})
 	}
 
 	/// Exact horizontal alignment offset for an unshifted single-line (or empty)

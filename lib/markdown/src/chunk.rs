@@ -57,7 +57,7 @@ pub const fn chunk_iter(src: &str) -> ChunkIter<'_> {
 		pane: None,
 		blank: false,
 		list: false,
-		item: 0,
+		items: Vec::new(),
 		code: false,
 		eager: false,
 		recover_svg: false,
@@ -107,8 +107,8 @@ pub struct ChunkIter<'s> {
 	blank:       bool,
 	/// The chunk holds a list.
 	list:        bool,
-	/// Content column of the chunk's last list item.
-	item:        usize,
+	/// Content columns of the chunk's open list items, outermost first.
+	items:       Vec<usize>,
 	/// The chunk ends in indented code.
 	code:        bool,
 	/// The last line splits as though it were complete.
@@ -177,7 +177,7 @@ impl ChunkIter<'_> {
 				// line of the item's parent (a fence there opens anew, not in
 				// the item).
 				self.fence = None;
-				self.item = 0;
+				self.leave_items(indent);
 			} else {
 				if indent >= fence.col
 					&& indent - fence.col < 4
@@ -222,7 +222,7 @@ impl ChunkIter<'_> {
 				split = Some(self.start..begin);
 				self.start = begin;
 				self.list = false;
-				self.item = 0;
+				self.items.clear();
 				self.code = false;
 			}
 		}
@@ -249,16 +249,11 @@ impl ChunkIter<'_> {
 		}
 		if indent < 4 || self.list {
 			if let Some((ch, len, info)) = fence_open(trimmed) {
-				// In the last list item when indented to its content; less
-				// indented in a list, in an outer item whose content column is
-				// unknown but at most its own: a line less indented than the
-				// fence leaves it then (such a line inside the item is indented
-				// two or more and never starts a chunk anyway).
-				let col = match (self.list, self.item <= indent) {
-					(true, true) => self.item,
-					(true, false) => indent,
-					(false, _) => 0,
-				};
+				// In the innermost item it is indented to the content of, else
+				// at the top level: a fence interrupts a paragraph, so it is no
+				// lazy line of a deeper item.
+				self.leave_items(indent);
+				let col = self.items.last().copied().unwrap_or(0);
 				let resume = if self.recover_svg && col == 0 && self.directives.is_empty() {
 					block::svg_resume(self.src, self.at, info, ch, len)
 				} else {
@@ -268,7 +263,8 @@ impl ChunkIter<'_> {
 				return split;
 			}
 			if let Some((col, rest)) = list_item(body) {
-				self.item = col;
+				self.leave_items(indent);
+				self.items.push(col);
 				// A fence opening on the item's own line (`- ```diff`).
 				if let Some((ch, len, _)) = fence_open(rest) {
 					self.list = true;
@@ -298,6 +294,11 @@ impl ChunkIter<'_> {
 			self.code = true;
 		}
 		split
+	}
+
+	/// Closes the list items a line indented `indent` columns is not in.
+	fn leave_items(&mut self, indent: usize) {
+		while self.items.pop_if(|col| *col > indent).is_some() {}
 	}
 }
 
