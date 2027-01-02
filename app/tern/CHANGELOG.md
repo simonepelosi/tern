@@ -17,6 +17,12 @@ versions (`src/changelog.rs`).
 
 - The session daemon wakes less often while panes are quiet and releases idle save-cache, remote compression, and closed surface buffers back to the system
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
