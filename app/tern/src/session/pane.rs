@@ -168,7 +168,7 @@ impl Body {
 		match self {
 			Self::Program => tern_icons::Icon::Terminal,
 			Self::Browser(_) => tern_icons::Icon::Globe,
-			Self::File(block) => block.glyph().icon(),
+			Self::File(block) => block.icon(),
 			Self::Procs(_) => tern_icons::Icon::Activity,
 			Self::Git(_) => tern_icons::Icon::Branch,
 			Self::Sqlite(_) => tern_icons::Icon::Database,
@@ -2075,22 +2075,10 @@ impl Pane {
 	/// Whether the pane shows an omp chat: its program's live surface speaks
 	/// omp's dialect ([`stencil_term::Surface::speaks_omp`]).
 	pub fn shows_omp(&self) -> bool {
-		let Some(term) = self.term.as_ref() else {
-			return false;
-		};
-		let (live, omp_chat) =
-			term.with_screen_summary(|s| (s.live, s.live_chat && s.app == Some("omp")));
-		if !live {
-			return false;
-		}
-		if omp_chat {
-			return true;
-		}
-		term
-			.screen()
-			.surfaces()
-			.live()
-			.is_some_and(stencil_term::Surface::speaks_omp)
+		self
+			.term
+			.as_ref()
+			.is_some_and(|term| term.with_screen_summary(|summary| summary.live_omp))
 	}
 
 	/// Whether the pane shows a chat (omp's, an ACP agent's): its program's

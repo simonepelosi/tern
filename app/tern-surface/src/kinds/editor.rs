@@ -134,7 +134,7 @@
 mod clip;
 mod markdown;
 
-use std::{borrow::Cow, cmp::Ordering, ops::Range, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::OnceCell, cmp::Ordering, ops::Range, rc::Rc, sync::Arc};
 
 use serde_json::{Value, json};
 use stencil_hash::HashMap;
@@ -148,8 +148,8 @@ use stencil_textbuf::{
 	trigger::{self, Start},
 };
 use stencil_ui::{
-	Document, EditCommand, Event, EventKind, FieldLine, HostText, InlineStyle, NodeId, NodeKind,
-	PointerButton, ScrollbarPolicy, SvgElement, Tag, TextPos,
+	Atom, Document, EditCommand, Event, EventKind, FieldLine, HostText, InlineStyle, NodeId,
+	NodeKind, PointerButton, ScrollbarPolicy, SvgElement, Tag, TextPos,
 	css::{Length, Property as P, Transform},
 	gfx,
 	input::{Preedit, selection_range},
@@ -381,16 +381,32 @@ pub fn pieces(text: &str, cursor: usize, anchor: Option<usize>, decor: &[Decor])
 	}
 	cuts.sort_unstable();
 	cuts.dedup();
+	let mut starts: Vec<usize> = (0..spans.len()).collect();
+	starts.sort_by_key(|&i| spans[i].0.start);
+	let mut starts = starts.into_iter().peekable();
+	// The decorations over the run at hand, in `decor` order.
+	let mut covering: Vec<usize> = Vec::new();
 	let mut out = Vec::new();
 	for &[a, b] in cuts.array_windows() {
 		if a == caret {
 			out.push(Piece::Caret);
 		}
-		let covering = spans.iter().filter(|(r, _)| r.start <= a && r.end >= b);
+		// Whether a chat's link starts or ends here.
+		let mut link_edge = false;
+		covering.retain(|&i| {
+			let (r, d) = &spans[i];
+			let covers = r.end > a;
+			link_edge |= !covers && d.href.is_some();
+			covers
+		});
+		while let Some(i) = starts.next_if(|&i| spans[i].0.start == a) {
+			link_edge |= spans[i].1.href.is_some();
+			covering.insert(covering.partition_point(|&other| other < i), i);
+		}
 		let mut s = String::new();
 		let mut fx = String::new();
 		let mut leading_icon = None;
-		for (r, d) in covering {
+		for (r, d) in covering.iter().map(|&i| &spans[i]) {
 			if r.start == a && d.leading_icon.is_some() {
 				leading_icon.clone_from(&d.leading_icon);
 			}
@@ -411,7 +427,7 @@ pub fn pieces(text: &str, cursor: usize, anchor: Option<usize>, decor: &[Decor])
 			&& *pfx == fx
 			&& *psel == selected
 			// Equally styled neighbours can still open different chats.
-			&& !spans.iter().any(|(r, d)| d.href.is_some() && (a == r.start || a == r.end))
+			&& !link_edge
 		{
 			range.end = b;
 			continue;
@@ -741,6 +757,10 @@ struct Run {
 	/// Its length in bytes.
 	len:   usize,
 }
+/// An editor's [`runs`], read once for all the ops of one [`accepts`] pass:
+/// a long draft has thousands.
+#[derive(Default)]
+pub struct TextRuns(OnceCell<Option<Vec<Run>>>);
 
 /// A misspelled word drawn in an editor (a `typo` decoration) and its
 /// replacement guesses, for a context menu ([`crate::View::misspelling_at`]).
@@ -1815,8 +1835,9 @@ fn in_composer(doc: &TermDoc, node: &Node) -> bool {
 /// Whether native editing applies `op` to editor `m` now.
 ///
 /// Uses the same motion and selection rules as [`edit`], `local` as there.
-pub fn accepts(ui: &Document, m: &Mounted, op: Op<'_>, local: bool) -> bool {
-	edit_plan(ui, m, op, local).is_some()
+/// `text_runs` is shared by the ops asked about while nothing changes.
+pub fn accepts(ui: &Document, m: &Mounted, op: Op<'_>, local: bool, text_runs: &TextRuns) -> bool {
+	edit_plan(ui, m, op, local, text_runs).is_some()
 }
 
 /// Plan against the program's expected text and caret. Input dispatch needs
@@ -1826,6 +1847,7 @@ fn edit_plan(
 	m: &Mounted,
 	op: Op<'_>,
 	local: bool,
+	text_runs: &TextRuns,
 ) -> Option<(Plan, Option<Sel>, Option<f32>)> {
 	let ed = m.get::<Ed>().filter(|ed| !ed.modal)?;
 	let d = ed.drawn.as_ref()?;
@@ -1839,8 +1861,10 @@ fn edit_plan(
 	let current = !ui.styles().dirty && !ui.layout().dirty && d.text == text;
 	let mut goal = ed.goal;
 	let mut drawn_at = |at, m| {
-		let runs = current.then(|| runs(ui, flow, d)).flatten();
-		drawn(ui, flow, runs.as_deref(), text, at, m, &mut goal)
+		let runs = current
+			.then(|| text_runs.0.get_or_init(|| runs(ui, flow, d)).as_deref())
+			.flatten();
+		drawn(ui, flow, runs, text, at, m, &mut goal)
 	};
 	let sel = ed.sel_for(text, op, cursor, ui.now, &mut drawn_at);
 	let plan = ed.plan(text, cursor, sel, op, ui.now, drawn_at, local)?;
@@ -1863,7 +1887,7 @@ pub fn edit(
 	op: Op<'_>,
 	local: bool,
 ) -> Option<Edited> {
-	let (plan, sel, goal) = edit_plan(ui, m, op, local)?;
+	let (plan, sel, goal) = edit_plan(ui, m, op, local, &TextRuns::default())?;
 	let el = m.el;
 	let now = ui.now;
 	let ed = m.state::<Ed>();
@@ -2948,6 +2972,8 @@ fn runs(ui: &Document, flow: NodeId, d: &Drawn) -> Option<Vec<Run>> {
 		"sf-ed-virt",
 		"sf-ed-math",
 	];
+	let apart = APART.map(Atom::new);
+	let caret = Atom::new("sf-caret");
 	let mut out = Vec::new();
 	let mut at = 0;
 	let mut stack: Vec<NodeId> = ui.children(flow).iter().rev().copied().collect();
@@ -2964,13 +2990,13 @@ fn runs(ui: &Document, flow: NodeId, d: &Drawn) -> Option<Vec<Run>> {
 			NodeKind::Element(_) => {
 				// The caret separates the visible runs on either side of the
 				// replaced selection.
-				if d.preedit.is_some() && ui.has_class(n, "sf-caret") {
+				if d.preedit.is_some() && node.has_class(caret) {
 					for piece in &d.pieces {
 						if let Piece::Text { selected: true, range, .. } = piece {
 							at += range.len();
 						}
 					}
-				} else if !APART.iter().any(|c| ui.has_class(n, c)) {
+				} else if !apart.iter().any(|&class| node.has_class(class)) {
 					stack.extend(ui.children(n).iter().rev());
 				}
 			},
