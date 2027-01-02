@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - Uses less battery while idle and in the background by stepping down 120 Hz displays, pacing animations on battery, and reducing wakeups
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added

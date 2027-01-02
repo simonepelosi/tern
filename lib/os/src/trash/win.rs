@@ -87,7 +87,8 @@ fn recycle(owner: Option<HWND>, paths: &[PathBuf]) -> Vec<io::Result<Trashed>> {
 	};
 	for path in paths {
 		let queued = existing(path).and_then(|from| {
-			let wide = wide(&from);
+			// The shell refuses a verbatim path (`\\?\C:\…`).
+			let wide = wide(dunce::simplified(&from));
 			let slot = Slot::default();
 			let sink: IFileOperationProgressSink = Progress { slot: Rc::clone(&slot) }.into();
 			// SAFETY: `wide` is NUL-terminated and outlives the call.
