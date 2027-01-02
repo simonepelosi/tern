@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 
 use stencil_i18n::tr;
-use stencil_ui::{NodeId, ui};
+use stencil_ui::{Document, Event, NodeId, ui};
 use tern_icons::Icon;
 
 use super::{Tern, parts};
@@ -78,18 +78,22 @@ fn groups(checks: &[Check]) -> Vec<Group<'_>> {
 /// A check as its row shows it.
 struct Row {
 	/// Its outcome's glyph.
-	icon: Icon,
+	icon:    Icon,
 	/// Its tone class.
-	tone: &'static str,
+	tone:    &'static str,
 	/// Its name (a job's, or a status's context).
-	name: String,
+	name:    String,
+	/// Its full label (`Workflow / job` or context), for agent prompts.
+	label:   String,
 	/// `Failed · 11m 25s`.
-	meta: String,
+	meta:    String,
 	/// A status's description.
-	desc: String,
+	desc:    String,
 	/// Its page; with its name, its key (a workflow can list a job once per
 	/// run, each run's job its own page).
-	link: Option<String>,
+	link:    Option<String>,
+	/// Whether it failed, was cancelled, or needs approval.
+	failing: bool,
 }
 
 /// A group as the tab draws it.
@@ -122,9 +126,11 @@ fn row(check: &Check) -> Row {
 		icon,
 		tone,
 		name,
+		label: check.label(),
 		meta: took.map_or_else(|| word.clone().into_owned(), |t| format!("{word} · {t}")),
 		desc: check.description.clone().unwrap_or_default(),
 		link: check.link().map(str::to_owned),
+		failing: super::is_failing_check(check),
 	}
 }
 
@@ -179,6 +185,7 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 		})
 		.collect();
 	let empty = checks.is_empty();
+	let number = pull.number;
 	let sha: String = pull.head_ref_oid.chars().take(7).collect();
 	ui!(retain &mut app.ui, host =>
 		<div class="ghk">
@@ -213,6 +220,32 @@ pub(super) fn sync(app: &mut Tern, id: u64, host: NodeId, repo: &Repo, pull: &mo
 									<span class="ghk-meta gh-num">{row.meta}</span>
 									<span class="ghk-desc" class:gone={row.desc.is_empty()}>{row.desc}</span>
 								</div>
+								if row.failing {
+									<button class="btn sm quiet ghk-details" type="button"
+										on:click={{
+											let repo = repo.clone();
+											let label = row.label.clone();
+											let link = row.link.clone();
+											move |doc: &mut Document, _: &mut Event| {
+												let repo = repo.clone();
+												let label = label.clone();
+												let link = link.clone();
+												crate::view::defer(doc, move |app| {
+													super::ask_agent_about_check(
+														app,
+														id,
+														&repo,
+														number,
+														&label,
+														link.as_deref(),
+													);
+												});
+											}
+										}}>
+										<i:sparkle/>
+										<span>{tr!("github.agent.ask_check")}</span>
+									</button>
+								}
 								<button class="btn sm quiet ghk-details" class:gone={row.link.is_none()}
 									type="button" data-href={row.link.unwrap_or_default()}>
 									{tr!("github_tabs.checks.details")}</button>

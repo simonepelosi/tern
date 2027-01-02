@@ -484,8 +484,13 @@ pub fn wait_exit<T>(thread: JoinHandle<T>) {
 	}
 }
 
-/// The shared pool of `qos`, started on first use with a thread per core
-/// (`RAYON_NUM_THREADS` overrides), threads named `stencil-<class>-N`.
+/// The shared pool of `qos`, started on first use, threads named
+/// `stencil-<class>-N`.
+///
+/// It has a thread per core up to a limit of its class: 16 for [`Qos::User`],
+/// 12 for [`Qos::Utility`], 8 for [`Qos::Background`]. A positive
+/// `RAYON_NUM_THREADS` replaces that count. [`Qos::Interactive`] has a thread
+/// per two cores, two to six, whatever the variable says.
 ///
 /// When the OS refuses that many threads (out of memory or thread slots) the
 /// pool starts with fewer, down to one, and the first caller waits until the
@@ -674,54 +679,77 @@ pub fn fan_out<T>(qos: Qos, items: impl IntoIterator<Item = T>, job: impl Fn(T))
 	}
 }
 
+/// Most threads in the user pool. Its widest jobs split eight ways (a Files
+/// query, a JPEG, a shared screen's tiles) while up to four threads highlight
+/// a huge file; the other four keep requests, images and find moving.
+#[cfg(native)]
+const USER_THREADS: usize = 16;
+
+/// Most threads in the utility pool. Many of its jobs wait instead of
+/// computing (`gh` for up to two minutes, `git ls-remote`, a blame), so what
+/// it needs follows how many are out at once, not the cores: a few slow GitHub
+/// pages must leave threads for git state and pipeline warm-ups.
+#[cfg(native)]
+const UTILITY_THREADS: usize = 12;
+
+/// Most threads in the background pool. Its jobs write cache entries, delete
+/// folders and free memory, and nothing waits for them. Eight is what an
+/// eight-core machine has.
+#[cfg(native)]
+const BACKGROUND_THREADS: usize = 8;
+
+/// How many threads `qos`'s pool asks for on a machine with `cores` cores,
+/// with `RAYON_NUM_THREADS` set to `asked`.
+///
+/// The limits only trim machines with more than eight cores, whose further
+/// threads would mostly sit parked.
+#[cfg(native)]
+fn pool_threads(qos: Qos, cores: usize, asked: Option<&str>) -> usize {
+	let most = match qos {
+		// So short frame-rate `fan_out` bursts do not wake all cores into
+		// rayon's `swtch_pri` yield spin loop at highest priority. The variable
+		// would lift that limit, so it does not count here.
+		Qos::Interactive => return (cores / 2).clamp(2, 6).min(cores),
+		Qos::User => USER_THREADS,
+		Qos::Utility => UTILITY_THREADS,
+		Qos::Background => BACKGROUND_THREADS,
+	};
+	asked
+		.and_then(|threads| threads.parse::<usize>().ok())
+		.filter(|&threads| threads > 0)
+		.unwrap_or_else(|| cores.min(most))
+}
+
 /// Builds the pool [`pool`] returns for `qos`, with fewer threads when the OS
 /// refuses some (see [`degrade`]).
 #[cfg(native)]
 fn start(qos: Qos) -> rayon::ThreadPool {
 	let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-	// Cap `Qos::Interactive` so short frame-rate `fan_out` bursts do not wake
-	// all cores into rayon's `swtch_pri` yield spin loop at highest priority.
-	let target = if matches!(qos, Qos::Interactive) {
-		(cores / 2).clamp(2, 6).min(cores)
-	} else {
-		cores
-	};
-	degrade(
-		qos.name(),
-		target,
-		|threads| {
-			let n = if threads == 0 && matches!(qos, Qos::Interactive) {
-				target
-			} else {
-				threads
-			};
-			build(qos, n)
-		},
-		thread::sleep,
-	)
+	let asked = std::env::var("RAYON_NUM_THREADS").ok();
+	let threads = pool_threads(qos, cores, asked.as_deref());
+	degrade(qos.name(), threads, |threads| build(qos, threads), thread::sleep)
 }
 
-/// Calls `build` with a thread count: 0 (rayon's default) first, then, each
-/// time it fails because the OS refused a thread, half as many as last time
-/// (half of `cores` after the default), down to one. Once even one thread is
-/// refused it asks for one again after a `wait` that doubles up to a second,
-/// until the OS gives one: queued work needs a thread, and an OS out of
-/// threads or memory usually recovers once a burst of threads ends.
+/// Calls `build` with a thread count: `threads` (at least one) first, then,
+/// each time it fails because the OS refused a thread, half as many as last
+/// time, down to one. Once even one thread is refused it asks for one again
+/// after a `wait` that doubles up to a second, until the OS gives one: queued
+/// work needs a thread, and an OS out of threads or memory usually recovers
+/// once a burst of threads ends.
 #[cfg(native)]
 fn degrade<T, E: fmt::Display>(
 	pool: &str,
-	cores: usize,
+	mut threads: usize,
 	mut build: impl FnMut(usize) -> Result<T, E>,
 	mut wait: impl FnMut(Duration),
 ) -> T {
 	const FIRST_PAUSE: Duration = Duration::from_millis(10);
-	let mut threads = 0;
 	let mut pause = FIRST_PAUSE;
 	loop {
 		match build(threads) {
 			Ok(built) => return built,
 			Err(error) if threads != 1 => {
-				threads = (if threads == 0 { cores } else { threads } / 2).max(1);
+				threads /= 2;
 				tracing::warn!(pool, threads, %error, "the OS refused a pool thread; starting fewer");
 			},
 			Err(error) => {
@@ -735,7 +763,7 @@ fn degrade<T, E: fmt::Display>(
 	}
 }
 
-/// A pool of `qos` with `threads` threads (0: rayon's default).
+/// A pool of `qos` with `threads` threads.
 #[cfg(native)]
 fn build(qos: Qos, threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
 	#[expect(clippy::disallowed_methods, reason = "the one place pools start")]
@@ -761,7 +789,7 @@ mod tests {
 	use std::thread;
 
 	#[cfg(native)]
-	use super::{Builder, PriorityMutex, degrade};
+	use super::{Builder, PriorityMutex, degrade, pool_threads};
 	use super::{Qos, fan_out};
 
 	#[cfg(native)]
@@ -812,6 +840,32 @@ mod tests {
 
 	#[cfg(native)]
 	#[test]
+	fn pools_have_a_thread_per_core_up_to_eight_cores() {
+		for qos in [Qos::User, Qos::Utility, Qos::Background] {
+			for cores in 1..=8 {
+				assert_eq!(pool_threads(qos, cores, None), cores, "{qos:?}");
+			}
+			// More cores never mean fewer threads, nor one for each of them.
+			let threads = pool_threads(qos, 64, None);
+			assert!((8..64).contains(&threads), "{qos:?}: {threads}");
+		}
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn rayon_num_threads_sizes_every_pool_but_the_interactive_one() {
+		for qos in [Qos::User, Qos::Utility, Qos::Background] {
+			assert_eq!(pool_threads(qos, 4, Some("3")), 3, "{qos:?}");
+			assert_eq!(pool_threads(qos, 4, Some("40")), 40, "{qos:?}");
+			for ignored in ["", "0", "-2", "many"] {
+				assert_eq!(pool_threads(qos, 4, Some(ignored)), 4, "{qos:?} {ignored:?}");
+			}
+		}
+		assert_eq!(pool_threads(Qos::Interactive, 16, Some("40")), 6);
+	}
+
+	#[cfg(native)]
+	#[test]
 	fn a_pool_the_os_refuses_threads_starts_with_fewer() {
 		let mut asked = Vec::new();
 		let threads = degrade(
@@ -819,7 +873,7 @@ mod tests {
 			12,
 			|threads| {
 				asked.push(threads);
-				if threads > 0 && threads <= 3 {
+				if threads <= 3 {
 					Ok(threads)
 				} else {
 					Err("refused")
@@ -827,7 +881,27 @@ mod tests {
 			},
 			|_| panic!("a pool that got threads waits for none"),
 		);
-		assert_eq!((threads, asked), (3, vec![0, 6, 3]));
+		assert_eq!((threads, asked), (3, vec![12, 6, 3]));
+	}
+
+	#[cfg(native)]
+	#[test]
+	fn a_refused_pool_never_asks_for_more_threads_than_before() {
+		let mut asked = Vec::new();
+		let threads = degrade(
+			"test",
+			2,
+			|threads| {
+				asked.push(threads);
+				if threads == 1 {
+					Ok(threads)
+				} else {
+					Err("refused")
+				}
+			},
+			|_| panic!("a pool that got threads waits for none"),
+		);
+		assert_eq!((threads, asked), (1, vec![2, 1]));
 	}
 
 	#[cfg(native)]
@@ -848,7 +922,7 @@ mod tests {
 			},
 			|pause| waits.push(pause.as_millis()),
 		);
-		assert_eq!((threads, asked), (1, vec![0, 2, 1, 1, 1, 1, 1, 1]));
+		assert_eq!((threads, asked), (1, vec![4, 2, 1, 1, 1, 1, 1, 1]));
 		assert_eq!(waits, [10, 20, 40, 80, 160]);
 	}
 

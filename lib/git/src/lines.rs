@@ -19,7 +19,7 @@ use stencil_diff::patch::{FilePatch, LineKind, PatchHunk, PatchLine};
 use stencil_i18n::tr;
 
 use crate::{
-	GitError, Repo,
+	Encoding, GitError, Repo,
 	diff::{self, Block},
 	model::{FileHunks, HunkLines, LineSel},
 };
@@ -115,6 +115,9 @@ fn partial(
 	if patch.binary {
 		return Err(GitError::Invalid(tr!("error.binary-lines", path = path)));
 	}
+	if !sel.iter().all(|pick| still_there(&patch, pick)) {
+		return Err(GitError::Invalid(tr!("error.diff-changed", path = path)));
+	}
 	let picked: Vec<Vec<bool>> = patch.hunks.iter().map(|hunk| picks(hunk, sel)).collect();
 	if !picked.iter().flatten().any(|&pick| pick) {
 		return Err(GitError::Invalid(tr!("error.no-selected-lines", path = path)));
@@ -135,6 +138,27 @@ fn partial(
 		}
 	}
 	Ok(out)
+}
+
+/// Whether `patch` still changes the line `pick` was made of. The file may
+/// have changed since it was shown, and its line numbers name others now.
+fn still_there(patch: &FilePatch<'_>, pick: &LineSel) -> bool {
+	let Some(shown) = &pick.text else {
+		return true;
+	};
+	let same_text = |bytes: &[u8]| {
+		let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+		// It was shown in the file's own encoding, which only the view knows.
+		bytes == shown.as_bytes() || Encoding::ALL.iter().any(|enc| enc.decode(bytes) == *shown)
+	};
+	patch.hunks.iter().flat_map(|hunk| &hunk.lines).any(|line| {
+		let named = match (pick.new, line.kind) {
+			(Some(no), LineKind::Added) => line.new == Some(no),
+			(None, LineKind::Removed) => line.old.is_some() && line.old == pick.old,
+			_ => false,
+		};
+		named && same_text(line.text)
+	})
 }
 
 /// Per body line of `hunk`: whether `sel` picks it, directly or through
@@ -379,9 +403,13 @@ fn file_hunks(path: &str, patch: &FilePatch<'_>) -> FileHunks {
 			}
 			let lines = changed
 				.iter()
-				.map(|line| match line.kind {
-					LineKind::Removed => LineSel { old: line.old, new: None },
-					_ => LineSel { old: None, new: line.new },
+				.map(|line| {
+					let text = line.text.strip_suffix(b"\r").unwrap_or(line.text);
+					let text = Some(String::from_utf8_lossy(text).into_owned());
+					match line.kind {
+						LineKind::Removed => LineSel { old: line.old, new: None, text },
+						_ => LineSel { old: None, new: line.new, text },
+					}
 				})
 				.collect();
 			let change = changed
@@ -409,12 +437,12 @@ mod tests {
 
 	/// Picks the removed line `old`.
 	const fn old(no: u32) -> LineSel {
-		LineSel { old: Some(no), new: None }
+		LineSel { old: Some(no), new: None, text: None }
 	}
 
 	/// Picks the added line `new`.
 	const fn new(no: u32) -> LineSel {
-		LineSel { old: None, new: Some(no) }
+		LineSel { old: None, new: Some(no), text: None }
 	}
 
 	/// The partial patch as text.
@@ -461,8 +489,12 @@ mod tests {
 			let err = partial(b"@@ -1 +1 @@\n a\n", "f", sel, Anchor::Old).unwrap_err();
 			assert!(matches!(err, GitError::Invalid(_)));
 		}
-		let err =
-			partial(SOURCE.as_bytes(), "f", &[LineSel { old: Some(3), new: Some(4) }], Anchor::Old);
+		let err = partial(
+			SOURCE.as_bytes(),
+			"f",
+			&[LineSel { old: Some(3), new: Some(4), text: None }],
+			Anchor::Old,
+		);
 		assert!(matches!(err, Err(GitError::Invalid(_))));
 	}
 
@@ -525,10 +557,35 @@ mod tests {
 		temp.write("f", text(&[]));
 		temp.commit("base");
 		temp.write("f", text(&[(2, "two"), (3, "three"), (11, "eleven")]));
-		let range = [LineSel { old: Some(2), new: Some(2) }, LineSel { old: Some(3), new: Some(3) }];
+		let range = [LineSel { old: Some(2), new: Some(2), text: None }, LineSel {
+			old:  Some(3),
+			new:  Some(3),
+			text: None,
+		}];
 		discard(&temp.repo(), "f", &range).unwrap();
 		assert_eq!(temp.read("f"), text(&[(11, "eleven")]));
 		assert_eq!(temp.index("f"), text(&[]));
+	}
+
+	/// A pick made of an older diff touches nothing: its numbers name other
+	/// lines now.
+	#[test]
+	fn a_pick_the_file_moved_under_is_refused() {
+		let temp = TempRepo::new();
+		temp.write("f", "a\nb\n");
+		temp.commit("base");
+		temp.write("f", "a\nmine\nb\n");
+		let pick = [LineSel { old: None, new: Some(2), text: Some(String::from("mine")) }];
+		temp.write("f", "a\nother\nmine\nb\n");
+		let repo = temp.repo();
+		for refused in [discard(&repo, "f", &pick), stage_file(&repo, "f", &pick)] {
+			assert!(matches!(refused, Err(GitError::Invalid(_))), "{refused:?}");
+		}
+		assert_eq!(temp.read("f"), "a\nother\nmine\nb\n");
+		assert_eq!(temp.index("f"), "a\nb\n");
+		temp.write("f", "a\nmine\nb\n");
+		discard(&repo, "f", &pick).unwrap();
+		assert_eq!(temp.read("f"), "a\nb\n");
 	}
 
 	#[test]

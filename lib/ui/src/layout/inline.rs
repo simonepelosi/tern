@@ -129,56 +129,60 @@ const fn logical_edges(mode: text::WritingMode, e: gfx::Insets) -> gfx::Insets {
 #[derive(Debug, Default)]
 pub(super) struct AnonBox {
 	/// The containing element.
-	pub holder:    NodeId,
+	pub holder:      NodeId,
 	/// Top-level DOM nodes of the run.
-	pub children:  Vec<NodeId>,
+	pub children:    Vec<NodeId>,
 	/// Whether this is an anonymous flex/grid item (else an anonymous block).
-	pub flex_item: bool,
+	pub flex_item:   bool,
 	/// Whether its lines open the holder's in-flow content (the first in-flow
 	/// child of a block container), so its first line is the holder's first
 	/// formatted line, which `text-box-trim: trim-start` trims.
-	first_lines:   bool,
+	first_lines:     bool,
 	/// Whether its lines close it: its last line is the holder's last
 	/// formatted line (`trim-end`).
-	last_lines:    bool,
+	last_lines:      bool,
 	/// Width imposed by all measurements of this content. Intrinsic,
 	/// mixed-width or float-dependent requests preclude an in-place reflow.
-	demand:        WidthDemand,
+	demand:          WidthDemand,
 	/// Layout cache.
-	pub cache:     Cache,
+	pub cache:       Cache,
 	/// Unrounded layout (location relative to the holder's border box).
-	pub layout:    Layout,
+	pub layout:      Layout,
 	/// Inline items (rebuilt when `built` is false).
-	items:         Vec<text::InlineItem>,
+	items:           Vec<text::InlineItem>,
 	/// Span id → node.
-	pub spans:     Vec<NodeId>,
+	pub spans:       Vec<NodeId>,
 	/// Inline elements.
-	pub elements:  Vec<InlineElement>,
+	pub elements:    Vec<InlineElement>,
 	/// Atomic inline boxes.
-	atomics:       Vec<Atomic>,
+	atomics:         Vec<Atomic>,
 	/// Floats among the content.
-	floats:        Vec<FloatBox>,
+	floats:          Vec<FloatBox>,
 	/// Whether `items` are current.
-	built:         bool,
+	built:           bool,
 	/// Paragraph settings from the holder.
-	para:          text::ParagraphStyle,
+	para:            text::ParagraphStyle,
 	/// The holder's computed style `items` and `para` were built from.
-	holder_style:  Option<Rc<ComputedStyle>>,
+	holder_style:    Option<Rc<ComputedStyle>>,
 	/// `items` shaped: a width no paragraph in `results` has lays out from
 	/// it without shaping again (a pane resized re-wraps its text). What
 	/// shaping reads is `items`, `para` and the fonts: it stands while a
 	/// rebuild ([`Self::build`]) yields the same two, whatever made the box
 	/// stale, and goes when fonts change which faces text takes
 	/// ([`Self::invalidate`]).
-	shaped:        Option<text::Shaped>,
+	shaped:          Option<text::Shaped>,
 	/// Paragraphs per width constraint (`f32::to_bits`, `None` = unbounded).
 	/// A single imposed width needs no separately allocated result table.
-	results:       SmallVec<[(Option<u32>, Rc<text::Paragraph>); 1]>,
+	results:         SmallVec<[(Option<u32>, Rc<text::Paragraph>); 1]>,
 	/// The last full layout, shared with the width cache and the published
 	/// inline layout.
-	pub paragraph: Option<Rc<text::Paragraph>>,
+	pub paragraph:   Option<Rc<text::Paragraph>>,
+	/// Horizontal inline alignment shift applied to the published IFC origin
+	/// when reusing an unshifted single-line paragraph for `Align::Center` or
+	/// `Align::Right`.
+	pub align_shift: f32,
 	/// The last full layout flowed around internal or external floats.
-	excluded:      bool,
+	excluded:        bool,
 }
 
 /// The widths an anonymous box's content was measured at since it was
@@ -272,7 +276,7 @@ impl AnonBox {
 		if !self.built {
 			return false;
 		}
-		let index = self.paragraph_at(fonts, Some(width));
+		let (index, align_shift) = self.paragraph_at(fonts, Some(width));
 		let paragraph = &self.results[index].1;
 		if paragraph.lines.len() != 1
 			|| paragraph.height != height
@@ -283,6 +287,7 @@ impl AnonBox {
 		}
 		self.layout.scrollable_overflow.right = paragraph.width;
 		self.paragraph = Some(Rc::clone(paragraph));
+		self.align_shift = align_shift;
 		true
 	}
 
@@ -485,9 +490,11 @@ impl AnonBox {
 		}
 	}
 
-	/// Shapes a lone text span in a width-independent, one-line paragraph.
-	/// Only identical intrinsic sizes, baselines and fragment geometry let
-	/// both this box's layout cache and all ancestor layout caches stand.
+	/// Shapes a lone text span in a one-line paragraph, supporting left,
+	/// center and right alignment as well as single-line `white-space: normal`
+	/// when the replacement stays on one line within the box width. Only
+	/// identical intrinsic sizes, baselines and fragment geometry let both
+	/// this box's layout cache and all ancestor layout caches stand.
 	pub(super) fn replace_text(
 		&mut self,
 		fonts: &mut text::FontSystem,
@@ -501,8 +508,7 @@ impl AnonBox {
 			|| para.writing_mode.is_vertical()
 			|| self.spans != [self.holder, node]
 			|| old.paragraph.lines.len() != 1
-			|| para.white_space != text::WhiteSpace::NoWrap
-			|| para.align != text::Align::Left
+			|| !matches!(para.white_space, text::WhiteSpace::NoWrap | text::WhiteSpace::Normal)
 			|| para.direction == text::Direction::Auto
 			|| para.ellipsis
 			|| para.line_clamp.is_some()
@@ -510,14 +516,50 @@ impl AnonBox {
 		{
 			return None;
 		}
+		let before = &old.paragraph;
+		let normal_multi_width = para.white_space == text::WhiteSpace::Normal
+			&& (self.flex_item
+				|| !matches!(self.demand, WidthDemand::Fixed(w) if w == self.layout.size.width));
+		// Measured at other widths too, only a word no width breaks is as tall
+		// there as the one it replaces.
+		if normal_multi_width
+			&& (before.min_content != before.max_content || para.overflow_wrap.breaks_words())
+		{
+			return None;
+		}
+		let width_dependent =
+			para.align != text::Align::Left || para.white_space == text::WhiteSpace::Normal;
+		let limit = if width_dependent {
+			let width = self.layout.size.width;
+			if !width.is_finite() {
+				return None;
+			}
+			Some(width)
+		} else {
+			None
+		};
 		value.clone_into(label_text(&mut self.items)?);
 		let shaped = text::shape(fonts, &self.items, para);
-		let paragraph = Rc::new(text::layout_shaped(fonts, &shaped, &self.items, None, para));
+		let wraps = para.white_space == text::WhiteSpace::Normal;
+		let shiftable = self.align_shift_eligible()
+			&& shaped.is_single_ltr_line()
+			&& (!wraps || limit.is_none_or(|w| w >= shaped.intrinsic_widths().1));
+		let layout_limit = if shiftable { None } else { limit };
+		let paragraph = Rc::new(text::layout_shaped(fonts, &shaped, &self.items, layout_limit, para));
+		let next_shift = if shiftable {
+			self.align_offset(limit, &paragraph)
+		} else {
+			0.0
+		};
 		self.shaped = Some(shaped);
 		self.results.clear();
-		self.results.push((None, Rc::clone(&paragraph)));
-		let before = &old.paragraph;
-		if before.min_content != paragraph.min_content
+		self
+			.results
+			.push((layout_limit.map(f32::to_bits), Rc::clone(&paragraph)));
+		if (normal_multi_width && paragraph.min_content != paragraph.max_content)
+			|| (wraps && limit.is_some_and(|w| paragraph.width > w))
+			|| next_shift != self.align_shift
+			|| before.min_content != paragraph.min_content
 			|| before.max_content != paragraph.max_content
 			|| !same_line_geometry(before, &paragraph)
 			|| !old
@@ -532,64 +574,141 @@ impl AnonBox {
 		Some(paragraph)
 	}
 
-	/// Index into `results` of the paragraph laid out at width `limit`,
-	/// laying it out on a cache miss. A paragraph laid out at another width
-	/// answers when that is the same paragraph ([`Self::same_at`]): a label
-	/// measured unbounded, then placed in a box it fits.
-	fn paragraph_at(&mut self, fonts: &mut text::FontSystem, limit: Option<f32>) -> usize {
-		let key = limit.map(f32::to_bits);
-		if let Some(i) = self
-			.results
-			.iter()
-			.position(|(k, p)| *k == key || self.same_at(limit, k.map(f32::from_bits), p))
-		{
-			return i;
+	/// Whether a single-line unwrapped LTR paragraph of this box can reuse an
+	/// unbounded (offset `0.0`) layout across container widths by shifting the
+	/// published IFC origin horizontally. Not with a negative advance (a
+	/// margin's): content before it can reach past the max-content width.
+	fn align_shift_eligible(&self) -> bool {
+		let para = &self.para;
+		matches!(para.align, text::Align::Center | text::Align::Right)
+			&& !para.writing_mode.is_vertical()
+			&& para.direction == text::Direction::Ltr
+			&& para.wrap == text::Wrap::Normal
+			&& para.fit.is_none()
+			&& para.line_clamp.is_none()
+			&& !self.items.iter().any(|item| {
+				matches!(
+					item,
+					text::InlineItem::Box { width, .. } | text::InlineItem::Edge { width, .. }
+						if *width < 0.0
+				)
+			})
+	}
+
+	/// Exact horizontal alignment offset for an unshifted single-line (or empty)
+	/// paragraph inside `limit`, matching `Prepared::build`.
+	fn align_offset(&self, limit: Option<f32>, paragraph: &text::Paragraph) -> f32 {
+		let Some(room) = limit.filter(|w| w.is_finite()) else {
+			return 0.0;
+		};
+		let content = paragraph.lines.first().map_or(0.0, |l| l.width);
+		match self.para.align {
+			text::Align::Left => 0.0,
+			text::Align::Center => ((room - content) * 0.5).max(0.0),
+			text::Align::Right => (room - content).max(0.0),
 		}
+	}
+
+	/// Index into `results` of the paragraph laid out at width `limit`, plus
+	/// the horizontal inline alignment shift to apply to the IFC origin, laying
+	/// it out on a cache miss. A paragraph laid out at another width answers
+	/// when that is the same paragraph (or an unshifted single-line layout for
+	/// `Align::Center` / `Align::Right`, [`Self::same_at`]).
+	fn paragraph_at(&mut self, fonts: &mut text::FontSystem, limit: Option<f32>) -> (usize, f32) {
+		let key = limit.map(f32::to_bits);
+		for (i, (k, p)) in self.results.iter().enumerate() {
+			if *k == key {
+				return (i, 0.0);
+			}
+			if let Some(shift) = self.same_at(limit, k.map(f32::from_bits), p) {
+				return (i, shift);
+			}
+		}
+		let align_shift_eligible = self.align_shift_eligible();
+		let wraps =
+			matches!(self.para.white_space, text::WhiteSpace::Normal | text::WhiteSpace::PreWrap);
+		let ellipsis = self.para.ellipsis;
 		let shaped = self
 			.shaped
 			.get_or_insert_with(|| text::shape(fonts, &self.items, &self.para));
+		let shiftable = align_shift_eligible
+			&& shaped.is_single_ltr_line()
+			&& (limit.is_none_or(|w| w >= shaped.intrinsic_widths().1) || !(wraps || ellipsis));
+		let (store_limit, store_key) = if shiftable {
+			(None, None)
+		} else {
+			(limit, key)
+		};
 		// A box resized keeps the lines of most of its paragraphs: the
 		// definite width's layout stands where they break as they did.
-		let previous = self.results.iter().rev().find(|&&(k, _)| !intrinsic(k));
+		let previous = if shiftable {
+			None
+		} else {
+			self.results.iter().rev().find(|&&(k, _)| !intrinsic(k))
+		};
 		let paragraph = match previous {
 			Some((_, previous)) => {
-				text::relayout_shaped(fonts, shaped, &self.items, limit, &self.para, previous)
+				text::relayout_shaped(fonts, shaped, &self.items, store_limit, &self.para, previous)
 					.map_or_else(|| Rc::clone(previous), Rc::new)
 			},
-			None => Rc::new(text::layout_shaped(fonts, shaped, &self.items, limit, &self.para)),
+			None => Rc::new(text::layout_shaped(fonts, shaped, &self.items, store_limit, &self.para)),
+		};
+		let shift = if shiftable {
+			self.align_offset(limit, &paragraph)
+		} else {
+			0.0
 		};
 		// The intrinsic layouts (max- and min-content) answer every pass that
 		// measures the box; a definite width's goes stale with the next one,
 		// as a box is resized: keep the newest of those alone.
-		if !intrinsic(key) {
+		if !intrinsic(store_key) {
 			self.results.retain(|(k, _)| intrinsic(*k));
 		}
 		if self.results.len() >= MAX_RESULTS {
 			self.results.remove(0);
 		}
-		self.results.push((key, paragraph));
-		self.results.len() - 1
+		self.results.push((store_key, paragraph));
+		(self.results.len() - 1, shift)
 	}
 
-	/// Whether laying the content out at width `limit` gives `paragraph`,
-	/// laid out at width `other`. The text layout reads the width to break
-	/// lines, balance them, cut them (ellipsis, `line-clamp`), fit their text
-	/// and align them: left-aligned lines that are not balanced, clamped or
-	/// fitted are the same wherever no line wraps (both widths hold the
-	/// max-content width) and, for text that never wraps and is not cut, at
-	/// any width.
-	fn same_at(&self, limit: Option<f32>, other: Option<f32>, paragraph: &text::Paragraph) -> bool {
+	/// If laying the content out at width `limit` reuses `paragraph` (laid out
+	/// at width `other`), returns the horizontal inline alignment shift to apply
+	/// to the published IFC origin (`0.0` when `paragraph` needs no shift).
+	///
+	/// Left-aligned lines that are not balanced, clamped or fitted are the same
+	/// wherever no line wraps (both widths hold the max-content width) and, for
+	/// text that never wraps and is not cut, at any width.
+	///
+	/// Center- and right-aligned single-line horizontal LTR paragraphs laid out
+	/// unbounded (`other == None`, offset `0.0`) reuse that unshifted layout at
+	/// any unwrapped width (or any width when never wrapping or ellipsizing) by
+	/// shifting the IFC origin by the exact alignment offset.
+	fn same_at(
+		&self,
+		limit: Option<f32>,
+		other: Option<f32>,
+		paragraph: &text::Paragraph,
+	) -> Option<f32> {
 		let para = &self.para;
-		if para.align != text::Align::Left
-			|| para.wrap != text::Wrap::Normal
-			|| para.fit.is_some()
-			|| para.line_clamp.is_some()
-		{
-			return false;
+		if para.wrap != text::Wrap::Normal || para.fit.is_some() || para.line_clamp.is_some() {
+			return None;
 		}
 		let wraps = matches!(para.white_space, text::WhiteSpace::Normal | text::WhiteSpace::PreWrap);
 		let unwrapped = |width: Option<f32>| width.is_none_or(|w| w >= paragraph.max_content);
-		(unwrapped(limit) && unwrapped(other)) || !(wraps || para.ellipsis)
+		if para.align == text::Align::Left {
+			return ((unwrapped(limit) && unwrapped(other)) || !(wraps || para.ellipsis))
+				.then_some(0.0);
+		}
+		if other.is_none()
+			&& self.align_shift_eligible()
+			&& paragraph.lines.len() <= 1
+			&& !paragraph.is_bidi()
+			&& !paragraph.is_rtl()
+			&& (unwrapped(limit) || !(wraps || para.ellipsis))
+		{
+			return Some(self.align_offset(limit, paragraph));
+		}
+		None
 	}
 
 	/// Appends the start or end edge spacer of inline element `node`; the text
@@ -1119,7 +1238,7 @@ pub(super) fn measure(
 		let width = width_for(shaped.intrinsic_widths());
 		return LayoutOutput::from_outer_size(axes(mode, Size { width, height: 0.0 }));
 	}
-	let mut index = a.paragraph_at(&mut doc.fonts, limit);
+	let (mut index, mut align_shift) = a.paragraph_at(&mut doc.fonts, limit);
 	let p = &a.results[index].1;
 	let width = known
 		.width
@@ -1129,7 +1248,7 @@ pub(super) fn measure(
 	// are relative to the box rather than to the available space.
 	if known.width.is_none() && matches!(available.width, AvailableSpace::Definite(w) if w != width)
 	{
-		index = a.paragraph_at(&mut doc.fonts, Some(width));
+		(index, align_shift) = a.paragraph_at(&mut doc.fonts, Some(width));
 	}
 	// Content holding floats, or beside its formatting context's floats, is
 	// laid out around them, for this context alone (no cached paragraph).
@@ -1193,6 +1312,7 @@ pub(super) fn measure(
 	};
 	if inputs.run_mode == RunMode::PerformLayout {
 		a.excluded = around.is_some();
+		a.align_shift = if around.is_some() { 0.0 } else { align_shift };
 		let (mut paragraph, floated) = match around {
 			Some((paragraph, placed, _)) => (Rc::new(paragraph), placed),
 			None => (Rc::clone(&a.results[index].1), Vec::new()),

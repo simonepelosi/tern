@@ -830,6 +830,13 @@ pub enum Command {
 	/// Open the preferences page (Settings…).
 	#[key(label = "core.commands.preferences", icon = Icon::Sliders)]
 	Preferences,
+	/// Open the keyboard shortcuts cheatsheet (`view::shortcuts`).
+	#[key(
+		label = "core.commands.keyboard_shortcuts",
+		icon = Icon::Keyboard,
+		keywords = "core.command_keywords.keyboard_shortcuts",
+	)]
+	KeyboardShortcuts,
 	/// Put Clawdi, the desktop pet, on the desktop or take it away
 	/// (`view::clawdi`).
 	#[key(label = "core.commands.clawdi", icon = Icon::AppClaude)]
@@ -1781,7 +1788,11 @@ impl Command {
 			Self::Carly | Self::CarlyNewConversation | Self::CarlyTasks | Self::NewCarlyBlock => {
 				super::carly::offered(app)
 			},
-			Self::Save | Self::SaveAs | Self::Revert => {
+			Self::Save => {
+				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
+					|| super::git::editor::focused_editing_block(app).is_some()
+			},
+			Self::SaveAs | Self::Revert => {
 				file.is_some_and(|b| super::file::editor_host::can_save(b.kind, b.mode))
 			},
 			Self::GoToLine
@@ -3036,6 +3047,10 @@ impl Command {
 				prefs::toggle(app);
 				return;
 			},
+			Self::KeyboardShortcuts => {
+				super::shortcuts::toggle(app);
+				return;
+			},
 			Self::Clawdi => s.set_clawdi(!s.settings.clawdi),
 			Self::Fps => {
 				#[cfg(feature = "devtools")]
@@ -3185,8 +3200,16 @@ impl Command {
 				}
 				return;
 			},
-			Self::Save
-			| Self::SaveAs
+			Self::Save => {
+				palette::close(app);
+				if let Some(id) = super::git::editor::focused_editing_block(app) {
+					super::git::editor::save(app, id, false);
+				} else {
+					super::file::command(app, self);
+				}
+				return;
+			},
+			Self::SaveAs
 			| Self::Revert
 			| Self::ToggleSource
 			| Self::GoToLine

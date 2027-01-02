@@ -2544,14 +2544,14 @@ impl Document {
 			} else {
 				node.born = stamp;
 				node.version = stamp;
-				let mut counts = node.own_counts();
-				for child in &node.children {
-					if let Some(&(_, child_counts)) = stamped.get(child) {
-						counts.add_assign(child_counts);
-					}
-				}
-				node.counts = counts;
 			}
+			let mut counts = node.own_counts();
+			for child in &node.children {
+				if let Some(&(_, child_counts)) = stamped.get(child) {
+					counts.add_assign(child_counts);
+				}
+			}
+			node.counts = counts;
 			if !kept
 				|| node
 					.children

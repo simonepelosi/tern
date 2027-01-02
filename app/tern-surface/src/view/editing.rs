@@ -1139,13 +1139,22 @@ struct Accepting<'a> {
 	/// [`replayable`]: a hibernated surface takes edits only in the
 	/// composer field a wake hands to its program.
 	replayable: bool,
+	/// `editor`'s text, as the ops asked about read it.
+	text_runs:  kinds::editor::TextRuns,
 }
 
 impl<'a> Accepting<'a> {
 	fn new(ui: &'a stencil_ui::Document, st: &'a State) -> Self {
 		let picker = open_picker(ui, st).map(|(_, m)| m);
 		let replayable = replayable(ui, st);
-		Self { ui, st, picker, editor: focused_editor(st), replayable }
+		Self {
+			ui,
+			st,
+			picker,
+			editor: focused_editor(st),
+			replayable,
+			text_runs: kinds::editor::TextRuns::default(),
+		}
 	}
 
 	/// [`View::accepts`]. A hibernated surface keeps no typeahead (no
@@ -1164,7 +1173,7 @@ impl<'a> Accepting<'a> {
 		(!hibernated && kinds::editor::keeps(m, op))
 			|| (!kinds::editor::holds(m)
 				&& edits_natively(self.ui, self.st, op)
-				&& kinds::editor::accepts(self.ui, m, op, hibernated))
+				&& kinds::editor::accepts(self.ui, m, op, hibernated, &self.text_runs))
 	}
 }
 

@@ -22,15 +22,16 @@ use std::borrow::Cow;
 
 use stencil_git::{
 	model::{
-		Branch, Commit, DiffRequest, Head, LfsOp, Oid, OperationKind, PullMode, ResetMode,
-		Scope as DiffScope, WorkingFile,
+		Branch, Commit, DiffRequest, Head, LfsOp, Oid, OperationKind, PullMode, RefVisibility,
+		ResetMode, Scope as DiffScope, Snapshot, WorkingFile,
 	},
 	notes::{Level, Notes},
 	ops::Op,
 	repo::{OpenMode, RepoSession, RowAction, Selection, Travel},
 	repos::Place,
+	settings::GraphDensity,
 };
-use stencil_hash::HashSet;
+use stencil_hash::{HashMap, HashSet};
 use stencil_i18n::tr;
 use stencil_textbuf::fuzzy::long_match;
 use stencil_ui::{NodeId, Shortcut, ui};
@@ -55,6 +56,88 @@ const SCOPED_CAP: usize = 300;
 /// Score of a commit whose id starts with the typed hex prefix: above any
 /// match in a text.
 const SHA_SCORE: f64 = 4.0 * FIT;
+/// Half-life for frecency recency decay (7 days, in seconds).
+const FRECENCY_HALF_LIFE_SECS: f64 = 7.0 * 86_400.0;
+
+/// Frequency + recency entry for one palette command or branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrecencyEntry {
+	count:     u32,
+	last_used: i64,
+}
+
+/// Session frecency tracker for git palette ranking (exponential decay over
+/// [`FRECENCY_HALF_LIFE_SECS`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Frecency {
+	entries: HashMap<String, FrecencyEntry>,
+}
+
+/// Maximum entries kept in [`Frecency`] so long-lived sessions never grow
+/// unboundedly.
+const FRECENCY_MAX_ENTRIES: usize = 256;
+
+impl Frecency {
+	/// Records one activation of `key` at Unix timestamp `now`.
+	pub fn record(&mut self, key: &str, now: i64) {
+		if !self.entries.contains_key(key) && self.entries.len() >= FRECENCY_MAX_ENTRIES {
+			// Evict the entry with the lowest decayed boost (tie-break oldest).
+			if let Some(evict) = self
+				.entries
+				.iter()
+				.min_by(|(_, a), (_, b)| {
+					let sa = Self::score(**a, now);
+					let sb = Self::score(**b, now);
+					sa.total_cmp(&sb)
+						.then_with(|| a.last_used.cmp(&b.last_used))
+				})
+				.map(|(k, _)| k.clone())
+			{
+				self.entries.remove(&evict);
+			}
+		}
+		let entry = self
+			.entries
+			.entry(key.to_owned())
+			.or_insert(FrecencyEntry { count: 0, last_used: now });
+		entry.count = entry.count.saturating_add(1);
+		entry.last_used = entry.last_used.max(now);
+	}
+
+	fn score(entry: FrecencyEntry, now: i64) -> f64 {
+		let age_secs = (now - entry.last_used).max(0) as f64;
+		let decay = 0.5_f64.powf(age_secs / FRECENCY_HALF_LIFE_SECS);
+		f64::from(entry.count).ln_1p() * 4.0 * decay
+	}
+
+	/// Computes the additive ranking boost for `key` at Unix timestamp `now`.
+	#[must_use]
+	pub fn boost(&self, key: &str, now: i64) -> f64 {
+		let Some(entry) = self.entries.get(key) else {
+			return 0.0;
+		};
+		Self::score(*entry, now)
+	}
+}
+
+/// Detects the live `SEARCH_COMMITS` domain prefix (`commits:`, `commit:`, `#`)
+/// and returns the commit sub-query when present.
+#[must_use]
+pub fn parse_commit_search_domain(query: &str) -> Option<&str> {
+	let q = query.trim_start();
+	for prefix in ["commits:", "commit:", "#"] {
+		if let Some(rest) = q.strip_prefix(prefix) {
+			return Some(rest.trim());
+		}
+		if q
+			.get(..prefix.len())
+			.is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+		{
+			return Some(q[prefix.len()..].trim());
+		}
+	}
+	None
+}
 
 /// A palette section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +227,10 @@ pub enum Action {
 	CycleWhitespace,
 	/// Show a Markdown diff rendered, or its source lines again.
 	ToggleRendered,
+	/// Show or hide inline git blame in the diff / file / history surface.
+	ToggleBlame,
+	/// Toggle syntax highlighting in diff views.
+	ToggleSyntaxHighlight,
 	/// Reveal more unchanged lines around the current hunk.
 	ExpandContext,
 	/// Reveal every unchanged line, or fold them again.
@@ -169,7 +256,10 @@ pub enum Action {
 	/// Open the open file in the external editor.
 	#[cfg(desktop)]
 	EditOpen,
-	/// Edit the open working-tree file in a file block.
+	/// Open the open diff in the external diff tool.
+	#[cfg(desktop)]
+	ExternalDiff,
+	/// Edit the open working-tree file inline.
 	EditFile,
 	/// Stage, unstage or discard the picked diff rows.
 	Rows(RowAction),
@@ -204,6 +294,8 @@ pub enum Action {
 	ToggleAmend,
 	/// Path list / tree in file lists.
 	TogglePathTree,
+	/// Switch the commit graph between Rich and Compact density.
+	ToggleGraphDensity,
 	/// Select the working tree (the Files pane's Changes tab).
 	SelectWip,
 	/// Undo the newest operation.
@@ -221,6 +313,17 @@ pub enum Action {
 	ExplainAi,
 	/// Write a message for the staged changes with AI.
 	ComposeAi,
+	/// Open Interactive Rebase onto `base` (`None` for root).
+	InteractiveRebase {
+		/// Base ref or commit OID.
+		base:  Option<String>,
+		/// Display label for `base`.
+		label: String,
+	},
+	/// Open Interactive Cherry-Pick for the selected commit(s).
+	InteractiveCherryPick(Vec<Oid>),
+	/// Open inline historical commit reword on a commit.
+	RewordCommit(Oid),
 	/// The add-remote form.
 	AddRemote,
 	/// Continue the in-progress operation.
@@ -249,10 +352,26 @@ pub enum Action {
 	SavePatch(Oid),
 	/// A `git lfs` subcommand.
 	Lfs(LfsOp),
+	/// Optimize the repository (`git maintenance run` / `git gc --auto`).
+	Maintenance,
 	/// Re-read the repository.
 	Refresh,
 	/// Select `HEAD` in the graph.
 	JumpHead,
+	/// Toggle Smart Branches mode for the commit graph.
+	ToggleSmartBranches,
+	/// Solo (or unsolo) the currently checked-out branch.
+	ToggleSoloHead(String),
+	/// Clear soloing and Smart Branches, keeping any underlying hide filters.
+	ClearSolo,
+	/// Reset all hide/solo/Smart Branches graph visibility filters.
+	ResetVisibility,
+	/// Pin (or unpin) `full_ref` to column 0 of the commit graph.
+	TogglePin(String),
+	/// Jump to the pinned branch's tip commit.
+	JumpPinned,
+	/// Clear the pinned branch.
+	UnpinBranch,
 	/// The clone form.
 	CloneRepo,
 	/// The create-repository form.
@@ -265,6 +384,68 @@ pub enum Action {
 	Checkout(String),
 	/// Select a commit and scroll the graph to it.
 	Jump(Oid),
+	/// Open the Branch Cleanup wizard (merged / gone branches).
+	BranchCleanup,
+	/// Deepen a shallow repository (`git fetch --deepen=<n>`).
+	Deepen(u32),
+	/// Unshallow a shallow repository (`git fetch --unshallow`).
+	Unshallow,
+	/// Open the Add Submodule dialog.
+	AddSubmodule,
+	/// Update all submodules (`--init --recursive`).
+	UpdateSubmodules,
+	/// Sync submodule URLs.
+	SyncSubmodules,
+	/// Open the Add Worktree dialog.
+	AddWorktree,
+	/// Prune stale worktree metadata.
+	PruneWorktrees,
+	/// Toggle Right vs Bottom inspector dock.
+	ToggleDock,
+}
+
+impl Action {
+	/// Stable frecency key for this action (omits transient commit OIDs).
+	fn frecency_key(&self) -> Option<String> {
+		Some(match self {
+			Self::Checkout(name) => format!("branch:{name}"),
+			Self::Fetch => String::from("cmd:fetch"),
+			Self::Pull(mode) => format!("cmd:pull:{mode:?}"),
+			Self::Push => String::from("cmd:push"),
+			Self::ForcePush => String::from("cmd:force_push"),
+			Self::Commit { push } => format!("cmd:commit:{push}"),
+			Self::CreateBranch => String::from("cmd:create_branch"),
+			Self::StageAll => String::from("cmd:stage_all"),
+			Self::UnstageAll => String::from("cmd:unstage_all"),
+			Self::Stash => String::from("cmd:stash"),
+			Self::StashMessage => String::from("cmd:stash_msg"),
+			Self::PopStash => String::from("cmd:pop_stash"),
+			Self::ApplyStash => String::from("cmd:apply_stash"),
+			Self::SelectWip => String::from("cmd:select_wip"),
+			Self::Undo => String::from("cmd:undo"),
+			Self::Redo => String::from("cmd:redo"),
+			Self::SearchCommits => String::from("cmd:search_commits"),
+			Self::ExplainAi => String::from("cmd:explain_ai"),
+			Self::ComposeAi => String::from("cmd:compose_ai"),
+			Self::AiStage => String::from("cmd:ai_stage"),
+			Self::AddRemote => String::from("cmd:add_remote"),
+			Self::BranchCleanup => String::from("cmd:branch_cleanup"),
+			Self::Deepen(_) => String::from("cmd:deepen"),
+			Self::Unshallow => String::from("cmd:unshallow"),
+			Self::AddSubmodule => String::from("cmd:add_submodule"),
+			Self::UpdateSubmodules => String::from("cmd:update_submodules"),
+			Self::SyncSubmodules => String::from("cmd:sync_submodules"),
+			Self::AddWorktree => String::from("cmd:add_worktree"),
+			Self::PruneWorktrees => String::from("cmd:prune_worktrees"),
+			Self::ToggleDock => String::from("cmd:toggle_dock"),
+			Self::Refresh => String::from("cmd:refresh"),
+			Self::JumpHead => String::from("cmd:jump_head"),
+			Self::CloneRepo => String::from("cmd:clone"),
+			Self::InitRepo => String::from("cmd:init"),
+			Self::Prefs => String::from("cmd:prefs"),
+			_ => return None,
+		})
+	}
 }
 
 /// One palette row.
@@ -391,73 +572,110 @@ pub struct Listed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenCtx {
 	/// Diff, file or history.
-	pub mode:     OpenMode,
+	pub mode:      OpenMode,
 	/// Working-tree side (`Some(true)` staged, `Some(false)` unstaged).
-	pub wip:      Option<bool>,
+	pub wip:       Option<bool>,
 	/// Rows are picked (line staging).
-	pub picked:   bool,
+	pub picked:    bool,
 	/// The diff has hunks to step through.
-	pub has_hunk: bool,
+	pub has_hunk:  bool,
 	/// The working-tree file can be edited (in a file block).
-	pub can_edit: bool,
+	pub can_edit:  bool,
 	/// A Markdown file's diff, which can show rendered.
-	pub markdown: bool,
+	pub markdown:  bool,
+	/// Inline blame is available for the open file (not media, binary, or
+	/// rendered Markdown).
+	pub can_blame: bool,
 }
 
 /// The focused repository, as the palette sees it.
 #[derive(Clone, Debug)]
 pub struct RepoCtx<'a> {
 	/// `HEAD`.
-	pub head:      &'a Head,
+	pub head:       &'a Head,
 	/// Local and remote-tracking branches.
-	pub branches:  &'a [Branch],
+	pub branches:   &'a [Branch],
 	/// Loaded commits, newest first.
-	pub commits:   &'a [Commit],
+	pub commits:    &'a [Commit],
 	/// Changed working-tree files.
-	pub files:     &'a [WorkingFile],
+	pub files:      &'a [WorkingFile],
 	/// Stash entries.
-	pub stashes:   usize,
+	pub stashes:    usize,
 	/// An in-progress merge / rebase / cherry-pick / revert.
-	pub operation: Option<OperationKind>,
+	pub operation:  Option<OperationKind>,
 	/// The open diff.
-	pub open:      Option<OpenCtx>,
+	pub open:       Option<OpenCtx>,
 	/// The single selected commit.
-	pub selected:  Option<&'a str>,
+	pub selected:   Option<&'a str>,
 	/// The composer amends.
-	pub amend:     bool,
+	pub amend:      bool,
 	/// Label of the operation undo would revert.
-	pub undo:      Option<String>,
+	pub undo:       Option<String>,
 	/// Label of the operation redo would re-apply.
-	pub redo:      Option<String>,
+	pub redo:       Option<String>,
 	/// There is a selection or diff to go back to.
-	pub back:      bool,
+	pub back:       bool,
 	/// There is a step back to undo.
-	pub forward:   bool,
+	pub forward:    bool,
 	/// The file View diff / View file / File history open without a diff
 	/// open (the first changed file, or the selected commit's first file).
-	pub file:      Option<DiffRequest>,
+	pub file:       Option<DiffRequest>,
+	/// Active graph ref visibility and pinned-branch state.
+	pub visibility: &'a RefVisibility,
+	/// The repository is a shallow clone (`Deepen` / `Unshallow` available).
+	pub shallow:    bool,
 	/// The repository is on this machine: the external editor opens it.
 	#[cfg(desktop)]
-	pub here:      bool,
+	pub here:       bool,
 }
 
 /// Everything the git rows list, borrowed from the app.
 #[derive(Clone, Debug)]
 pub struct Context<'a> {
 	/// The focused repository, once open.
-	pub repo:  Option<RepoCtx<'a>>,
+	pub repo:    Option<RepoCtx<'a>>,
 	/// Diffs render side by side.
-	pub split: bool,
+	pub split:   bool,
+	/// Inline git blame is shown in the diff / file / history surface.
+	pub blame:   bool,
 	/// File lists render as trees.
-	pub tree:  bool,
+	pub tree:    bool,
+	/// Commit graph lane density.
+	pub density: GraphDensity,
+	/// Whether the app is currently in phone mode (desktop-only commands
+	/// hidden).
+	pub phone:   bool,
 	/// Unix seconds (for ages).
-	pub now:   i64,
+	pub now:     i64,
 }
 
 /// The ranked sections for `query` in `scope`.
 pub fn search(ctx: &Context<'_>, scope: Scope, query: &str) -> Vec<Section> {
+	search_with_frecency(ctx, scope, query, None)
+}
+
+/// The ranked sections for `query` in `scope`, applying optional [`Frecency`]
+/// boosts and handling the live `SEARCH_COMMITS` domain prefix (`commits:`,
+/// `#`).
+pub fn search_with_frecency(
+	ctx: &Context<'_>,
+	scope: Scope,
+	query: &str,
+	frecency: Option<&Frecency>,
+) -> Vec<Section> {
 	let _span = tracing::trace_span!("git_palette_search").entered();
 	let q = query.trim();
+	if matches!(scope, Scope::All | Scope::Git)
+		&& let Some(commit_q) = parse_commit_search_domain(q)
+	{
+		let cap = SCOPED_CAP;
+		let (hits, total) = commits(ctx, commit_q, cap);
+		if hits.is_empty() {
+			return Vec::new();
+		}
+		let more = total.saturating_sub(cap);
+		return vec![Section { group: Group::Commits, hits, more }];
+	}
 	let querying = !q.is_empty();
 	let groups: &[Group] = match scope {
 		Scope::All => &[Group::Editor, Group::Commands, Group::Branches, Group::Commits],
@@ -471,9 +689,13 @@ pub fn search(ctx: &Context<'_>, scope: Scope, query: &str) -> Vec<Section> {
 			let cap = group.cap(scope, querying);
 			let (mut hits, total) = match group {
 				Group::Editor => counted(rank(editor_items(ctx), q)),
-				Group::Commands => counted(rank(commands(ctx), q)),
-				Group::Branches => branch_hits(ctx, q, cap),
-				Group::Commits => counted(commits(ctx, q)),
+				Group::Commands => {
+					let mut hits = rank(commands(ctx, q), q);
+					apply_frecency(&mut hits, frecency, ctx.now, querying);
+					counted(hits)
+				},
+				Group::Branches => branch_hits(ctx, q, cap, frecency),
+				Group::Commits => commits(ctx, q, cap),
 			};
 			if hits.is_empty() {
 				return None;
@@ -483,6 +705,27 @@ pub fn search(ctx: &Context<'_>, scope: Scope, query: &str) -> Vec<Section> {
 			Some(Section { group, hits, more })
 		})
 		.collect()
+}
+
+/// Applies frecency boost to ranked hits and re-sorts stably when any hit
+/// received a boost.
+fn apply_frecency(hits: &mut [Hit], frecency: Option<&Frecency>, now: i64, querying: bool) {
+	let Some(frecency) = frecency else {
+		return;
+	};
+	let mut boosted = false;
+	for hit in hits.iter_mut() {
+		if let Some(key) = hit.item.action.frecency_key() {
+			let bonus = frecency.boost(&key, now);
+			if bonus > 0.0 {
+				hit.score += bonus;
+				boosted = true;
+			}
+		}
+	}
+	if boosted && querying {
+		hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+	}
 }
 
 /// [`long_match`] of `query` in a commit subject or author, a little under
@@ -575,6 +818,15 @@ fn editor_items(ctx: &Context<'_>) -> Vec<Item> {
 			.kbd(GitKey::Whitespace)
 			.keys("ignore whitespace formatting imports"),
 		);
+		items.push(
+			Item::new(
+				g,
+				tr!("git.palette.toggle_syntax_highlighting"),
+				Icon::Code,
+				Action::ToggleSyntaxHighlight,
+			)
+			.keys("syntax highlight color code plain"),
+		);
 	}
 	if open.markdown {
 		items.push(
@@ -631,8 +883,21 @@ fn editor_items(ctx: &Context<'_>) -> Vec<Item> {
 		tr!("git.palette.file_history")
 	};
 	items.push(
-		Item::new(g, history, Icon::History, Action::ToggleHistory).keys("toggle file history log"),
+		Item::new(g, history, Icon::History, Action::ToggleHistory)
+			.kbd(GitKey::FileHistory)
+			.keys("toggle file history log"),
 	);
+	if !ctx.phone && open.can_blame {
+		let blame_label = if ctx.blame {
+			tr!("git.palette.hide_blame")
+		} else {
+			tr!("git.palette.show_blame")
+		};
+		items.push(
+			Item::new(g, blame_label, Icon::Commit, Action::ToggleBlame)
+				.keys("toggle git blame annotate author line"),
+		);
+	}
 	let find = if open.mode == OpenMode::File {
 		tr!("git.palette.find_in_file")
 	} else {
@@ -718,6 +983,18 @@ fn editor_items(ctx: &Context<'_>) -> Vec<Item> {
 	}
 	#[cfg(desktop)]
 	if ctx.repo.as_ref().is_some_and(|r| r.here) {
+		if open.mode != OpenMode::History {
+			items.push(
+				Item::new(
+					g,
+					tr!("git.palette.open_in_external_diff_tool"),
+					Icon::Diff,
+					Action::ExternalDiff,
+				)
+				.kbd(GitKey::ExternalDiff)
+				.keys("difftool meld opendiff compare external"),
+			);
+		}
 		items.push(
 			Item::new(
 				g,
@@ -735,11 +1012,11 @@ fn editor_items(ctx: &Context<'_>) -> Vec<Item> {
 }
 
 /// Git commands in suggestion order; only those that apply now.
-fn commands(ctx: &Context<'_>) -> Vec<Item> {
+fn commands(ctx: &Context<'_>, query: &str) -> Vec<Item> {
 	let g = Group::Commands;
 	let mut items = Vec::new();
 	if let Some(repo) = &ctx.repo {
-		repo_commands(ctx, repo, &mut items);
+		repo_commands(ctx, repo, query, &mut items);
 	}
 	items.extend([
 		Item::new(g, tr!("git.palette.clone_repository"), Icon::Download, Action::CloneRepo)
@@ -751,7 +1028,7 @@ fn commands(ctx: &Context<'_>) -> Vec<Item> {
 }
 
 /// Commands that need a repository.
-fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
+fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, query: &str, items: &mut Vec<Item>) {
 	let g = Group::Commands;
 	let staged = repo.files.iter().filter(|f| f.staged.is_some()).count();
 	let unstaged = repo.files.iter().filter(|f| f.unstaged.is_some()).count();
@@ -799,25 +1076,28 @@ fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
 	if !repo.files.is_empty() {
 		items.push(
 			Item::new(g, tr!("git.palette.stash_changes"), Icon::Stash, Action::Stash)
-				.keys("stash push save"),
+				.keys("stash push save shelve wip"),
 		);
-		items.push(Item::new(
-			g,
-			tr!("git.palette.stash_changes_with_message"),
-			Icon::Stash,
-			Action::StashMessage,
-		));
+		items.push(
+			Item::new(
+				g,
+				tr!("git.palette.stash_changes_with_message"),
+				Icon::Stash,
+				Action::StashMessage,
+			)
+			.keys("shelve save wip"),
+		);
 	}
 	if repo.stashes > 0 {
 		items.push(
 			Item::new(g, tr!("git.palette.pop_stash"), Icon::Stash, Action::PopStash)
 				.sub("stash@{0}")
-				.keys("stash pop apply drop"),
+				.keys("stash pop apply drop unshelve restore"),
 		);
 		items.push(
 			Item::new(g, tr!("git.palette.apply_stash"), Icon::Stash, Action::ApplyStash)
 				.sub("stash@{0}")
-				.keys("keep"),
+				.keys("keep unshelve restore"),
 		);
 	}
 	items.push(
@@ -854,6 +1134,7 @@ fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
 		));
 		items.push(
 			Item::new(g, tr!("git.palette.file_history"), Icon::History, Action::ToggleHistory)
+				.kbd(GitKey::FileHistory)
 				.keys("toggle file history"),
 		);
 	}
@@ -869,6 +1150,16 @@ fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
 		tr!("git.palette.show_files_as_tree")
 	};
 	items.push(Item::new(g, tree, Icon::Tree, Action::TogglePathTree).keys("toggle path tree"));
+	if !ctx.phone {
+		let density = match ctx.density {
+			GraphDensity::Rich => tr!("git.palette.compact_graph_density"),
+			GraphDensity::Compact => tr!("git.palette.rich_graph_density"),
+		};
+		items.push(
+			Item::new(g, density, Icon::Commit, Action::ToggleGraphDensity)
+				.keys("toggle graph density mode rich compact lanes"),
+		);
+	}
 	if let Some(label) = &repo.undo {
 		items.push(
 			Item::new(g, tr!("git.palette.undo_label", label = label), Icon::Undo, Action::Undo)
@@ -905,7 +1196,7 @@ fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
 			.keys("find graph"),
 	);
 	if let Some(id) = repo.selected {
-		selected_commands(repo, id, items);
+		selected_commands(repo, id, query, ctx.phone, items);
 	}
 	if staged > 0 {
 		items.push(
@@ -936,23 +1227,67 @@ fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
 				.keys("cancel"),
 		);
 	}
-	for mode in [PullMode::FastForwardOnly, PullMode::Rebase, PullMode::FastForward] {
-		items.push(Item::new(
-			g,
-			tr!("git.palette.pull_value", value = mode.label()),
-			Icon::Pull,
-			Action::Pull(Some(mode)),
-		));
+	for mode in [PullMode::FastForwardOnly, PullMode::Merge, PullMode::Rebase, PullMode::FastForward]
+	{
+		items.push(
+			Item::new(
+				g,
+				tr!("git.palette.pull_value", value = mode.label()),
+				Icon::Pull,
+				Action::Pull(Some(mode)),
+			)
+			.keys("sync download integrate"),
+		);
 	}
 	items.push(
 		Item::new(g, tr!("git.palette.force_push_with_lease"), Icon::Push, Action::ForcePush)
 			.danger()
-			.keys("push force"),
+			.keys("push force overwrite"),
 	);
 	items.push(
 		Item::new(g, tr!("git.palette.add_remote"), Icon::Globe, Action::AddRemote)
-			.keys("github gitea url"),
+			.keys("github gitea url upstream origin"),
 	);
+	items.push(
+		Item::new(g, tr!("git.toolbar.clean_up_branches"), Icon::Trash, Action::BranchCleanup)
+			.keys("prune merged gone delete stale cleanup branches"),
+	);
+	if repo.shallow {
+		items.push(
+			Item::new(g, tr!("git.toolbar.deepen_history"), Icon::Download, Action::Deepen(50))
+				.keys("shallow fetch depth more history"),
+		);
+		items.push(
+			Item::new(g, tr!("git.toolbar.unshallow_repository"), Icon::Download, Action::Unshallow)
+				.keys("shallow full history fetch"),
+		);
+	}
+	items.push(
+		Item::new(g, tr!("git.toolbar.add_submodule"), Icon::Layers, Action::AddSubmodule)
+			.keys("submodule nested repo"),
+	);
+	items.push(
+		Item::new(g, tr!("git.toolbar.update_submodules"), Icon::Download, Action::UpdateSubmodules)
+			.keys("submodule init recursive"),
+	);
+	items.push(
+		Item::new(g, tr!("git.toolbar.sync_submodules"), Icon::Refresh, Action::SyncSubmodules)
+			.keys("submodule url sync"),
+	);
+	items.push(
+		Item::new(g, tr!("git.toolbar.add_worktree"), Icon::Folder, Action::AddWorktree)
+			.keys("worktree checkout linked"),
+	);
+	items.push(
+		Item::new(g, tr!("git.toolbar.prune_worktrees"), Icon::Trash, Action::PruneWorktrees)
+			.keys("worktree clean prune"),
+	);
+	if !ctx.phone {
+		items.push(
+			Item::new(g, tr!("git.palette.toggle_detail_dock"), Icon::DockDown, Action::ToggleDock)
+				.keys("inspector panel right bottom layout dock"),
+		);
+	}
 	#[cfg(desktop)]
 	if repo.here {
 		items.push(
@@ -985,6 +1320,80 @@ fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
 		Item::new(g, tr!("git.palette.jump_to_head"), Icon::Commit, Action::JumpHead)
 			.keys("reveal current"),
 	);
+	if !ctx.phone {
+		let vis = repo.visibility;
+		items.push(
+			Item::new(
+				g,
+				if vis.smart_branches {
+					tr!("git.palette.disable_smart_branches")
+				} else {
+					tr!("git.palette.enable_smart_branches")
+				},
+				Icon::Sparkle,
+				Action::ToggleSmartBranches,
+			)
+			.keys("filter solo visibility smart branches graph"),
+		);
+		if let Some(name) = branch {
+			let full = format!("refs/heads/{name}");
+			let soloed = vis.solo_refs.iter().any(|r| r == &full);
+			items.push(
+				Item::new(
+					g,
+					if soloed {
+						tr!("git.palette.unsolo_current_branch")
+					} else {
+						tr!("git.palette.solo_current_branch")
+					},
+					Icon::Crosshair,
+					Action::ToggleSoloHead(full.clone()),
+				)
+				.sub(name.to_owned())
+				.keys("visibility filter graph"),
+			);
+			let pinned = vis.is_pinned(&full);
+			items.push(
+				Item::new(
+					g,
+					if pinned {
+						tr!("git.palette.unpin_current_branch")
+					} else {
+						tr!("git.palette.pin_current_branch_to_left")
+					},
+					Icon::Pin,
+					Action::TogglePin(full),
+				)
+				.sub(name.to_owned())
+				.keys("pin left column graph"),
+			);
+		}
+		if let Some(pin_name) = vis.pinned_display_name() {
+			items.push(
+				Item::new(g, tr!("git.palette.jump_to_pinned_branch"), Icon::Pin, Action::JumpPinned)
+					.sub(pin_name.to_owned())
+					.keys("reveal pinned left"),
+			);
+			if branch.is_none_or(|b| vis.pinned_branch.as_deref() != Some(&format!("refs/heads/{b}")))
+			{
+				items.push(
+					Item::new(g, tr!("git.palette.unpin_pinned_branch"), Icon::X, Action::UnpinBranch)
+						.sub(pin_name.to_owned())
+						.keys("pin left"),
+				);
+			}
+		}
+		if vis.is_filtered() {
+			let (label, action) = if vis.is_soloing() {
+				(tr!("git.palette.unsolo_all_refs"), Action::ClearSolo)
+			} else {
+				(tr!("git.palette.show_all_refs"), Action::ResetVisibility)
+			};
+			items.push(
+				Item::new(g, label, Icon::Eye, action).keys("visibility reset unhide filter graph"),
+			);
+		}
+	}
 	if let Some(name) = branch {
 		items.push(
 			Item::new(
@@ -1001,13 +1410,23 @@ fn repo_commands(ctx: &Context<'_>, repo: &RepoCtx<'_>, items: &mut Vec<Item>) {
 			.keys("reload status"),
 	);
 	items.push(
+		Item::new(g, tr!("git.palette.perform_repo_maintenance"), Icon::Wrench, Action::Maintenance)
+			.keys("gc optimize prune pack maintenance"),
+	);
+	items.push(
 		Item::new(g, tr!("git.palette.git_preferences"), Icon::Sliders, Action::Prefs)
 			.keys("settings options profiles identity ssh signing ai"),
 	);
 }
 
 /// Commands on the single selected commit.
-fn selected_commands(repo: &RepoCtx<'_>, id: &str, items: &mut Vec<Item>) {
+fn selected_commands(
+	repo: &RepoCtx<'_>,
+	id: &str,
+	query: &str,
+	phone: bool,
+	items: &mut Vec<Item>,
+) {
 	let g = Group::Commands;
 	let short = stencil_git::model::short(id).to_owned();
 	let oid = || id.to_owned();
@@ -1040,6 +1459,51 @@ fn selected_commands(repo: &RepoCtx<'_>, id: &str, items: &mut Vec<Item>) {
 		Item::new(g, tr!("git.palette.cherry_pick_commit"), Icon::Cherry, Action::CherryPick(oid()))
 			.sub(short.clone()),
 	);
+	if !is_head {
+		if !phone {
+			items.push(
+				Item::new(
+					g,
+					tr!("git.rebase.interactive_cherry_pick"),
+					Icon::Cherry,
+					Action::InteractiveCherryPick(vec![oid()]),
+				)
+				.sub(short.clone())
+				.keys("cherry-pick interactive rebase"),
+			);
+		}
+		if !phone && let Some(h) = repo.head.oid() {
+			let rebase_label =
+				tr!("git.rebase.interactive_rebase_onto", branch = branch, target = short.as_str());
+			let reword_label = tr!("git.rebase.reword_commit");
+			let rebase_keys = "interactive rebase squash reorder reword drop";
+			let reword_keys = "reword edit message historical";
+			let matches_query = query.is_empty()
+				|| score_parts(query, &rebase_label, Some(short.as_str()), rebase_keys).is_some()
+				|| score_parts(query, &reword_label, Some(short.as_str()), reword_keys).is_some();
+			if matches_query && menus::linear_since(repo.commits, h, id) {
+				items.push(
+					Item::new(g, rebase_label, Icon::Rebase, Action::InteractiveRebase {
+						base:  Some(oid()),
+						label: short.clone(),
+					})
+					.sub(short.clone())
+					.keys(rebase_keys),
+				);
+				if repo
+					.commits
+					.iter()
+					.any(|c| c.id == id && c.parents.len() < 2)
+				{
+					items.push(
+						Item::new(g, reword_label, Icon::Pen, Action::RewordCommit(oid()))
+							.sub(short.clone())
+							.keys(reword_keys),
+					);
+				}
+			}
+		}
+	}
 	items.push(
 		Item::new(g, tr!("git.palette.revert_commit"), Icon::Revert, Action::Revert(oid()))
 			.sub(short.clone()),
@@ -1103,6 +1567,21 @@ impl<'a> BranchItem<'a> {
 		}
 	}
 
+	/// Additive frecency boost for this branch checkout action.
+	fn frecency_bonus(self, frecency: Option<&Frecency>, now: i64) -> f64 {
+		let Some(frecency) = frecency else {
+			return 0.0;
+		};
+		if frecency.entries.is_empty() {
+			return 0.0;
+		}
+		let name = match self {
+			Self::Local(b) if b.current => return 0.0,
+			Self::Local(b) | Self::Remote(b) => b.name.as_str(),
+		};
+		frecency.boost(&format!("branch:{name}"), now)
+	}
+
 	/// Its row.
 	fn item(self) -> Item {
 		let g = Group::Branches;
@@ -1156,7 +1635,12 @@ fn branch_list(branches: &[Branch]) -> impl Iterator<Item = BranchItem<'_>> {
 /// them) and how many match. Only the hits that show become [`Item`]s, so a
 /// keystroke over tens of thousands of remote branches scores them without
 /// building a row for each.
-fn branch_hits(ctx: &Context<'_>, query: &str, cap: usize) -> (Vec<Hit>, usize) {
+fn branch_hits(
+	ctx: &Context<'_>,
+	query: &str,
+	cap: usize,
+	frecency: Option<&Frecency>,
+) -> (Vec<Hit>, usize) {
 	let Some(repo) = &ctx.repo else {
 		return (Vec::new(), 0);
 	};
@@ -1166,7 +1650,8 @@ fn branch_hits(ctx: &Context<'_>, query: &str, cap: usize) -> (Vec<Hit>, usize) 
 		let mut total = 0;
 		for b in list {
 			if hits.len() < cap {
-				hits.push(Hit { item: b.item(), score: 0.0, marks: Vec::new() });
+				let score = b.frecency_bonus(frecency, ctx.now);
+				hits.push(Hit { item: b.item(), score, marks: Vec::new() });
 			}
 			total += 1;
 		}
@@ -1177,6 +1662,7 @@ fn branch_hits(ctx: &Context<'_>, query: &str, cap: usize) -> (Vec<Hit>, usize) 
 		.filter_map(|(i, b)| {
 			let (label, sub, keywords) = b.parts();
 			let (score, marks) = score_parts(query, label, sub, keywords)?;
+			let score = score + b.frecency_bonus(frecency, ctx.now);
 			Some((score, i, marks, b))
 		})
 		.collect();
@@ -1199,23 +1685,31 @@ fn ahead_behind(ahead: u32, behind: u32) -> String {
 }
 
 /// Loaded commits matching `query`: an id prefix, else the subject, else
-/// the author; the newest few without a query.
-fn commits(ctx: &Context<'_>, query: &str) -> Vec<Hit> {
+/// the author; the newest few without a query. Only the top `cap` matches
+/// materialize [`Item`]s so typing in the palette never allocates thousands of
+/// unused commit items.
+fn commits(ctx: &Context<'_>, query: &str, cap: usize) -> (Vec<Hit>, usize) {
 	let Some(repo) = &ctx.repo else {
-		return Vec::new();
+		return (Vec::new(), 0);
 	};
-	let scan = repo.commits.iter().take(COMMIT_SCAN);
+	let scanned = repo.commits.len().min(COMMIT_SCAN);
+	let scan = &repo.commits[..scanned];
 	if query.is_empty() {
-		return scan
-			.take(SCOPED_CAP)
+		let total = scanned.min(SCOPED_CAP);
+		let hits = scan
+			.iter()
+			.take(cap.min(SCOPED_CAP))
 			.map(|c| Hit { item: commit_item(ctx, c), score: 0.0, marks: Vec::new() })
 			.collect();
+		return (hits, total);
 	}
 	let hex = query.len() >= 4 && query.chars().all(|c| c.is_ascii_hexdigit());
-	let prefix = query.to_ascii_lowercase();
+	let prefix = hex.then(|| query.to_ascii_lowercase());
 	let mut found: Vec<(f64, usize, Vec<usize>)> = Vec::new();
-	for (i, c) in scan.enumerate() {
-		if hex && c.id.starts_with(&prefix) {
+	for (i, c) in scan.iter().enumerate() {
+		if let Some(prefix) = prefix.as_deref()
+			&& c.id.starts_with(prefix)
+		{
 			found.push((SHA_SCORE, i, Vec::new()));
 		} else if let Some((score, marks)) = long_hit(query, &c.subject, Field::Label) {
 			found.push((score, i, marks));
@@ -1223,11 +1717,13 @@ fn commits(ctx: &Context<'_>, query: &str) -> Vec<Hit> {
 			found.push((score, i, Vec::new()));
 		}
 	}
-	found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-	found
+	let total = found.len();
+	super::refs::least(&mut found, cap, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+	let hits = found
 		.into_iter()
-		.map(|(score, i, marks)| Hit { item: commit_item(ctx, &repo.commits[i]), score, marks })
-		.collect()
+		.map(|(score, i, marks)| Hit { item: commit_item(ctx, &scan[i]), score, marks })
+		.collect();
+	(hits, total)
 }
 
 /// A commit row: subject, `sha · author`, age.
@@ -1288,36 +1784,56 @@ pub fn rows(app: &Tern, scope: Scope, query: &str) -> Vec<Section> {
 		.and_then(|o| Some((o, app.session.repos.get(&o.root)?)));
 	let git = &app.session.settings.git;
 	let ctx = Context {
-		repo:  repo.map(|(o, r)| repo_context(app, o, r)),
-		split: git.diff_split,
-		tree:  git.path_tree,
-		now:   super::fmt::now(),
+		repo:    repo.map(|(o, r)| repo_context(app, o, r)),
+		split:   git.diff_split,
+		blame:   git.diff_blame,
+		tree:    git.path_tree,
+		density: git.graph_density,
+		phone:   crate::view::phone::on(app),
+		now:     super::fmt::now(),
 	};
-	search(&ctx, scope, query)
+	search_with_frecency(&ctx, scope, query, Some(&app.git.frecency))
 }
 
 /// The palette's view of repository `repo` at `origin`.
 fn repo_context<'a>(app: &Tern, origin: &Origin, repo: &'a RepoSession) -> RepoCtx<'a> {
-	let open = repo.open.as_ref().map(|o| OpenCtx {
-		mode:     o.mode,
-		wip:      match o.request.scope {
-			DiffScope::Staged => Some(true),
-			DiffScope::Unstaged => Some(false),
-			_ => None,
-		},
-		picked:   !o.rows.is_empty(),
-		has_hunk: if o.mode == OpenMode::File {
-			origin
+	let open = repo.open.as_ref().map(|o| {
+		let doc = o.diff();
+		let md_on = super::diff::rendered::on(app)
+			&& origin.block.map_or_else(
+				|| super::diff::rendered::renders(o),
+				|id| super::diff::rendered::offered(app, id),
+			);
+		let can_blame = !crate::view::phone::on(app)
+			&& doc.and_then(|d| d.assets.as_deref()).is_none()
+			&& !md_on
+			&& !doc.is_some_and(|d| d.binary)
+			&& !o.file.as_ref().is_some_and(|f| f.binary)
+			&& origin
 				.block
-				.and_then(|id| editor::counts(app, id))
-				.is_some_and(|(_, changes)| changes > 0)
-		} else {
-			o.doc.as_ref().is_some_and(|d| !d.hunks.is_empty())
-		},
-		can_edit: o.home == DiffScope::Unstaged
-			&& o.mode != OpenMode::History
-			&& editor::can_edit(app, origin, &o.request.path),
-		markdown: super::diff::rendered::renders(o),
+				.is_none_or(|id| super::diff::body::blame_fits(app, id, o));
+		OpenCtx {
+			mode: o.mode,
+			wip: match o.request.scope {
+				DiffScope::Staged => Some(true),
+				DiffScope::Unstaged => Some(false),
+				_ => None,
+			},
+			picked: !o.rows.is_empty(),
+			has_hunk: if o.mode == OpenMode::File {
+				origin
+					.block
+					.and_then(|id| editor::counts(app, id))
+					.is_some_and(|(_, changes)| changes > 0)
+			} else {
+				doc.is_some_and(|d| !d.hunks.is_empty())
+			},
+			can_edit: o.home == DiffScope::Unstaged
+				&& o.mode != OpenMode::History
+				&& editor::can_edit(app, origin, &o.request.path),
+			markdown: super::diff::rendered::renders(o),
+			can_blame,
+		}
 	});
 	RepoCtx {
 		head: &repo.snap.head,
@@ -1329,11 +1845,21 @@ fn repo_context<'a>(app: &Tern, origin: &Origin, repo: &'a RepoSession) -> RepoC
 		open,
 		selected: repo.sel.commit(),
 		amend: repo.composer.amend,
-		undo: repo.undo.last().map(|x| x.undo_label()),
-		redo: repo.redo.last().map(|x| x.redo_label()),
+		undo: if repo.can_undo() {
+			repo.undo.last().map(|x| x.undo_label())
+		} else {
+			None
+		},
+		redo: if repo.can_redo() {
+			repo.redo.last().map(|x| x.redo_label())
+		} else {
+			None
+		},
 		back: repo.can_travel(Travel::Back),
 		forward: repo.can_travel(Travel::Forward),
 		file: context_file(repo),
+		visibility: &repo.visibility,
+		shallow: repo.snap.shallow,
 		#[cfg(desktop)]
 		here: menus::here(origin),
 	}
@@ -1341,7 +1867,7 @@ fn repo_context<'a>(app: &Tern, origin: &Origin, repo: &'a RepoSession) -> RepoC
 
 /// The file View diff / View file / File history open when no diff is
 /// open: the selected commit's first file, else the first changed file.
-fn context_file(repo: &RepoSession) -> Option<DiffRequest> {
+pub fn context_file(repo: &RepoSession) -> Option<DiffRequest> {
 	if let (Some(id), Some(detail)) = (repo.sel.commit(), &repo.detail)
 		&& detail.id == id
 		&& let Some(f) = detail.files.first()
@@ -1434,8 +1960,14 @@ fn with(app: &mut Tern, origin: &Origin, f: impl FnOnce(&mut RepoSession, &mut N
 }
 
 /// Opens `request` in `mode` in a git block (selecting the working tree
-/// for its scopes).
+/// for its scopes), guarding unsaved inline edits.
 fn open_file(app: &mut Tern, origin: &Origin, request: DiffRequest, mode: OpenMode) {
+	if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::OpenFile {
+		request: request.clone(),
+		mode,
+	}) {
+		return;
+	}
 	block(app, origin);
 	let wip = matches!(request.scope, DiffScope::Staged | DiffScope::Unstaged);
 	with(app, origin, |repo, _| {
@@ -1451,7 +1983,12 @@ fn view(app: &mut Tern, origin: &Origin, mode: OpenMode) {
 	let Some(repo) = app.session.repos.get(&origin.root) else {
 		return;
 	};
-	if repo.open.is_some() {
+	if let Some(open_mode) = repo.open.as_ref().map(|o| o.mode) {
+		if open_mode != mode
+			&& dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::SetMode(mode))
+		{
+			return;
+		}
 		block(app, origin);
 		with(app, origin, |repo, _| repo.set_mode(mode));
 	} else if let Some(request) = context_file(repo) {
@@ -1489,6 +2026,9 @@ fn in_block(app: &mut Tern, origin: &Origin, f: impl FnOnce(&mut Tern, u64)) {
 
 /// Selects the working tree and shows it ([`changes::show`]).
 fn show_wip(app: &mut Tern, origin: &Origin) {
+	if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::ShowWip) {
+		return;
+	}
 	with(app, origin, |repo, _| {
 		repo.close_file();
 		repo.select_wip();
@@ -1498,6 +2038,9 @@ fn show_wip(app: &mut Tern, origin: &Origin) {
 
 /// Runs a chosen palette action on the focused repository.
 pub fn choose(app: &mut Tern, action: Action) {
+	if let Some(key) = action.frecency_key() {
+		app.git.frecency.record(&key, super::fmt::now());
+	}
 	match action {
 		Action::CloneRepo | Action::InitRepo => {
 			// Repositories are made on the focused repository's or pane's
@@ -1537,6 +2080,8 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 		Action::ToggleWrap => crate::view::diff::toggle_wrap(app),
 		Action::CycleWhitespace => in_block(app, origin, super::diff::cycle_whitespace),
 		Action::ToggleRendered => in_block(app, origin, super::diff::rendered::toggle),
+		Action::ToggleBlame => in_block(app, origin, super::diff::toggle_blame),
+		Action::ToggleSyntaxHighlight => crate::view::diff::toggle_syntax_highlight(app),
 		Action::ExpandContext => in_block(app, origin, super::diff::expand_context),
 		Action::AllContext => in_block(app, origin, super::diff::toggle_all_context),
 		Action::AiStage => {
@@ -1566,7 +2111,12 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 				},
 			);
 		},
-		Action::CloseDiff => with(app, origin, |repo, _| repo.close_file()),
+		Action::CloseDiff => {
+			if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::CloseFile) {
+				return;
+			}
+			with(app, origin, |repo, _| repo.close_file());
+		},
 		Action::Zoom(step) => in_block(app, origin, |app, id| super::diff::zoom(app, id, step)),
 		Action::Travel(way) => in_block(app, origin, |app, id| {
 			travel::go(app, id, way);
@@ -1588,8 +2138,16 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 				menus::external_editor(app, origin, Some(&path));
 			}
 		},
-		Action::EditFile => {
+		#[cfg(desktop)]
+		Action::ExternalDiff => {
 			if let Some((path, ..)) = open_path(app, origin) {
+				menus::external_diff(app, origin, &path);
+			}
+		},
+		Action::EditFile => {
+			if let Some(id) = origin.block.filter(|&id| super::view(app, id).is_some()) {
+				editor::start_inline(app, id);
+			} else if let Some((path, ..)) = open_path(app, origin) {
 				editor::start(app, origin, &path);
 			}
 		},
@@ -1598,7 +2156,7 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 		Action::Commit { push } => commit(app, origin, push),
 		Action::CreateBranch => toolbar::new_branch(app, origin),
 		Action::Fetch => app.session.repos.fetch(&origin.root),
-		Action::Pull(mode) => app.session.repos.pull(&origin.root, mode),
+		Action::Pull(mode) => super::pull(app, origin, mode),
 		Action::Push => git(app, Op::Push { force: false }),
 		Action::ForcePush => dialog::open(app, origin, Form::Confirm {
 			title:  tr!("git.palette.force_push").into_owned(),
@@ -1625,6 +2183,11 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 			git.path_tree = !git.path_tree;
 			app.session.save_settings();
 		},
+		Action::ToggleGraphDensity => {
+			let git = &mut app.session.settings.git;
+			git.graph_density = git.graph_density.toggle();
+			app.session.save_settings();
+		},
 		Action::SelectWip => show_wip(app, origin),
 		Action::Undo => toolbar::undo(app, origin),
 		Action::Redo => toolbar::redo(app, origin),
@@ -1632,6 +2195,9 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 		#[cfg(desktop)]
 		Action::ExternalEditor => menus::external_editor(app, origin, None),
 		Action::SearchCommits => in_block(app, origin, |app, id| {
+			if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::CloseFile) {
+				return;
+			}
 			with(app, origin, |repo, _| {
 				repo.close_file();
 				repo.open_search();
@@ -1648,35 +2214,83 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 			changes::show(app, origin);
 			app.session.repos.ask_ai_compose(&origin.root);
 		},
+		Action::InteractiveRebase { base, label } => {
+			super::rebase::start_interactive(app, origin, base, label);
+		},
+		Action::InteractiveCherryPick(shas) => {
+			super::rebase::start_cherry_pick(app, origin, shas);
+		},
+		Action::RewordCommit(id) => {
+			if crate::view::phone::on(app) {
+				return;
+			}
+			block(app, origin);
+			with(app, origin, |repo, _| repo.select_commit(&id, false, false));
+			app.render();
+			let block_id = origin.block.or_else(|| {
+				super::mounted(app)
+					.into_iter()
+					.find(|&bid| super::root(app, bid).as_ref() == Some(&origin.root))
+			});
+			if let Some(bid) = block_id {
+				super::inspector::start_inline_reword(app, bid);
+			}
+		},
 		Action::AddRemote => dialog::open(app, origin, Form::AddRemote),
 		Action::Continue => git(app, Op::Continue),
 		Action::Abort => git(app, Op::Abort),
 		Action::CheckoutCommit(id) => git(app, Op::CheckoutDetached(id)),
-		Action::BranchHere(id) => dialog::open(app, origin, Form::CreateBranch { at: Some(id) }),
-		Action::TagHere(id) => dialog::open(app, origin, Form::CreateTag { at: id }),
+		Action::BranchHere(id) => {
+			super::prompt::open(app, origin, super::prompt::PromptRequest::create_branch(Some(id)));
+		},
+		Action::TagHere(id) => {
+			super::prompt::open(app, origin, super::prompt::PromptRequest::create_tag(id));
+		},
 		Action::CherryPick(id) => git(app, Op::CherryPick(id)),
 		Action::Revert(id) => git(app, Op::Revert(id)),
-		Action::Reset(to, ResetMode::Hard) => dialog::open(app, origin, Form::Confirm {
-			title:  tr!("git.palette.reset_hard").into_owned(),
-			body:   tr!("git.palette.every_uncommitted_change_in_the_working").into_owned(),
-			action: tr!("git.palette.reset_hard_2").into_owned(),
-			danger: true,
-			op:     Op::Reset { to, mode: ResetMode::Hard },
-		}),
-		Action::Reset(to, mode) => git(app, Op::Reset { to, mode }),
-		Action::EditMessage => {
-			let detail = app
+		Action::Reset(to, ResetMode::Hard) => {
+			let head = app
 				.session
 				.repos
 				.get(&origin.root)
-				.and_then(|r| r.detail.clone());
-			let (summary, body) = detail.map_or_default(|d| (d.subject.clone(), d.body.clone()));
-			dialog::open(app, origin, Form::EditMessage { summary, body });
+				.and_then(|r| r.snap.head.branch())
+				.unwrap_or("HEAD")
+				.to_owned();
+			dialog::open(app, origin, Form::Confirm {
+				title:  tr!(
+					"git.menus.reset_hard_title",
+					branch = &head,
+					commit = stencil_git::model::short(&to)
+				),
+				body:   tr!("git.palette.every_uncommitted_change_in_the_working").into_owned(),
+				action: tr!("git.palette.reset_hard_2").into_owned(),
+				danger: true,
+				op:     Op::Reset { to, mode: ResetMode::Hard },
+			});
+		},
+		Action::Reset(to, mode) => git(app, Op::Reset { to, mode }),
+		Action::EditMessage => {
+			dialog::edit_message(app, origin);
 		},
 		Action::CopySha(id) => menus::copy(app, &id),
 		Action::CopyBranch(name) => menus::copy(app, &name),
 		Action::SavePatch(id) => dialog::open(app, origin, Form::SavePatch { id }),
 		Action::Lfs(op) => git(app, Op::Lfs(op)),
+		Action::Maintenance => {
+			let can_run = app
+				.session
+				.repos
+				.get(&origin.root)
+				.is_some_and(|repo| repo.ready && !repo.maintenance_pending());
+			if can_run {
+				app.session.repos.notes.push(
+					Level::Info,
+					tr!("git.palette.running_repo_maintenance"),
+					tr!("git.palette.optimizing_repo_detail"),
+				);
+				git(app, Op::Maintenance);
+			}
+		},
 		Action::Refresh => app.session.repos.reload(&origin.root),
 		Action::JumpHead => {
 			let head = app
@@ -1688,17 +2302,83 @@ pub fn run(app: &mut Tern, origin: &Origin, action: Action) {
 				jump(app, origin, &id);
 			}
 		},
+		Action::ToggleSmartBranches => {
+			super::edit_visibility(app, origin, RefVisibility::toggle_smart_branches);
+		},
+		Action::ToggleSoloHead(full_ref) => {
+			super::edit_visibility(app, origin, |v| v.toggle_solo_ref(&full_ref));
+		},
+		Action::ClearSolo => {
+			super::edit_visibility(app, origin, RefVisibility::clear_solo);
+		},
+		Action::ResetVisibility => {
+			super::edit_visibility(app, origin, RefVisibility::reset_filters);
+		},
+		Action::TogglePin(full_ref) => {
+			super::edit_visibility(app, origin, |v| v.toggle_pin(&full_ref));
+		},
+		Action::JumpPinned => super::jump_pinned(app, origin),
+		Action::UnpinBranch => {
+			super::edit_visibility(app, origin, RefVisibility::unpin);
+		},
 		Action::CloneRepo => dialog::open(app, origin, Form::Clone),
 		Action::InitRepo => dialog::open(app, origin, Form::InitRepo),
 		Action::Prefs => prefs::open(app, Some(prefs::Page::Git)),
 		Action::Scope(scope) => crate::view::palette::open_scope(app, scope),
-		Action::Checkout(name) => git(app, Op::Checkout(name)),
+		Action::Checkout(name) => {
+			if let Some(path) = app
+				.session
+				.repos
+				.get(&origin.root)
+				.and_then(|r| checkout_worktree_path(&r.snap, &name))
+			{
+				menus::open_worktree(app, &origin.root, &path);
+			} else {
+				git(app, Op::Checkout(name));
+			}
+		},
 		Action::Jump(id) => jump(app, origin, &id),
+		Action::BranchCleanup => dialog::open(app, origin, Form::BranchCleanup),
+		Action::Deepen(n) => git(app, Op::Deepen(n)),
+		Action::Unshallow => git(app, Op::Unshallow),
+		Action::AddSubmodule => dialog::open(app, origin, Form::AddSubmodule),
+		Action::UpdateSubmodules => {
+			git(app, Op::SubmoduleUpdate { path: None, init: true, recursive: true });
+		},
+		Action::SyncSubmodules => git(app, Op::SubmoduleSync(None)),
+		Action::AddWorktree => dialog::open(app, origin, Form::AddWorktree { target: None }),
+		Action::PruneWorktrees => git(app, Op::WorktreePrune),
+		Action::ToggleDock => {
+			let dock = &mut app.session.settings.git.inspector_dock;
+			*dock = match *dock {
+				stencil_git::settings::InspectorDock::Right => {
+					stencil_git::settings::InspectorDock::Bottom
+				},
+				stencil_git::settings::InspectorDock::Bottom => {
+					stencil_git::settings::InspectorDock::Right
+				},
+			};
+			app.session.save_settings();
+		},
 	}
+}
+
+/// Resolves the linked worktree path holding the local branch corresponding to
+/// `name` (either a local branch name or a remote branch like `origin/feat`).
+fn checkout_worktree_path(snap: &Snapshot, name: &str) -> Option<std::path::PathBuf> {
+	let short = snap
+		.branches
+		.iter()
+		.find(|b| b.name == name)
+		.map_or(name, Branch::short);
+	menus::worktree_holding_branch(snap, short).map(|w| w.path.clone())
 }
 
 /// Selects commit `id` and scrolls a git block's graph to it.
 fn jump(app: &mut Tern, origin: &Origin, id: &str) {
+	if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::Jump { target: id.to_owned() }) {
+		return;
+	}
 	block(app, origin);
 	with(app, origin, |repo, _| {
 		repo.close_file();
@@ -1716,6 +2396,9 @@ fn commit(app: &mut Tern, origin: &Origin, push: bool) {
 		.is_some_and(RepoSession::can_commit);
 	if ready {
 		with(app, origin, |repo, notes| repo.commit(push, notes));
+		return;
+	}
+	if dialog::guard_unsaved(app, origin, dialog::AfterUnsaved::ShowWip) {
 		return;
 	}
 	with(app, origin, |repo, _| repo.close_file());
@@ -1750,41 +2433,44 @@ mod tests {
 
 	fn commit(id: &str, subject: &str, author: &str) -> Commit {
 		Commit {
-			id:      id.to_owned(),
-			subject: subject.to_owned(),
-			author:  author.to_owned(),
-			summary: String::new(),
-			email:   format!("{author}@example.com"),
-			time:    0,
-			parents: Vec::new(),
-			refs:    Vec::new(),
-			local:   false,
+			id:         id.to_owned(),
+			subject:    subject.to_owned(),
+			author:     author.to_owned(),
+			summary:    String::new(),
+			email:      format!("{author}@example.com"),
+			time:       0,
+			parents:    Vec::new(),
+			refs:       Vec::new(),
+			local:      false,
+			signature:  None,
+			co_authors: Vec::new(),
 		}
 	}
 
 	struct Fixture {
-		head:     Head,
-		branches: Vec<Branch>,
-		commits:  Vec<Commit>,
-		files:    Vec<WorkingFile>,
+		head:       Head,
+		branches:   Vec<Branch>,
+		commits:    Vec<Commit>,
+		files:      Vec<WorkingFile>,
+		visibility: RefVisibility,
 	}
 
 	impl Fixture {
 		fn new() -> Self {
 			Self {
-				head:     Head::Branch { name: String::from("main"), oid: Some("a".repeat(40)) },
-				branches: vec![
+				head:       Head::Branch { name: String::from("main"), oid: Some("a".repeat(40)) },
+				branches:   vec![
 					branch("main", None, true),
 					branch("feature/login", None, false),
 					branch("origin/main", Some("origin"), false),
 					branch("origin/release", Some("origin"), false),
 				],
-				commits:  vec![
+				commits:    vec![
 					commit(&format!("abcd{}", "1".repeat(36)), "Fix login redirect", "Ada"),
 					commit(&format!("ef01{}", "2".repeat(36)), "Add palette", "Grace"),
 					commit(&format!("9876{}", "3".repeat(36)), "Refactor fetch loop", "Linus"),
 				],
-				files:    vec![
+				files:      vec![
 					WorkingFile {
 						path:           String::from("src/main.rs"),
 						old_path:       None,
@@ -1808,12 +2494,13 @@ mod tests {
 						unstaged_stamp: 0,
 					},
 				],
+				visibility: RefVisibility::default(),
 			}
 		}
 
 		fn ctx(&self, open: Option<OpenCtx>) -> Context<'_> {
 			Context {
-				repo:  Some(RepoCtx {
+				repo:    Some(RepoCtx {
 					head: &self.head,
 					branches: &self.branches,
 					commits: &self.commits,
@@ -1828,11 +2515,16 @@ mod tests {
 					back: false,
 					forward: false,
 					file: None,
+					visibility: &self.visibility,
 					here: true,
+					shallow: false,
 				}),
-				split: false,
-				tree:  false,
-				now:   0,
+				split:   false,
+				blame:   false,
+				tree:    false,
+				density: GraphDensity::Rich,
+				phone:   false,
+				now:     0,
 			}
 		}
 	}
@@ -1871,6 +2563,7 @@ mod tests {
 			"View working directory changes",
 			"Amend last commit…",
 			"Show files as tree",
+			"Compact graph density",
 			"Open terminal here",
 			"Open in external editor",
 			"Clone repository…",
@@ -1886,12 +2579,13 @@ mod tests {
 	fn editor_variant_leads_while_a_diff_is_open() {
 		let f = Fixture::new();
 		let open = OpenCtx {
-			mode:     OpenMode::Diff,
-			wip:      Some(false),
-			picked:   false,
-			has_hunk: true,
-			can_edit: true,
-			markdown: false,
+			mode:      OpenMode::Diff,
+			wip:       Some(false),
+			picked:    false,
+			has_hunk:  true,
+			can_edit:  true,
+			markdown:  false,
+			can_blame: true,
 		};
 		let ctx = f.ctx(Some(open));
 		let sections = search(&ctx, Scope::All, "");
@@ -2069,10 +2763,29 @@ mod tests {
 
 	#[test]
 	fn no_repository_keeps_clone_and_create_only() {
-		let ctx = Context { repo: None, split: false, tree: false, now: 0 };
+		let ctx = Context {
+			repo:    None,
+			split:   false,
+			blame:   false,
+			tree:    false,
+			density: GraphDensity::Rich,
+			phone:   false,
+			now:     0,
+		};
 		let labels = all_labels(&ctx, Scope::All);
 		assert_eq!(labels, ["Clone repository…", "Create repository…"]);
 		assert!(search(&ctx, Scope::Git, "").is_empty());
+	}
+
+	#[test]
+	fn graph_density_command_flips_label_with_setting() {
+		let f = Fixture::new();
+		let mut ctx = f.ctx(None);
+		let rich_labels = labels(&search(&ctx, Scope::Commands, "density"), Group::Commands);
+		assert!(rich_labels.iter().any(|l| l == "Compact graph density"), "{rich_labels:?}");
+		ctx.density = GraphDensity::Compact;
+		let compact_labels = labels(&search(&ctx, Scope::Commands, "density"), Group::Commands);
+		assert!(compact_labels.iter().any(|l| l == "Rich graph density"), "{compact_labels:?}");
 	}
 
 	/// The Branches section as every branch made into a row, ranked and
@@ -2122,11 +2835,11 @@ mod tests {
 		let ctx = f.ctx(None);
 		for (query, cap) in [("", 5), ("", 300), ("topic", 8), ("login", 8), ("tpc1", 3), ("zzz", 8)]
 		{
-			let (hits, total) = branch_hits(&ctx, query, cap);
+			let (hits, total) = branch_hits(&ctx, query, cap, None);
 			let labels: Vec<String> = hits.into_iter().map(|h| h.item.label).collect();
 			assert_eq!((labels, total), branches_by_ranking_all(&f.branches, query, cap), "{query:?}");
 		}
-		let (hits, _) = branch_hits(&ctx, "", 300);
+		let (hits, _) = branch_hits(&ctx, "", 300, None);
 		let labels: Vec<&str> = hits.iter().map(|h| h.item.label.as_str()).collect();
 		assert_eq!(
 			labels[..4],
@@ -2155,5 +2868,119 @@ mod tests {
 			.find(|s| s.group == Group::Branches)
 			.expect("branches");
 		assert_eq!((sec.hits.len(), sec.more), (8, 1));
+	}
+
+	#[test]
+	fn frecency_decays_over_time_and_boosts_frequent_commands() {
+		let mut frec = Frecency::default();
+		let t0 = 1_700_000_000;
+		assert_eq!(frec.boost("cmd:push", t0), 0.0);
+		frec.record("cmd:push", t0);
+		let b1 = frec.boost("cmd:push", t0);
+		frec.record("cmd:push", t0);
+		frec.record("cmd:push", t0);
+		let b3 = frec.boost("cmd:push", t0);
+		assert!(b3 > b1 && b1 > 0.0, "higher count boosts higher");
+
+		// After one 7-day half-life, boost halves.
+		let after_week = frec.boost("cmd:push", t0 + 7 * 86_400);
+		assert!((after_week - b3 * 0.5).abs() < 1e-6);
+
+		// Among commands found by a shared synonym, a frequently used one comes
+		// first; a command named by the query stays above them.
+		let f = Fixture::new();
+		let mut ctx = f.ctx(None);
+		ctx.now = t0;
+		let mut frec2 = Frecency::default();
+		for _ in 0..10 {
+			frec2.record("cmd:push", t0);
+		}
+		let sections = search_with_frecency(&ctx, Scope::Commands, "sync", Some(&frec2));
+		let cmds = &sections[0].hits;
+		assert_eq!(cmds[0].item.action, Action::SyncSubmodules);
+		assert_eq!(cmds[1].item.action, Action::Push);
+	}
+
+	#[test]
+	fn live_search_commits_domain_and_shallow_cleanup_commands() {
+		let f = Fixture::new();
+		let mut ctx = f.ctx(None);
+		if let Some(repo) = &mut ctx.repo {
+			repo.shallow = true;
+		}
+		assert_eq!(parse_commit_search_domain("commits: login"), Some("login"));
+		assert_eq!(parse_commit_search_domain("#ef01"), Some("ef01"));
+		assert_eq!(parse_commit_search_domain("fetch"), None);
+
+		// Live SEARCH_COMMITS prefix scopes strictly to Group::Commits.
+		let secs = search(&ctx, Scope::All, "commits: login");
+		assert_eq!(secs.len(), 1);
+		assert_eq!(secs[0].group, Group::Commits);
+		assert_eq!(secs[0].hits[0].item.label, "Fix login redirect");
+
+		// Synonym keyword ("shelve") finds Stash changes.
+		let shelve = search(&ctx, Scope::Commands, "shelve");
+		assert!(
+			shelve[0]
+				.hits
+				.iter()
+				.any(|h| h.item.action == Action::Stash)
+		);
+
+		// Shallow & cleanup commands appear when applicable.
+		let cmds = labels(&search(&ctx, Scope::Commands, ""), Group::Commands);
+		assert!(cmds.iter().any(|l| l == "Clean up branches…"));
+		assert!(cmds.iter().any(|l| l == "Deepen history (+50)"));
+		assert!(cmds.iter().any(|l| l == "Unshallow repository"));
+	}
+
+	#[test]
+	fn checkout_worktree_path_matches_local_and_remote_branch_names() {
+		let snap = Snapshot {
+			branches: vec![
+				Branch {
+					name:     String::from("feat/wt"),
+					remote:   None,
+					target:   String::from("111"),
+					upstream: Some(String::from("origin/feat/wt")),
+					ahead:    0,
+					behind:   0,
+					gone:     false,
+					current:  false,
+				},
+				Branch {
+					name:     String::from("origin/feat/wt"),
+					remote:   Some(String::from("origin")),
+					target:   String::from("111"),
+					upstream: None,
+					ahead:    0,
+					behind:   0,
+					gone:     false,
+					current:  false,
+				},
+			],
+			worktrees: vec![stencil_git::model::Worktree {
+				name:          String::from("wt-feat"),
+				path:          std::path::PathBuf::from("/tmp/wt-feat"),
+				branch:        Some(String::from("feat/wt")),
+				head:          Some(String::from("111")),
+				changes:       0,
+				diff_counts:   stencil_git::model::DiffCounts::default(),
+				locked:        false,
+				locked_reason: None,
+				prunable:      false,
+				kind:          stencil_git::model::WorktreeKind::Linked,
+			}],
+			..Snapshot::default()
+		};
+		assert_eq!(
+			checkout_worktree_path(&snap, "feat/wt"),
+			Some(std::path::PathBuf::from("/tmp/wt-feat"))
+		);
+		assert_eq!(
+			checkout_worktree_path(&snap, "origin/feat/wt"),
+			Some(std::path::PathBuf::from("/tmp/wt-feat"))
+		);
+		assert_eq!(checkout_worktree_path(&snap, "other"), None);
 	}
 }

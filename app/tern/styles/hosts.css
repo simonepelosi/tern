@@ -119,10 +119,9 @@
 	:scope.tn-peers {
 		display: flex;
 		align-items: center;
-		justify-content: flex-end;
 		flex: none;
 		padding: 5px;
-		margin-left: 8px;
+		margin-right: 6px;
 		border-radius: 8px;
 		transition:
 			background 0.15s var(--ease),
@@ -154,9 +153,6 @@
 		.tn-peer-more {
 			margin-left: -5px;
 		}
-		:is(.tn-peer-av, .tn-peer-more) + .tn-me {
-			margin-left: -3px;
-		}
 	}
 	.tn-peer-av {
 		width: 20px;
@@ -178,6 +174,10 @@
 		&.has-img {
 			color: transparent;
 			background: none;
+		}
+		/* the first other: it follows the account's picture and name */
+		.tn-peers .tn-peers-nm + & {
+			margin-left: -3px;
 		}
 		&.c1 {
 			background: var(--accent-fill);
@@ -215,15 +215,9 @@
    others at the end (tabs.css keeps the bare stack in the head row of
    vertical tabs) */
 	html.lay-rail.tabs-h :scope.tn-peers {
-		justify-content: flex-start;
 		width: 100%;
 		margin: 0 0 4px;
 		padding-right: 8px;
-		.tn-me,
-		.tn-peers-nm {
-			order: -1;
-			margin-left: 0;
-		}
 		color: var(--t2);
 		&:hover {
 			color: var(--t1);
@@ -302,7 +296,7 @@
 		box-shadow: var(--pop-shadow);
 		-stencil-backdrop-sense: auto;
 		animation: tnHpIn 0.28s spring(280ms, 0);
-		transform-origin: var(--hp-origin, 0%) 0;
+		transform-origin: 0 0;
 		zoom: var(--tn-zoom, 1);
 		> * {
 			animation: tnFaceIn 0.16s var(--out) 0.04s backwards;

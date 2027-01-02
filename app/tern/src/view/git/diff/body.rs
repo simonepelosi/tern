@@ -42,7 +42,11 @@ use std::{
 
 use stencil_diff::layout::{self, Expand, Layout, Region, Side, Vis};
 use stencil_git::{
-	model::{DiffDoc, FileDoc, Hunk, Line, Rev, Scope, short},
+	diff::FindMatcher,
+	model::{
+		DiffDoc, FileDoc, Hunk, Line, ModeChange, Oid, Rev, Scope, is_outside_sparse_cone, short,
+	},
+	ops::Op,
 	repo::{Lines, Open, OpenMode, RowAction},
 };
 use stencil_i18n::tr;
@@ -62,12 +66,18 @@ use crate::{
 		Tern,
 		diff::{
 			self, model,
-			rows::{self, ADVANCE, Hl, HlSource, Look, Rows, Runs, ScrollData},
+			rows::{
+				self, ADVANCE, BlameLook, FindOptions, Hl, HlSource, Look, Rows, Runs, ScrollData,
+			},
 		},
 		git::{self, Origin, dialog, editor, fmt, menus},
 		touch::{self, Haptic},
 	},
 };
+
+/// Minimum split-diff viewport width (px) that keeps the compact inline blame
+/// gutter visible beside the right code column.
+const SPLIT_BLAME_MIN_WIDTH: f32 = 960.0;
 
 /// What the body shows.
 #[derive(Clone, Debug)]
@@ -89,6 +99,8 @@ enum Show {
 	Stream((u64, u32)),
 	/// A media or binary change: its sides as previews and cards.
 	Assets(Arc<DiffDoc>),
+	/// A submodule gitlink commit pointer change.
+	Submodule(Arc<DiffDoc>),
 }
 
 impl Show {
@@ -99,7 +111,9 @@ impl Show {
 			(Self::Loading, Self::Loading) | (Self::Binary, Self::Binary) => true,
 			(Self::Error(a), Self::Error(b)) => a == b,
 			(Self::Empty(a, b), Self::Empty(c, d)) => a == c && b == d,
-			(Self::Diff(a), Self::Diff(b)) | (Self::Assets(a), Self::Assets(b)) => Arc::ptr_eq(a, b),
+			(Self::Diff(a), Self::Diff(b))
+			| (Self::Assets(a), Self::Assets(b))
+			| (Self::Submodule(a), Self::Submodule(b)) => Arc::ptr_eq(a, b),
 			(Self::File(a), Self::File(b)) => Rc::ptr_eq(a, b),
 			(Self::Stream(a), Self::Stream(b)) => a == b,
 			_ => false,
@@ -149,24 +163,46 @@ struct Cursor {
 #[derive(Default)]
 pub struct Body {
 	/// The loaded revision or provisional stream.
-	source:      Option<Show>,
+	source:       Option<Show>,
 	/// Its rows.
-	rows:        Rows,
+	rows:         Rows,
 	/// Measured width when wrapping code or comment text.
-	width:       Option<u32>,
+	width:        Option<u32>,
+	/// Whether the scroller met [`SPLIT_BLAME_MIN_WIDTH`] on the last sync or
+	/// refit, so width crossings update the header's blame chip.
+	split_wide:   Option<bool>,
 	/// Independent revisions let plugin updates anchor the view without changing
 	/// the behavior of Tern's own comments.
-	annotations: AnnotationRevisions,
+	annotations:  AnnotationRevisions,
 	/// The notes under the lines ([`Vis::Note`] rows), by note index.
-	notes:       Vec<NoteRow>,
+	notes:        Vec<NoteRow>,
 	/// A gutter drag: its anchor diff row and the row last reached.
-	drag:        Option<(usize, usize)>,
+	drag:         Option<(usize, usize)>,
 	/// For which file unchanged lines are revealed around the hunks.
-	fold:        Fold,
+	fold:         Fold,
 	/// The line cursor (a review's).
-	cursor:      Option<Cursor>,
+	cursor:       Option<Cursor>,
 	/// Where the cursor lands once this file's diff shows.
-	land:        Option<(Owner, Land)>,
+	land:         Option<(Owner, Land)>,
+	/// Last synced `diff::full_context` state (Inline full-file diff mode).
+	full_context: bool,
+	/// Last synced `diff::syntax_highlight` state.
+	syntax_hl:    bool,
+	/// Cached compiled find-in-diff matcher keyed by `(query, case, word,
+	/// regex)` so scroll frames never recompile `regex::Regex`.
+	matcher:      Option<CachedFindMatcher>,
+	/// Last synced banner state `(mode_change, outside_sparse)`, or `None`
+	/// before the first patch.
+	last_banners: Option<(Option<ModeChange>, bool)>,
+}
+
+/// Cached compiled find-in-diff matcher keyed by its search options.
+struct CachedFindMatcher {
+	query:   String,
+	case:    bool,
+	word:    bool,
+	regex:   bool,
+	matcher: Option<FindMatcher>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -355,10 +391,16 @@ pub(super) fn install(ui: &mut Document, root: NodeId, space: NodeId, id: u64) {
 			rows::Action::ApplyHunk { revision, header, action } => {
 				apply_hunk(app, id, revision, header, action);
 			},
+			rows::Action::ApplyLine { revision, row, action } => {
+				apply_line(app, id, revision, row, action);
+			},
 			rows::Action::Comment { shape, idx, old } => {
 				if surface(app, id).is_some_and(|d| d.body.rows.shape == shape) {
 					comments::on_row(app, id, idx, old);
 				}
+			},
+			rows::Action::OpenBlameCommit(sha) => {
+				super::jump_to_commit(app, id, &sha);
 			},
 		});
 		true
@@ -374,6 +416,15 @@ pub(super) fn install(ui: &mut Document, root: NodeId, space: NodeId, id: u64) {
 					menus::open_default(app, &origin, &path);
 				}
 			},
+			RowsAction::OpenSubmodule => open_submodule(app, id, None),
+			RowsAction::SubmoduleUseHead => {
+				if let (Some(origin), Some(o)) = (Origin::block(app, id), super::open(app, id)) {
+					let path = o.request.path.clone();
+					git::run(app, &origin, Op::SubmoduleUseHead(path));
+					app.render();
+				}
+			},
+			RowsAction::OpenSubmoduleCommit(oid) => open_submodule(app, id, Some(oid)),
 		});
 		true
 	});
@@ -398,6 +449,7 @@ pub fn reset(app: &mut Tern, id: u64) {
 	let _ = ui.take_state::<ScrollData>(n.scroll);
 	minimap::clear(ui, diff);
 	fill(app, id);
+	banners(app, id);
 	state(app, id, None);
 	cols(app, id);
 }
@@ -411,6 +463,34 @@ enum RowsAction {
 	NoteMenu { comment: u64, anchor: NodeId },
 	/// Tell the plugin that set `note` of the layout [`Rows::shape`] numbers.
 	PluginNote { shape: u64, note: usize },
+	/// Open the submodule repository in this git block.
+	OpenSubmodule,
+	/// Update the superproject index to the submodule's current checked-out
+	/// HEAD.
+	SubmoduleUseHead,
+	/// Open the submodule repository and inspect its implied commit.
+	OpenSubmoduleCommit(Oid),
+}
+
+/// Opens block `id`'s open submodule path in this git block, optionally
+/// inspecting commit `commit` once navigated, guarding unsaved inline edits.
+fn open_submodule(app: &mut Tern, id: u64, commit: Option<Oid>) {
+	let (Some(root), Some(o)) = (git::root(app, id), super::open(app, id)) else {
+		return;
+	};
+	let path = o.request.path.clone();
+	let to = stencil_files::proto::join(&root.root, path.as_bytes());
+	let place = root.at(to);
+	if let Some(origin) = Origin::block(app, id)
+		&& dialog::guard_unsaved(app, &origin, dialog::AfterUnsaved::OpenSubmodule {
+			block:  id,
+			place:  place.clone(),
+			commit: commit.clone(),
+		}) {
+		app.render();
+		return;
+	}
+	git::navigate_and_inspect(app, id, &place, commit);
 }
 
 /// Hands a click (or Enter) on block `id`'s plugin note `note` to its
@@ -503,7 +583,9 @@ fn show(app: &Tern, id: u64) -> Option<Show> {
 		}
 	};
 	let of_doc = |doc: &Arc<DiffDoc>| {
-		if doc.assets.is_some() {
+		if doc.submodule.is_some() {
+			Show::Submodule(Arc::clone(doc))
+		} else if doc.assets.is_some() {
 			Show::Assets(Arc::clone(doc))
 		} else if doc.binary {
 			Show::Binary
@@ -521,7 +603,9 @@ fn show(app: &Tern, id: u64) -> Option<Show> {
 		OpenMode::File => open.file.as_ref().map_or(Show::Loading, |f| {
 			if f.binary {
 				Show::Binary
-			} else if f.text.is_empty() {
+			} else if f.text.is_empty()
+				&& !(f.rev == Rev::Worktree && editor::is_editing_or_pending(app, id))
+			{
 				Show::Empty(
 					tr!("git.diff_body.empty_file"),
 					tr!("git.diff_body.this_revision_of_the_file_has"),
@@ -585,12 +669,42 @@ pub fn decided(app: &Tern, id: u64) -> bool {
 		.is_some_and(|s| !matches!(s, Show::Loading | Show::Stream(_)))
 }
 
+/// Whether block `id`'s scroller is wide enough (or unmeasured yet) to keep
+/// the compact split-diff blame gutter visible beside the right column.
+fn split_wide(app: &Tern, id: u64) -> bool {
+	surface(app, id).is_none_or(|d| {
+		let w = app.ui.client_size(d.n.scroll).w;
+		w <= 0.0 || w >= SPLIT_BLAME_MIN_WIDTH
+	})
+}
+
+/// Whether block `id`'s surface has room for inline git blame in `open`'s
+/// current view mode.
+///
+/// Whole-file mode uses the code editor's own blame gutter, and unified diffs
+/// always fit; split diffs require at least [`SPLIT_BLAME_MIN_WIDTH`] px.
+pub(in crate::view::git) fn blame_fits(app: &Tern, id: u64, open: &Open) -> bool {
+	open.mode == OpenMode::File || !diff::splits(app) || split_wide(app, id)
+}
+
 /// Rebuilds block `id`'s rows when their content changed, then applies a
 /// pending seek and fills the viewport.
 pub fn sync(app: &mut Tern, id: u64) {
 	let Some(show) = show(app, id) else {
 		return;
 	};
+	let phone = crate::view::phone::on(app);
+	let is_diff = matches!(show, Show::Diff(_));
+	let split_rows = is_diff && diff::splits(app);
+	let want_blame = !phone && app.session.settings.git.diff_blame;
+	let measured_wide = split_wide(app, id);
+	if let Some(diff) = surface_mut(app, id) {
+		diff.body.split_wide = Some(measured_wide);
+	}
+	let wide_for_blame = !split_rows || measured_wide;
+	if want_blame && matches!(show, Show::Diff(_) | Show::File(_)) && wide_for_blame {
+		git::with_repo(app, id, |repo, _| repo.load_blame());
+	}
 	let Some(open) = super::open(app, id) else {
 		return;
 	};
@@ -605,8 +719,13 @@ pub fn sync(app: &mut Tern, id: u64) {
 		.as_ref()
 		.is_none_or(|(path, scope)| *path != open.request.path || *scope != open.request.scope);
 	let content_changed = b.source.as_ref().is_none_or(|old| !old.same_source(&show));
-	let is_diff = matches!(show, Show::Diff(_));
-	let split_rows = is_diff && diff::splits(app);
+	let blame_rows = want_blame
+		&& is_diff
+		&& !super::rendered::shown(app, id)
+		&& wide_for_blame
+		&& open.blame_for_rev().is_some();
+	let full_ctx = is_diff && !split_rows && diff::full_context(app);
+	let syntax_hl = diff::syntax_highlight(app);
 	let wrap = is_diff && diff::wraps(app);
 	let annotations = match &show {
 		Show::Diff(doc) => annotations(app, id, doc),
@@ -614,11 +733,14 @@ pub fn sync(app: &mut Tern, id: u64) {
 	};
 	let width = (wrap || annotations.any()).then(|| wrap_width(app.ui.client_size(n.scroll)));
 	let size = font(app);
-	let pick = picks(open, crate::view::phone::on(app));
+	let pick = picks(open, phone);
 	let rebuilt = content_changed
 		|| changed_file
 		|| b.fold.changed
 		|| b.rows.split != split_rows
+		|| b.rows.blame != blame_rows
+		|| b.full_context != full_ctx
+		|| b.syntax_hl != syntax_hl
 		|| b.annotations != annotations
 		|| b.width != width
 		|| (b.rows.cols > 0) != wrap
@@ -636,9 +758,9 @@ pub fn sync(app: &mut Tern, id: u64) {
 	if let Show::Stream(_) = show {
 		grow(app, id);
 	}
+	banners(app, id);
 	update_scroll(app, id, pick, content_changed);
 	highlight(app, id, &show, content_changed);
-	super::rendered::sync(app, id, matches!(show, Show::Diff(_)));
 	if let Show::File(file) = &show {
 		if rebuilt {
 			// Release the old demand even if the scroller is now hidden.
@@ -646,15 +768,17 @@ pub fn sync(app: &mut Tern, id: u64) {
 			editor::remark(app, id);
 		}
 		editor::show_file(app, id, file);
+		super::rendered::sync(app, id, false, Some(file));
 		// The code view keeps its own place.
 		if let Some(open) = git::repo_mut(app, id).and_then(|r| r.open.as_mut()) {
 			open.seek = None;
 		}
 		return;
 	}
-	if editor::shown(app, id) {
+	if editor::shown(app, id) || editor::has_pending_edit(app, id) {
 		editor::hide(app, id);
 	}
+	super::rendered::sync(app, id, matches!(show, Show::Diff(_)), None);
 	seek(app, id);
 	land_now(app, id);
 	fill(app, id);
@@ -1006,6 +1130,14 @@ fn grow(app: &mut Tern, id: u64) {
 /// streamed sides keeps the job that highlighted them while streaming, so
 /// its rows light up with whole-file context and without starting over.
 fn highlight(app: &mut Tern, id: u64, show: &Show, content_changed: bool) {
+	if !diff::syntax_highlight(app) {
+		if let Some(diff) = surface_mut(app, id)
+			&& diff.body.rows.hl.take().is_some()
+		{
+			diff.body.rows.shape += 1;
+		}
+		return;
+	}
 	let Some(open) = super::open(app, id) else {
 		return;
 	};
@@ -1067,6 +1199,10 @@ fn rebuild(
 	annotations: AnnotationRevisions,
 ) {
 	let _span = tracing::trace_span!("diff_layout", id).entered();
+	let font = f32::from(font(app));
+	let split_rows = matches!(show, Show::Diff(_)) && diff::splits(app);
+	let full_ctx = matches!(show, Show::Diff(_)) && !split_rows && diff::full_context(app);
+	let syntax_hl = diff::syntax_highlight(app);
 	let context = match show {
 		Show::Diff(doc) if content_changed => whole_sides(app, id, doc),
 		_ => None,
@@ -1076,8 +1212,12 @@ fn rebuild(
 	{
 		super::media::clear(app, id);
 	}
-	let font = f32::from(font(app));
-	let split_rows = matches!(show, Show::Diff(_)) && diff::splits(app);
+	let blame_rows = !crate::view::phone::on(app)
+		&& matches!(show, Show::Diff(_))
+		&& app.session.settings.git.diff_blame
+		&& !super::rendered::shown(app, id)
+		&& (!split_rows || split_wide(app, id))
+		&& super::open(app, id).is_some_and(|o| o.blame_for_rev().is_some());
 	let wrap = width.filter(|_| diff::wraps(app));
 	let source = annotations
 		.review
@@ -1105,9 +1245,11 @@ fn rebuild(
 	let n = view.diff.n;
 	let b = &mut view.diff.body;
 	let split_changed = b.rows.split != split_rows;
+	let full_ctx_changed = b.full_context != full_ctx;
 	let preserve_scroll = b.annotations.plugins != annotations.plugins
 		&& !content_changed
 		&& !split_changed
+		&& !full_ctx_changed
 		&& !b.fold.changed
 		&& b.rows.cw == font * ADVANCE
 		&& (b.rows.cols > 0) == wrap.is_some()
@@ -1134,6 +1276,9 @@ fn rebuild(
 	b.width = width;
 	b.annotations = annotations;
 	b.rows.split = split_rows;
+	b.rows.blame = blame_rows;
+	b.full_context = full_ctx;
+	b.syntax_hl = syntax_hl;
 	b.fold.changed = false;
 	if content_changed {
 		b.rows.revision += 1;
@@ -1165,6 +1310,11 @@ fn rebuild(
 				.unwrap_or_default();
 			b.rows.stream = Some(lines.clone());
 		}
+	}
+	if full_ctx {
+		b.rows.reveal.all(&b.rows.regions);
+	} else if full_ctx_changed {
+		b.rows.reveal.clear();
 	}
 	b.rows.shape(wrap);
 	b.notes.clear();
@@ -1204,6 +1354,7 @@ fn rebuild(
 	let view = n.view(ui);
 	ui.toggle_class(view, "st", !text);
 	ui.toggle_class(view, "split", split_rows);
+	ui.toggle_class(view, "blame", blame_rows);
 	ui.toggle_class(view, "file", matches!(show, Show::File(_) | Show::Stream(_)));
 	ui.toggle_class(view, "whole", matches!(show, Show::File(_)));
 	// The whole file shows the code view's own rail.
@@ -1361,21 +1512,108 @@ fn side_text<'a>(
 fn note_cols(b: &Body, width: u32, split: bool) -> usize {
 	let gw = (b.rows.digits() as f32).mul_add(b.rows.cw, 14.0 * b.rows.pad);
 	let gutters = if split { gw } else { gw * 2.0 };
-	let left = 20.0f32.mul_add(b.rows.pad, gutters);
+	let blame_w = if !split && b.rows.blame {
+		184.0 * b.rows.pad
+	} else {
+		0.0
+	};
+	let left = 20.0f32.mul_add(b.rows.pad, gutters) + blame_w;
 	let text = 40.0f32.mul_add(-b.rows.pad, width as f32 - left);
 	(text / b.rows.cw.max(1.0)).floor().max(16.0) as usize
 }
 
-/// Block `id`'s loading skeleton, or the binary / error / empty card, or a
-/// media change's sides.
+/// Renders inline banners above the diff/file body: File Mode Changes (with
+/// the Windows `core.filemode` note) and Sparse-Checkout Read-Only notices.
+fn banners(app: &mut Tern, id: u64) {
+	let Some(n) = super::nodes(app, id) else {
+		return;
+	};
+	let unchanged = {
+		let (mode, sparse) = git::repo(app, id)
+			.and_then(|repo| {
+				let open = repo.open.as_ref()?;
+				let mode = open.diff().and_then(|d| d.mode_change.as_ref());
+				let sparse = repo
+					.prefs
+					.as_ref()
+					.and_then(|p| p.sparse.as_deref())
+					.is_some_and(|list| is_outside_sparse_cone(list, &open.request.path));
+				Some((mode, sparse))
+			})
+			.unwrap_or((None, false));
+		surface(app, id).is_some_and(|d| {
+			d.body
+				.last_banners
+				.as_ref()
+				.is_some_and(|(m, s)| m.as_ref() == mode && *s == sparse)
+		})
+	};
+	if unchanged {
+		return;
+	}
+	let (mode_change, outside_sparse) = git::repo(app, id)
+		.and_then(|repo| {
+			let open = repo.open.as_ref()?;
+			let mode = open.diff().and_then(|d| d.mode_change.clone());
+			let sparse = repo
+				.prefs
+				.as_ref()
+				.and_then(|p| p.sparse.as_deref())
+				.is_some_and(|list| is_outside_sparse_cone(list, &open.request.path));
+			Some((mode, sparse))
+		})
+		.unwrap_or((None, false));
+	let slot = super::child(&app.ui, n.view(&app.ui), "kd-banners");
+	ui!(patch &mut app.ui, slot =>
+		<div class="kd-banners">
+			if let Some(mc) = &mode_change {
+				<div class="kd-banner kd-banner-mode">
+					<span class="kd-banner-ic"><i:shield/></span>
+					<div class="kd-banner-text">
+						<span class="kd-banner-t">{tr!("git.diff_body.file_mode_changed", old = &mc.old, new = &mc.new)}</span>
+						if cfg!(windows) {
+							<span class="kd-banner-s">{tr!("git.diff_body.windows_filemode_note")}</span>
+						}
+					</div>
+				</div>
+			}
+			if outside_sparse {
+				<div class="kd-banner kd-banner-sparse">
+					<span class="kd-banner-ic"><i:lock/></span>
+					<div class="kd-banner-text">
+						<span class="kd-banner-t">{tr!("git.diff_body.sparse_checkout_read_only")}</span>
+						<span class="kd-banner-s">{tr!("git.diff_body.sparse_checkout_read_only_hint")}</span>
+					</div>
+				</div>
+			}
+		</div>
+	);
+	if let Some(d) = surface_mut(app, id) {
+		d.body.last_banners = Some((mode_change, outside_sparse));
+	}
+}
+
+/// Block `id`'s loading skeleton, or the binary / error / empty / submodule
+/// card, or a media change's sides.
 fn state(app: &mut Tern, id: u64, show: Option<&Show>) {
 	let Some(diff) = surface(app, id) else {
 		return;
 	};
 	let n = diff.n;
 	let revision = diff.body.rows.revision;
+	let review = git::review::is(app, id);
 	let open_here = matches!(show, Some(Show::Binary))
 		&& Origin::block(app, id).as_ref().is_some_and(menus::here);
+	let submod = match show {
+		Some(Show::Submodule(doc)) => doc.submodule.as_ref().map(|sub| {
+			let old_lbl = sub.old.as_deref().map_or("—", short).to_owned();
+			let new_lbl = sub.new.as_deref().map_or("—", short).to_owned();
+			let can_use_head = !review && matches!(doc.request.scope, Scope::Unstaged | Scope::Staged);
+			let implied = sub.new.clone().or_else(|| sub.old.clone());
+			(doc.request.path.clone(), old_lbl, new_lbl, sub.dirty, can_use_head, implied)
+		}),
+		_ => None,
+	};
 	let mut media_host = None;
 	let state = super::child(&app.ui, n.view(&app.ui), "kd-state");
 	ui!(patch &mut app.ui, state =>
@@ -1384,6 +1622,38 @@ fn state(app: &mut Tern, id: u64, show: Option<&Show>) {
 			Some(Show::Assets(_)) => {
 				for _ in [()], key = revision {
 					<div ref={&mut media_host} class="kd-media"/>
+				}
+			},
+			Some(Show::Submodule(_)) => {
+				if let Some((path, old_lbl, new_lbl, dirty, can_use_head, implied)) = submod {
+					<div class="kd-card kd-submod">
+						<span class="kd-card-ic"><i:folder/></span>
+						<div class="kd-card-t">{tr!("git.diff_body.submodule_changed")}</div>
+						<div class="kd-card-s">{path}</div>
+						<div class="kd-submod-commits">
+							<span class="kd-submod-oid o">{old_lbl}</span>
+							<i:chev-r/>
+							<span class="kd-submod-oid n">{new_lbl}</span>
+							if dirty {
+								<span class="kd-submod-dirty">{tr!("git.diff_body.submodule_dirty")}</span>
+							}
+						</div>
+						<div class="kd-submod-acts">
+							<button class="btn sm" on:click={RowsAction::OpenSubmodule}>
+								<i:open/>{tr!("git.diff_body.open_submodule")}
+							</button>
+							if can_use_head {
+								<button class="btn sm tint" on:click={RowsAction::SubmoduleUseHead}>
+									<i:check/>{tr!("git.diff_body.use_current_head")}
+								</button>
+							}
+							if let Some(oid) = implied {
+								<button class="btn sm" on:click={RowsAction::OpenSubmoduleCommit(oid)}>
+									<i:commit/>{tr!("git.diff_body.open_implied_commit")}
+								</button>
+							}
+						</div>
+					</div>
 				}
 			},
 			Some(Show::Loading) => {
@@ -1680,17 +1950,35 @@ pub(super) fn top_hunk<'a>(ui: &Document, diff: &'a super::Diff) -> Option<(u64,
 	Some((b.rows.revision, doc.hunks.get(hunk)?))
 }
 
-/// Re-wraps block `id`'s rows when the scroller's width changed.
+/// Re-wraps block `id`'s rows when the scroller's width changed, and updates
+/// the split blame gutter and header chip when crossing
+/// [`SPLIT_BLAME_MIN_WIDTH`].
 pub fn refit(app: &mut Tern, id: u64) {
 	let Some(diff) = surface(app, id) else {
 		return;
 	};
-	if diff
-		.body
-		.width
-		.is_some_and(|w| w != wrap_width(app.ui.client_size(diff.n.scroll)))
-	{
+	let client = app.ui.client_size(diff.n.scroll);
+	let want_split_blame = !crate::view::phone::on(app)
+		&& diff.body.rows.split
+		&& app.session.settings.git.diff_blame
+		&& !super::rendered::shown(app, id);
+	let open = super::open(app, id);
+	let has_blame = open.is_some_and(|o| o.blame_for_rev().is_some());
+	let blame_unrequested = open.is_some_and(|o| o.blame_requested.as_ref() != Some(&o.blame_rev()));
+	let wide = client.w >= SPLIT_BLAME_MIN_WIDTH;
+	let wide_changed = client.w > 0.0 && diff.body.split_wide != Some(wide);
+	let split_blame_changed = want_split_blame
+		&& client.w > 0.0
+		&& ((wide && has_blame) != diff.body.rows.blame || (wide && blame_unrequested));
+	let wrap_changed = diff.body.width.is_some_and(|w| w != wrap_width(client));
+	if wide_changed && let Some(diff) = surface_mut(app, id) {
+		diff.body.split_wide = Some(wide);
+	}
+	if split_blame_changed || wrap_changed {
 		sync(app, id);
+	}
+	if wide_changed {
+		super::head::sync(app, id);
 	}
 }
 
@@ -1699,16 +1987,42 @@ pub fn refit(app: &mut Tern, id: u64) {
 /// the other slots and owns their lifetime, including on an empty model.
 fn fill(app: &mut Tern, id: u64) {
 	let _span = tracing::trace_span!("diff_fill", id).entered();
+	let phone = crate::view::phone::on(app);
 	let review = git::review::is(app, id);
 	let draft = comments::draft_lines(app, id);
 	let Tern { ui, stage, session, .. } = app;
-	let Some(view) = stage.registered::<git::GitView>(id) else {
+	let Some(view) = stage.registered_mut::<git::GitView>(id) else {
 		return;
 	};
 	let n = view.diff.n;
-	let b = &view.diff.body;
 	let open = session.repos.get(&view.root).and_then(|r| r.open.as_ref());
 	let search = open.and_then(|o| o.search.as_ref());
+	if let Some(s) = search {
+		let hit_cache = view.diff.body.matcher.as_ref().is_some_and(|c| {
+			c.query == s.query && c.case == s.case && c.word == s.word && c.regex == s.regex
+		});
+		if !hit_cache {
+			let matcher = FindMatcher::new(&s.query, s.case, s.word, s.regex);
+			view.diff.body.matcher = Some(CachedFindMatcher {
+				query: s.query.clone(),
+				case: s.case,
+				word: s.word,
+				regex: s.regex,
+				matcher,
+			});
+		}
+	} else {
+		view.diff.body.matcher = None;
+	}
+	let b = &view.diff.body;
+	let blame_file = b
+		.rows
+		.blame
+		.then(|| open.and_then(|o| o.blame_for_rev()))
+		.flatten();
+	let blame_bounds = blame_file.map_or((0, 0), |f| f.time_bounds());
+	let blame_now = blame_file.map_or(0, |_| fmt::now());
+	let blame_key = (b.rows.blame, blame_file.map(|f| std::sync::Arc::as_ptr(f).addr()));
 	let cursor = b
 		.cursor
 		.as_ref()
@@ -1718,6 +2032,7 @@ fn fill(app: &mut Tern, id: u64) {
 		.state::<ScrollData>(n.scroll)
 		.copied()
 		.unwrap_or_default();
+	let matcher = b.matcher.as_ref().and_then(|c| c.matcher.as_ref());
 	let mut pattern: Option<Rc<str>> = None;
 	ui.bind_item_rows(n.space, |ui, idx, _, old| {
 		let slot = old.unwrap_or_else(|| ui.create(Tag::Div));
@@ -1753,11 +2068,32 @@ fn fill(app: &mut Tern, id: u64) {
 		// Share the query only among actual hits in the demand. A change of
 		// current hit, cursor or pick updates classes without touching text.
 		let query = hit.map_or("", |(_, s)| s.query.as_str());
+		let find = search.map_or_else(FindOptions::default, |s| FindOptions {
+			case:  s.case,
+			word:  s.word,
+			regex: s.regex,
+		});
 		let pattern =
 			(!query.is_empty()).then(|| Rc::clone(pattern.get_or_insert_with(|| Rc::from(query))));
-		let content = (b.rows.shape, b.rows.lit(vis), pattern, review, scroll.pick);
+		let row_matcher = hit.and(matcher);
+		let line_stage = !phone && scroll.pick;
+		let content =
+			(b.rows.shape, b.rows.lit(vis), pattern, find, review, scroll.pick, line_stage, blame_key);
 		ui.memo::<Rows, _>(node, content, |ui, node| {
-			let look = Look { query, comments: review, stage: scroll.pick, kx: scroll.kx };
+			let blame = blame_file.map(|file| BlameLook {
+				file:     file.as_ref(),
+				min_time: blame_bounds.0,
+				max_time: blame_bounds.1,
+				now:      blame_now,
+			});
+			let look = Look {
+				matcher: row_matcher,
+				comments: review,
+				stage: scroll.pick,
+				line_stage,
+				kx: scroll.kx,
+				blame,
+			};
 			b.rows.paint(ui, slot, node, idx, look);
 			if let Vis::Note { note, line } = vis {
 				note_row(ui, b, node, note, line);
@@ -1926,7 +2262,7 @@ pub fn press(doc: &mut Document, id: u64, ev: &mut Event) {
 	if doc.closest(ev.target, ".kd-nb,.kd-ap-text").is_some() {
 		return;
 	}
-	if ev.button == PointerButton::Primary && doc.closest(ev.target, ".kd-ca").is_some() {
+	if ev.button == PointerButton::Primary && doc.closest(ev.target, ".kd-ca,.kd-la").is_some() {
 		// Its typed click names the rendered side and row, not a later
 		// interpretation of the original viewport coordinates.
 		ev.prevent();
@@ -2199,8 +2535,13 @@ pub fn expand_context(app: &mut Tern, id: u64) {
 }
 
 /// ⇧Z: reveals every unchanged line of block `id`'s diff, or folds them all
-/// away again once none is hidden.
+/// away again once none is hidden (leaving the full-file layout, which shows
+/// them in every file).
 pub fn toggle_all_context(app: &mut Tern, id: u64) {
+	if diff::full_context(app) && !diff::splits(app) {
+		diff::set_layout_mode(app, false, false);
+		return;
+	}
 	let changed = surface_mut(app, id).is_some_and(|d| {
 		let b = &mut d.body;
 		if b.rows.regions.is_empty() {
@@ -2259,6 +2600,27 @@ fn apply_hunk(app: &mut Tern, id: u64, revision: u64, header: usize, action: Row
 			dialog::open(app, &origin, dialog::Form::DiscardRows);
 		}
 	} else if crate::view::phone::on(app) {
+		touch::haptic(app, Haptic::Light);
+	}
+	app.render();
+}
+
+/// Stages or unstages one change row in 1 click (the hover `.kd-la` button).
+fn apply_line(app: &mut Tern, id: u64, revision: u64, row: usize, action: RowAction) {
+	let Some(b) = surface(app, id).map(|d| &d.body) else {
+		return;
+	};
+	let Some(Show::Diff(doc)) = &b.source else {
+		return;
+	};
+	if b.rows.revision != revision
+		|| !super::open(app, id)
+			.is_some_and(|o| o.mode == OpenMode::Diff && o.diff().is_some_and(|d| Arc::ptr_eq(d, doc)))
+	{
+		return;
+	}
+	git::with_repo(app, id, |repo, notes| repo.apply_single_row(row, action, notes));
+	if crate::view::phone::on(app) {
 		touch::haptic(app, Haptic::Light);
 	}
 	app.render();

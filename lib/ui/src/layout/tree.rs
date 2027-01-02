@@ -192,29 +192,30 @@ impl Slot {
 impl BoxData {
 	/// The state of a node never laid out.
 	const EMPTY: Self = Self {
-		style:       SharedStyle(None),
-		calcs:       Lazy::new(),
-		atomic:      false,
-		absolute:    false,
-		fixed:       false,
-		definite:    false,
-		children:    Vec::new(),
-		anons:       Vec::new(),
-		out_of_flow: Lazy::new(),
-		lists:       0,
-		listed:      None,
-		engine:      EngineSlot(None),
-		unrounded:   Layout::ZERO,
-		baseline:    None,
-		stamp:       0,
-		performed:   0,
-		measured:    false,
-		styled:      0,
-		built:       0,
-		inner:       0,
-		written:     0,
-		escapes:     false,
-		placed:      false,
+		style:        SharedStyle(None),
+		calcs:        Lazy::new(),
+		atomic:       false,
+		absolute:     false,
+		fixed:        false,
+		definite:     false,
+		contain_size: 0,
+		children:     Vec::new(),
+		anons:        Vec::new(),
+		out_of_flow:  Lazy::new(),
+		lists:        0,
+		listed:       None,
+		engine:       EngineSlot(None),
+		unrounded:    Layout::ZERO,
+		baseline:     None,
+		stamp:        0,
+		performed:    0,
+		measured:     false,
+		styled:       0,
+		built:        0,
+		inner:        0,
+		written:      0,
+		escapes:      false,
+		placed:       false,
 	};
 }
 
@@ -222,68 +223,71 @@ impl BoxData {
 #[derive(Clone, Debug, Default)]
 pub(super) struct BoxData {
 	/// Converted layout style.
-	pub style:       SharedStyle,
+	pub style:        SharedStyle,
 	/// The handles of the `calc()` expressions in `style`, which this box
 	/// owns ([`convert::Calcs`]).
-	pub calcs:       Lazy<Vec<engine::Calc>>,
+	pub calcs:        Lazy<Vec<engine::Calc>>,
 	/// Inline-level atomic box (inline-block/flex/grid, inline replaced).
-	pub atomic:      bool,
+	pub atomic:       bool,
 	/// `position: absolute` or `fixed`.
-	pub absolute:    bool,
+	pub absolute:     bool,
 	/// `position: fixed`.
-	pub fixed:       bool,
+	pub fixed:        bool,
 	/// Absolutely positioned with a border-box size that does not depend on
 	/// its content (definite `width`/`height`, or both insets of an axis).
-	pub definite:    bool,
+	pub definite:     bool,
+	/// Size containment bitflags cached from `contain`: bit 0 = inline-size,
+	/// bit 1 = block-size (`contain: size`).
+	pub contain_size: u8,
 	/// Layout children (element boxes and anonymous boxes).
-	pub children:    Vec<engine::NodeId>,
+	pub children:     Vec<engine::NodeId>,
 	/// Anonymous boxes among `children`.
-	pub anons:       Vec<AnonKey>,
+	pub anons:        Vec<AnonKey>,
 	/// Boxes laid out after the flow: fixed descendants and outside markers.
-	pub out_of_flow: Lazy<Vec<NodeId>>,
+	pub out_of_flow:  Lazy<Vec<NodeId>>,
 	/// The build that last wrote `children` and `out_of_flow`
 	/// ([`build_children`]), unique in the document; 0 before any.
-	pub lists:       u64,
+	pub lists:        u64,
 	/// The lists of the last build that took this box in ([`listed`]).
-	pub listed:      Option<Listed>,
+	pub listed:       Option<Listed>,
 	/// What only a box the layout engine lays out holds.
-	pub engine:      EngineSlot,
+	pub engine:       EngineSlot,
 	/// Unrounded layout written by the algorithms.
-	pub unrounded:   Layout,
+	pub unrounded:    Layout,
 	/// First baseline of the last full layout, from the border box's top:
 	/// where an outside marker sits ([`Tree::place_marker`]).
-	pub baseline:    Option<f32>,
+	pub baseline:     Option<f32>,
 	/// Pass that last invalidated this node's caches.
-	pub stamp:       u64,
+	pub stamp:        u64,
 	/// Pass of the last `PerformLayout` request recorded in `last`, or that
 	/// ended it, since this box's caches were last cleared.
-	pub performed:   u64,
+	pub performed:    u64,
 	/// Whether, since the chain of a change last ran through this box
 	/// ([`Self::forget`]), a request sized it by its content or it was laid
 	/// out for more than one request: its ancestors' cached layouts then
 	/// hold more of its content than `last`'s output, and it is no relayout
 	/// boundary in the flow ([`imposed`]).
-	pub measured:    bool,
+	pub measured:     bool,
 	/// Pass that last re-converted this node's style.
-	pub styled:      u64,
+	pub styled:       u64,
 	/// Pass that last rebuilt this node's structure ([`build_children`]).
-	pub built:       u64,
+	pub built:        u64,
 	/// Pass that last invalidated this node's caches for a change inside it
 	/// or wrote the layout of a box inside it: its subtree's output is
 	/// written again that pass,
 	/// else it stands ([`Tree::emit_box`]).
-	pub inner:       u64,
+	pub inner:        u64,
 	/// Pass that last wrote a different unrounded layout for this box (or
 	/// wrote it outside the engine): while it is not this pass and nothing
 	/// inside changed, its output stands and its parent skips it
 	/// ([`Tree::emit_box`]).
-	pub written:     u64,
+	pub written:      u64,
 	/// Whether the subtree holds out-of-flow boxes other than markers: they
 	/// are placed against a containing block that may lie outside it, so
 	/// the subtree is always emitted.
-	pub escapes:     bool,
+	pub escapes:      bool,
 	/// Whether an atomic inline box was placed on a line.
-	pub placed:      bool,
+	pub placed:       bool,
 }
 
 // Every box holds one: past 256 bytes the allocator rounds it up to 320.
@@ -753,7 +757,9 @@ impl<'a> Tree<'a> {
 				height: inputs.known_dimensions.height.map(|h| h.max(pb.height)),
 			};
 		}
-		if let Ref::Node(n) = decode(id) {
+		if let Ref::Node(n) = decode(id)
+			&& self.doc.nodes[n].layout.data.contain_size != 0
+		{
 			inputs = self.size_contained(n, inputs);
 		}
 		let mut bfc = bfc;
@@ -806,9 +812,9 @@ impl<'a> Tree<'a> {
 		if matches!(node.layout.data.kind, Kind::Skipped | Kind::Table) {
 			return inputs;
 		}
-		let cs = &node.style.computed;
-		let block = cs.contains(K::Size);
-		let inline = block || cs.contains(K::InlineSize);
+		let contain = node.layout.data.contain_size;
+		let block = contain & 0b10 != 0;
+		let inline = contain & 0b01 != 0;
 		let axes = node.layout.data.style.flow;
 		let mut logical_known = axes.size(inputs.known_dimensions);
 		let inline = inline && logical_known.width.is_none();
@@ -2035,7 +2041,7 @@ impl<'a> Tree<'a> {
 	) {
 		let a = &mut self.doc.layout.anon[k];
 		let origin = gfx::Vec2::new(
-			quantize(a.layout.location.x, self.doc.scale),
+			quantize(a.layout.location.x, self.doc.scale) + a.align_shift,
 			quantize(a.layout.location.y + shift, self.doc.scale),
 		);
 		let old = ifcs.get(index);
@@ -2774,6 +2780,9 @@ fn convert_node(doc: &mut Document, n: NodeId, pass: u64) {
 	if was_skipped != (kind == Kind::Skipped) {
 		doc.changed_layout(n);
 	}
+	let contain_block = cs.contains(K::Size);
+	let contain_inline = contain_block || cs.contains(K::InlineSize);
+	let contain_size = (u8::from(contain_block) << 1) | u8::from(contain_inline);
 	let data = &mut doc.nodes[n].layout.data;
 	data.style = style;
 	data.calcs.put(calcs);
@@ -2782,6 +2791,7 @@ fn convert_node(doc: &mut Document, n: NodeId, pass: u64) {
 	data.absolute = absolute;
 	data.fixed = fixed;
 	data.definite = definite;
+	data.contain_size = contain_size;
 	data.order = match cs.get(P::Order) {
 		Value::Integer(order) => *order,
 		_ => 0,
@@ -3033,15 +3043,20 @@ fn build_children(doc: &mut Document, n: NodeId, pass: u64) {
 			// A block container's first and last formatted lines are its first
 			// and last in-flow children's when those are runs (`text-box-trim`);
 			// a flex or grid container's runs have none.
-			let in_flow = |&id: &engine::NodeId| match decode(id) {
-				Ref::Anon(_) => true,
-				Ref::Node(c) => !is_float(&doc.nodes[c].layout.data),
-			};
-			let first = children.iter().position(in_flow).filter(|_| !flex_like);
-			let last = children.iter().rposition(in_flow).filter(|_| !flex_like);
-			for (i, &id) in children.iter().enumerate() {
-				if let Ref::Anon(k) = decode(id) {
-					doc.layout.anon[k].set_formatted_lines(first == Some(i), last == Some(i));
+			if !anons.is_empty() {
+				let in_flow = |&id: &engine::NodeId| match decode(id) {
+					Ref::Anon(_) => true,
+					Ref::Node(c) => !is_float(&doc.nodes[c].layout.data),
+				};
+				let (first, last) = if flex_like {
+					(None, None)
+				} else {
+					(children.iter().position(in_flow), children.iter().rposition(in_flow))
+				};
+				for (i, &id) in children.iter().enumerate() {
+					if let Ref::Anon(k) = decode(id) {
+						doc.layout.anon[k].set_formatted_lines(first == Some(i), last == Some(i));
+					}
 				}
 			}
 			if order_changed {
@@ -3375,13 +3390,13 @@ fn prepare(doc: &mut Document) -> Vec<(NodeId, Option<Point<f32>>)> {
 					.parent
 					.is_some_and(|p| matches!(doc.nodes[p].layout.data.kind, Kind::Flex | Kind::Grid)));
 		let before = (data.styled != 0 && stands && data.engine.last.is_some()).then(|| {
-			let class = (data.kind, data.atomic, data.absolute, data.fixed);
+			let class = (data.kind, data.atomic, data.absolute, data.fixed, data.contain_size);
 			(data.style.clone(), calc_pairs(doc, n), class, data.order)
 		});
 		convert_node(doc, n, pass);
 		let data = &doc.nodes[n].layout.data;
 		if let Some((style, calcs, class, order)) = before
-			&& class == (data.kind, data.atomic, data.absolute, data.fixed)
+			&& class == (data.kind, data.atomic, data.absolute, data.fixed, data.contain_size)
 			&& let Some((last, _)) = &data.engine.last
 		{
 			let now = calc_pairs(doc, n);
@@ -4727,5 +4742,90 @@ mod tests {
 		d.remove_class(c.block, "big");
 		assert_current(&mut d, "both went back");
 		assert_eq!(d.box_size(c.block).h, small);
+	}
+
+	#[test]
+	fn aligned_lines_break_before_a_box_with_a_negative_margin() {
+		// 40, 40 and -20px wide: 60px together, but the second box ends at 80px.
+		let mut d = doc(concat!(
+			".r { width: 65px; font: 14px/20px sans-serif; text-align: right }",
+			".b { display: inline-block; width: 40px; height: 10px }",
+			".n { width: 20px; margin-right: -40px }",
+		));
+		let body = d.body();
+		let block = el(&mut d, body, Tag::Div, "r");
+		let first = el(&mut d, block, Tag::Span, "b");
+		let second = el(&mut d, block, Tag::Span, "b");
+		let last = el(&mut d, block, Tag::Span, "b");
+		d.add_class(last, "n");
+		d.flush();
+		let y = |n: NodeId| d.node(n).layout.y;
+		assert!(y(second) > y(first), "the second box overflows the first line");
+	}
+
+	#[test]
+	fn right_and_center_aligned_single_line_labels_reuse_paragraph_across_width_changes() {
+		let mut d = doc(concat!(
+			".box { width: 120px; font: 14px/20px sans-serif }",
+			".box.wide { width: 240px }",
+			".box.narrow { width: 40px }",
+			".c { text-align: center }",
+			".r { text-align: right }",
+			".nowrap { white-space: nowrap }",
+			".rtl { direction: rtl }",
+			".icon { display: inline-block; width: 20px; height: 10px }",
+		));
+		let body = d.body();
+		let centered = el(&mut d, body, Tag::Div, "box");
+		d.add_class(centered, "c");
+		d.add_class(centered, "nowrap");
+		let centered_text = d.append_text(centered, "mid");
+
+		let right = el(&mut d, body, Tag::Div, "box");
+		d.add_class(right, "r");
+		let right_text = d.append_text(right, "alpha beta");
+
+		let rtl = el(&mut d, body, Tag::Div, "box");
+		d.add_class(rtl, "r");
+		d.add_class(rtl, "rtl");
+		d.append_text(rtl, "שלום");
+
+		let boxed = el(&mut d, body, Tag::Div, "box");
+		d.add_class(boxed, "c");
+		let icon = el(&mut d, boxed, Tag::Span, "icon");
+
+		assert_current(&mut d, "initial aligned layout");
+		let c_before =
+			std::rc::Rc::clone(&d.node(centered).layout.inline.as_ref().unwrap().paragraph);
+		let r_before = std::rc::Rc::clone(&d.node(right).layout.inline.as_ref().unwrap().paragraph);
+
+		// Widening reuses the unshifted `Rc<Paragraph>` via origin shift.
+		d.add_class(centered, "wide");
+		d.add_class(right, "wide");
+		d.add_class(rtl, "wide");
+		d.add_class(boxed, "wide");
+		d.flush();
+		assert!((d.node(icon).layout.x - 110.0).abs() < 0.01, "the box moves with its line");
+		let c_ifc = d.node(centered).layout.inline.as_ref().unwrap();
+		let r_ifc = d.node(right).layout.inline.as_ref().unwrap();
+		assert!(std::rc::Rc::ptr_eq(&c_before, &c_ifc.paragraph));
+		assert!(std::rc::Rc::ptr_eq(&r_before, &r_ifc.paragraph));
+		let c_rect = c_ifc.span_rects(centered_text).next().unwrap();
+		let r_rect = r_ifc.span_rects(right_text).next().unwrap();
+		assert!((c_rect.center().x - 120.0).abs() < 1.0, "centered in 240px: {c_rect:?}");
+		assert!((r_rect.right() - 240.0).abs() < 1.0, "right-aligned in 240px: {r_rect:?}");
+		assert_current(&mut d, "widened aligned layout");
+
+		// The same letters are as wide, so the text is swapped in place.
+		d.set_text(centered_text, "dim");
+		assert_current(&mut d, "replaced centered text");
+
+		// Narrowing a wrapping right-aligned paragraph drops out of shift reuse
+		// and wraps across multiple lines accurately.
+		d.remove_class(right, "wide");
+		d.add_class(right, "narrow");
+		assert_current(&mut d, "wrapped right-aligned layout");
+		let wrapped = d.node(right).layout.inline.as_ref().unwrap();
+		assert!(wrapped.paragraph.lines.len() >= 2);
 	}
 }

@@ -137,6 +137,7 @@ shot git-context
 | `git set image-split on\|off` | Switches a picture changed on both sides between side by side and the before/after slider. |
 | `git set wrap on\|off` | Switches line wrapping. |
 | `git set tree on\|off` | Switches file lists between a tree and a list. |
+| `git set blame on\|off` | Shows or hides blame beside diffs and files. |
 | `git whitespace exact\|ignore-space\|ignore-formatting` | Sets whitespace comparison. |
 
 These change window Git preferences, not just the selected file, and save

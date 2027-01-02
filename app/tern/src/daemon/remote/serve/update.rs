@@ -248,8 +248,8 @@ async fn update_service(
 	};
 	let refuse = |why: &str| ServerMsg::Updated(Err(why.to_owned()));
 	let Some(takes) = server.updates.takes.clone() else {
-		let why = "This service can't update itself: a package manager installed it, or it isn't a \
-		           packaged Tern in a folder it may write.";
+		let why =
+			"This service can't update itself: it isn't a packaged Tern in a folder it may write.";
 		proto::write_msg(send, &refuse(why)).await?;
 		return Ok(None);
 	};
