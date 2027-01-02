@@ -118,7 +118,13 @@ impl Typing {
 		// Don't ask for a tick again if this frame already took it early.
 		self.next = Some(stencil_ui::anim::grid_after(now + EARLY_MS, STEP_HZ));
 		let rest = &source[shown..];
-		let backlog = xutf::graphemes_str(rest).count();
+		// An ASCII byte is a grapheme of its own, but for `\r` before `\n`.
+		let ascii = rest.bytes().all(|b| b.is_ascii() && b != b'\r');
+		let backlog = if ascii {
+			rest.len()
+		} else {
+			xutf::graphemes_str(rest).count()
+		};
 		let caught = backlog as f64 * (1.0 - (1.0 - CATCH_UP).powf(steps));
 		let owed = (MIN_STEP * steps).max(caught) + self.carry;
 		// Time differences round: a whole step owes its 3, not 2.999….
@@ -128,9 +134,13 @@ impl Typing {
 		if n == 0 {
 			return shown;
 		}
-		let cut = xutf::grapheme_indices_str(rest)
-			.nth(n)
-			.map_or(source.len(), |(at, _)| shown + at);
+		let cut = if ascii {
+			shown + n
+		} else {
+			xutf::grapheme_indices_str(rest)
+				.nth(n)
+				.map_or(source.len(), |(at, _)| shown + at)
+		};
 		let settled = settle(source, cut, math).max(shown);
 		if settled == source.len() {
 			self.finish(epoch, settled);

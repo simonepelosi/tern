@@ -570,17 +570,37 @@ fn choose(app: &mut Tern, opened: u64, to: To) {
 		super::attach::failed(app, &subject(&app.received.share), &reason);
 		return;
 	}
-	let target = DraftTarget::capture(recipient);
 	let share = std::mem::take(&mut app.received.share);
 	dismiss(app);
+	hold(app, pane, share);
+}
+
+/// Puts `text` in agent block `pane`'s prompt as a draft, unsent, as soon as
+/// its composer takes one: a new block's program may still be starting.
+pub(super) fn draft(app: &mut Tern, pane: u64, text: String) {
+	app.received.opened += 1;
+	hold(app, pane, ShareData { text: Some(text), ..ShareData::default() });
+	hand_over(app);
+}
+
+/// Holds `share` for `pane`'s composer ([`hand_over`]).
+fn hold(app: &mut Tern, pane: u64, share: ShareData) {
+	let Some(recipient) = app.session.pane(pane) else {
+		return;
+	};
+	let target = DraftTarget::capture(recipient);
 	// A chat reads one paste event at a time: two shares go to it as one.
 	if let Some(held) = app.received.held.iter_mut().find(|h| h.pane == pane) {
 		join(&mut held.share, &share);
 		held.notified = false;
 	} else {
-		app.received
-			.held
-			.push(Held { id: opened, pane, target, share, notified: false });
+		app.received.held.push(Held {
+			id: app.received.opened,
+			pane,
+			target,
+			share,
+			notified: false,
+		});
 	}
 	app.session.wake_pane(pane);
 	app.render();

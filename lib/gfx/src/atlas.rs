@@ -8,7 +8,10 @@
 //! Glyphs use exact level-zero fetches. Scalable image sprites own isolated,
 //! mipmapped textures rather than sharing these packed pages.
 
-use std::collections::hash_map::Entry;
+use std::{
+	collections::hash_map::Entry,
+	sync::atomic::{AtomicU64, Ordering},
+};
 
 #[cfg(any(windows, test))]
 use stencil_color::LcdInk;
@@ -36,6 +39,160 @@ const COLOR_PAGES: u32 = if cfg!(windows) { 4 } else { 2 };
 const MAX_BACKOFF: u64 = 512;
 /// Most path keys remembered without a slot ([`Atlas::remember_miss`]).
 const MAX_PATH_MISSES: usize = 4096;
+/// Scratch buffer capacity retained between atlas upload flushes.
+const MAX_SCRATCH_CAP: usize = 512 * 1024;
+/// Gaps between new shelves' bitmaps worth filling to save an upload, when
+/// they outweigh the bitmaps.
+const MAX_GAP_BYTES: usize = 64 * 1024;
+
+/// A newly rasterized glyph or path bitmap waiting to be coalesced and
+/// uploaded into its sheet's texture array.
+#[derive(Debug)]
+struct PendingUpload {
+	page:    u32,
+	x:       u32,
+	y:       u32,
+	w:       u32,
+	h:       u32,
+	stride:  u32,
+	is_path: bool,
+	data:    Vec<u8>,
+}
+
+/// Uploads `items` on `page` into `texture`: directly when there is one item,
+/// or coalesced into one tight bounding-box `write_texture` through `scratch`.
+fn upload_box(
+	gpu: &Gpu,
+	texture: &gpu::Texture,
+	page: u32,
+	bpp: usize,
+	items: &[PendingUpload],
+	scratch: &mut Vec<u8>,
+) {
+	match items {
+		[] => {},
+		[u] => gpu.device.write_texture(
+			texture,
+			&TextureWrite {
+				at:     [u.x, u.y],
+				size:   [u.w, u.h],
+				layer:  page,
+				mip:    0,
+				stride: u.stride,
+			},
+			&u.data,
+		),
+		many => {
+			let mut min_x = u32::MAX;
+			let mut min_y = u32::MAX;
+			let mut max_x = 0u32;
+			let mut max_y = 0u32;
+			for u in many {
+				min_x = min_x.min(u.x);
+				min_y = min_y.min(u.y);
+				max_x = max_x.max(u.x + u.w);
+				max_y = max_y.max(u.y + u.h);
+			}
+			let bw = max_x - min_x;
+			let bh = max_y - min_y;
+			let row_bytes = bw as usize * bpp;
+			let total = row_bytes * bh as usize;
+			scratch.clear();
+			scratch.resize(total, 0);
+			for u in many {
+				let dx = (u.x - min_x) as usize * bpp;
+				let dy = (u.y - min_y) as usize;
+				let copy_bytes = u.w as usize * bpp;
+				let src_stride = u.stride as usize;
+				for row in 0..u.h as usize {
+					let src_start = row * src_stride;
+					let dst_start = (dy + row) * row_bytes + dx;
+					scratch[dst_start..dst_start + copy_bytes]
+						.copy_from_slice(&u.data[src_start..src_start + copy_bytes]);
+				}
+			}
+			gpu.device.write_texture(
+				texture,
+				&TextureWrite {
+					at:     [min_x, min_y],
+					size:   [bw, bh],
+					layer:  page,
+					mip:    0,
+					stride: row_bytes as u32,
+				},
+				scratch,
+			);
+		},
+	}
+}
+
+/// Uploads `items` (already sorted by `(y, x)`) on `page`, coalescing
+/// contiguous horizontal shelf allocations (`next.x == prev.x + prev.w + 1`)
+/// into one `write_texture` per run without touching prior shelf contents.
+fn upload_runs(
+	gpu: &Gpu,
+	texture: &gpu::Texture,
+	page: u32,
+	bpp: usize,
+	items: &[PendingUpload],
+	scratch: &mut Vec<u8>,
+) {
+	let mut start = 0;
+	while start < items.len() {
+		let mut end = start + 1;
+		while end < items.len() {
+			let prev = &items[end - 1];
+			let next = &items[end];
+			if next.y == prev.y && next.x == prev.x + prev.w + 1 {
+				end += 1;
+			} else {
+				break;
+			}
+		}
+		upload_box(gpu, texture, page, bpp, &items[start..end], scratch);
+		start = end;
+	}
+}
+
+/// Uploads `items` (sorted by `(y, x)`) of brand-new shelves on `page`, as
+/// many whole shelves per bounding box as keep it from being mostly gaps
+/// ([`MAX_GAP_BYTES`]). A shelf is never split: the box of its first part
+/// could overwrite the other.
+fn upload_shelves(
+	gpu: &Gpu,
+	texture: &gpu::Texture,
+	page: u32,
+	bpp: usize,
+	items: &[PendingUpload],
+	scratch: &mut Vec<u8>,
+) {
+	let (mut start, mut end) = (0, 0);
+	let (mut left, mut right, mut used) = (u32::MAX, 0, 0);
+	for shelf in items.chunk_by(|a, b| a.y == b.y) {
+		let (mut shelf_left, mut shelf_right, mut height, mut shelf_used) = (u32::MAX, 0, 0, 0);
+		for u in shelf {
+			shelf_left = shelf_left.min(u.x);
+			shelf_right = shelf_right.max(u.x + u.w);
+			height = height.max(u.h);
+			shelf_used += u.w as usize * u.h as usize * bpp;
+		}
+		if start < end {
+			let width = right.max(shelf_right) - left.min(shelf_left);
+			let rows = shelf[0].y + height - items[start].y;
+			let gaps = width as usize * rows as usize * bpp - (used + shelf_used);
+			if gaps > MAX_GAP_BYTES.max(used + shelf_used) {
+				upload_box(gpu, texture, page, bpp, &items[start..end], scratch);
+				start = end;
+				(left, right, used) = (u32::MAX, 0, 0);
+			}
+		}
+		left = left.min(shelf_left);
+		right = right.max(shelf_right);
+		used += shelf_used;
+		end += shelf.len();
+	}
+	upload_box(gpu, texture, page, bpp, &items[start..], scratch);
+}
 
 /// Page size and independent page limits of the two glyph atlases.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -100,6 +257,10 @@ struct Page {
 	shelves:      Vec<Shelf>,
 	/// First row under the glyph shelves.
 	next_y:       u32,
+	/// First row below every shelf already uploaded in a previous flush:
+	/// shelves at `y >= clean_y` are brand new in the current batch and can
+	/// coalesce into bounding-box uploads without overwriting older glyphs.
+	clean_y:      u32,
 	/// Shelves of cached paths, stacked up from the bottom: without them the
 	/// page is as if it had held glyphs alone.
 	path_shelves: Vec<Shelf>,
@@ -181,6 +342,8 @@ struct Sheet {
 	compacted: u64,
 	/// Frames from one compaction to the next while they do not make room.
 	backoff:   u64,
+	/// Newly rasterized uploads buffered during a frame's prepass.
+	pending:   Vec<PendingUpload>,
 }
 
 /// A `layers`-layer array texture of `format`, each layer `size` texels.
@@ -221,6 +384,66 @@ impl Sheet {
 			overflow: 0,
 			compacted: 0,
 			backoff: 1,
+			pending: Vec::new(),
+		}
+	}
+
+	/// Flushes buffered uploads into [`Self::texture`], coalescing brand-new
+	/// shelves into few uploads per page ([`upload_shelves`]) and contiguous
+	/// horizontal shelf runs into one upload per run.
+	fn flush_uploads(&mut self, gpu: &Gpu, scratch: &mut Vec<u8>) {
+		if self.pending.is_empty() {
+			for page in &mut self.pages {
+				page.clean_y = page.next_y;
+			}
+			return;
+		}
+		if self.pending.len() == 1 {
+			if let Some(u) = self.pending.pop() {
+				gpu.device.write_texture(
+					&self.texture,
+					&TextureWrite {
+						at:     [u.x, u.y],
+						size:   [u.w, u.h],
+						layer:  u.page,
+						mip:    0,
+						stride: u.stride,
+					},
+					&u.data,
+				);
+			}
+			for page in &mut self.pages {
+				page.clean_y = page.next_y;
+			}
+			return;
+		}
+		let mut pending = std::mem::take(&mut self.pending);
+		pending.sort_unstable_by_key(|u| (u.page, u.is_path, u.y, u.x));
+		let bpp = self.bpp as usize;
+		let mut i = 0;
+		while i < pending.len() {
+			let page = pending[i].page;
+			let mut page_end = i + 1;
+			while page_end < pending.len() && pending[page_end].page == page {
+				page_end += 1;
+			}
+			let page_items = &pending[i..page_end];
+			let path_split = page_items.partition_point(|u| !u.is_path);
+			let glyphs = &page_items[..path_split];
+			let paths = &page_items[path_split..];
+			let clean_y = self.pages.get(page as usize).map_or(0, |p| p.clean_y);
+			let new_split = glyphs.partition_point(|u| u.y < clean_y);
+			upload_runs(gpu, &self.texture, page, bpp, &glyphs[..new_split], scratch);
+			upload_shelves(gpu, &self.texture, page, bpp, &glyphs[new_split..], scratch);
+			upload_runs(gpu, &self.texture, page, bpp, paths, scratch);
+			i = page_end;
+		}
+		for page in &mut self.pages {
+			page.clean_y = page.next_y;
+		}
+		if scratch.capacity() > MAX_SCRATCH_CAP {
+			scratch.clear();
+			scratch.shrink_to(0);
 		}
 	}
 
@@ -232,12 +455,12 @@ impl Sheet {
 	/// once a canvas rebinds it ([`Atlas::textures`]). The first page gets at
 	/// least `need` rows, at most all, and loses its cached paths when it gets
 	/// more ([`Atlas::grew`]). Returns whether it grew.
-	fn grow(&mut self, gpu: &Gpu, need: u32) -> bool {
-		self.grow_up_to(gpu, need, self.max_pages)
+	fn grow(&mut self, gpu: &Gpu, need: u32, scratch: &mut Vec<u8>) -> bool {
+		self.grow_up_to(gpu, need, self.max_pages, scratch)
 	}
 
 	/// Like [`Self::grow`], capping layer count at `max_layers`.
-	fn grow_up_to(&mut self, gpu: &Gpu, need: u32, max_layers: u32) -> bool {
+	fn grow_up_to(&mut self, gpu: &Gpu, need: u32, max_layers: u32, scratch: &mut Vec<u8>) -> bool {
 		let old = self.pages.len() as u32;
 		let cap = max_layers.min(self.max_pages);
 		let (layers, rows) = if old == 0 {
@@ -260,6 +483,9 @@ impl Sheet {
 			return false;
 		}
 		if old != 0 {
+			if !self.pending.is_empty() {
+				self.flush_uploads(gpu, scratch);
+			}
 			let mut commands = gpu.device.commands();
 			commands.copy(&TextureCopy {
 				src:       &self.texture,
@@ -287,7 +513,12 @@ impl Sheet {
 	/// Gives the first page the rows that glyphs of `sizes`, placed next and
 	/// in this order, take: growing step by step meanwhile would submit a
 	/// copy at each.
-	fn reserve(&mut self, gpu: &Gpu, sizes: impl Iterator<Item = (u32, u32)>) {
+	fn reserve(
+		&mut self,
+		gpu: &Gpu,
+		sizes: impl Iterator<Item = (u32, u32)>,
+		scratch: &mut Vec<u8>,
+	) {
 		if !self.pages.is_empty() && self.rows == self.edge {
 			return;
 		}
@@ -303,7 +534,7 @@ impl Sheet {
 			need = page.next_y;
 		}
 		if need > 0 && (self.pages.is_empty() || need > free) {
-			self.grow(gpu, need.next_power_of_two());
+			self.grow(gpu, need.next_power_of_two(), scratch);
 		}
 	}
 
@@ -377,7 +608,14 @@ impl Sheet {
 	/// ([`Self::grow`]) and, once it cannot, taking the rows of a page's cached
 	/// paths, else evicting the least recently used page not touched in
 	/// `frame`. Returns the slot and what its page gave up.
-	fn alloc(&mut self, gpu: &Gpu, w: u32, h: u32, frame: u64) -> Option<(u32, u32, u32, Freed)> {
+	fn alloc(
+		&mut self,
+		gpu: &Gpu,
+		w: u32,
+		h: u32,
+		frame: u64,
+		scratch: &mut Vec<u8>,
+	) -> Option<(u32, u32, u32, Freed)> {
 		let mut from = 0;
 		loop {
 			for (i, p) in self.pages.iter_mut().enumerate().skip(from) {
@@ -392,10 +630,15 @@ impl Sheet {
 			} else {
 				self.pages.len()
 			};
-			if !self.grow(gpu, self.rows_for(h, frame)) {
+			if !self.grow(gpu, self.rows_for(h, frame), scratch) {
 				break;
 			}
 			self.grown = frame;
+		}
+		// Flush pending writes before reclaiming path rows or evicting a page so
+		// earlier uploads land in strict placement order.
+		if !self.pending.is_empty() {
+			self.flush_uploads(gpu, scratch);
 		}
 		// Also on a page in use this frame: no plan has read a path's slot yet,
 		// as a frame places all its glyphs before it plans. Frames submitted
@@ -427,7 +670,14 @@ impl Sheet {
 	/// Allocates `w x h` for a cached path in the free rows of the pages paths
 	/// may use ([`Self::path_pages`]), growing the array up to those but
 	/// evicting nothing.
-	fn alloc_path(&mut self, gpu: &Gpu, w: u32, h: u32, frame: u64) -> Option<(u32, u32, u32)> {
+	fn alloc_path(
+		&mut self,
+		gpu: &Gpu,
+		w: u32,
+		h: u32,
+		frame: u64,
+		scratch: &mut Vec<u8>,
+	) -> Option<(u32, u32, u32)> {
 		let cap = self.path_pages();
 		loop {
 			for (i, p) in self.pages.iter_mut().take(cap as usize).enumerate() {
@@ -435,7 +685,7 @@ impl Sheet {
 					return Some((i as u32, x, y));
 				}
 			}
-			if !self.grow_up_to(gpu, self.rows_for(h, frame), cap) {
+			if !self.grow_up_to(gpu, self.rows_for(h, frame), cap, scratch) {
 				return None;
 			}
 			self.grown = frame;
@@ -550,37 +800,45 @@ enum PathMiss {
 /// [`GlyphSource`].
 #[derive(Debug)]
 pub struct Atlas {
-	mono:        Sheet,
-	color:       Sheet,
-	glyphs:      HashMap<u64, Option<GlyphSlot>>,
+	/// Globally unique monotonic identifier of this atlas instance.
+	id:             u64,
+	mono:           Sheet,
+	color:          Sheet,
+	glyphs:         HashMap<u64, Option<GlyphSlot>>,
 	/// Paths cached in the A8 atlas.
-	paths:       HashMap<PathAtlasKey, PathSlot>,
+	paths:          HashMap<PathAtlasKey, PathSlot>,
 	/// Paths asked for that have no slot.
-	path_misses: HashMap<PathAtlasKey, PathMiss>,
+	path_misses:    HashMap<PathAtlasKey, PathMiss>,
 	/// Keys of the glyphs whose CPU rasters are pending in [`Self::batch`],
 	/// each its index there. Slots and uploads happen only when `get` visits
 	/// them.
-	batch_keys:  HashMap<GlyphKey, usize>,
+	batch_keys:     HashMap<GlyphKey, usize>,
 	/// Rasters gathered for a batch, `None` until a source fills it: the
 	/// counterpart of [`Self::batch_keys`], indexed by its values.
-	batch:       Vec<(GlyphKey, Option<GlyphImage>)>,
+	batch:          Vec<(GlyphKey, Option<GlyphImage>)>,
 	/// Bumped whenever placed glyphs or paths move or vanish (page eviction,
 	/// rows taken back from paths, clear): slots read under one epoch stay
 	/// valid while it lasts.
-	epoch:       u64,
+	epoch:          u64,
 	/// Bumped whenever a sheet's texture is replaced: bindings made under an
 	/// earlier count sample the old textures.
-	textures:    u64,
+	textures:       u64,
 	/// Glyphs that found no room (every page in use this frame) so far.
-	unplaced:    u64,
+	unplaced:       u64,
 	/// Draws [`GlyphScene`]s for their slots, made on the first one.
-	painter:     Option<Box<Painter>>,
+	painter:        Option<Box<Painter>>,
+	/// Whether newly rasterized bitmaps are buffered into each sheet's
+	/// `pending` list until [`Self::finish_uploads`].
+	batching:       bool,
+	/// Reusable CPU scratch buffer for coalescing pending uploads into one
+	/// `write_texture` call.
+	upload_scratch: Vec<u8>,
 	/// The variants the source named for each grayscale glyph and LCD ink
 	/// bucket. Also holds failed placements until planning has seen them.
 	#[cfg(any(windows, test))]
-	subpixel:    HashMap<(GlyphKey, LcdInk), GlyphKey>,
+	subpixel:       HashMap<(GlyphKey, LcdInk), GlyphKey>,
 	#[cfg(test)]
-	lookups:     usize,
+	lookups:        usize,
 }
 
 /// A glyph key as the frame's prepass left it ([`Atlas::lookup`]).
@@ -615,11 +873,14 @@ impl Atlas {
 	/// Creates two empty arrays. Each grows independently up to `geo`'s
 	/// page limit as glyphs of its format arrive.
 	pub fn new(device: &gpu::Device, geo: AtlasGeometry) -> Self {
+		static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+		let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 		let caps = device.caps();
 		let edge = geo.page.clamp(16, caps.max_texture_size);
 		let sheet =
 			|format, pages: u32| Sheet::new(device, format, edge, pages.clamp(1, caps.max_layers));
 		Self {
+			id,
 			mono: sheet(Format::R8, geo.mono_pages),
 			color: sheet(Format::Rgba8, geo.color_pages),
 			glyphs: HashMap::default(),
@@ -631,6 +892,8 @@ impl Atlas {
 			textures: 0,
 			unplaced: 0,
 			painter: None,
+			batching: false,
+			upload_scratch: Vec::new(),
 			#[cfg(any(windows, test))]
 			subpixel: HashMap::default(),
 			#[cfg(test)]
@@ -657,6 +920,7 @@ impl Atlas {
 	/// Forgets every glyph (a new key space, e.g. a new font system).
 	pub fn clear(&mut self) {
 		tracing::debug!(glyphs = self.glyphs.len(), "clearing the glyph atlas");
+		self.batching = false;
 		self.glyphs.clear();
 		self.paths.clear();
 		self.path_misses.clear();
@@ -664,10 +928,16 @@ impl Atlas {
 		self.subpixel.clear();
 		self.epoch += 1;
 		for sheet in [&mut self.mono, &mut self.color] {
+			sheet.pending.clear();
 			for page in &mut sheet.pages {
 				*page = Page::default();
 			}
 		}
+	}
+
+	/// Globally unique monotonic identifier of this atlas instance.
+	pub const fn id(&self) -> u64 {
+		self.id
 	}
 
 	/// The current epoch: slots read under an earlier one may be stale.
@@ -838,17 +1108,38 @@ impl Atlas {
 			PathRaster::Raster(r) => r,
 		};
 		let extent = self.mono.extent();
-		let placed = self.mono.alloc_path(gpu, r.w, r.h, frame);
+		let placed = self
+			.mono
+			.alloc_path(gpu, r.w, r.h, frame, &mut self.upload_scratch);
 		self.grew(false, extent);
 		let Some((page, x, y)) = placed else {
 			remember_miss(&mut self.path_misses, key, PathMiss::Full);
 			return PathLookup::Uncached;
 		};
-		gpu.device.write_texture(
-			&self.mono.texture,
-			&TextureWrite { at: [x, y], size: [r.w, r.h], layer: page, mip: 0, stride: r.w },
-			&r.data,
-		);
+		if self.batching {
+			self.mono.pending.push(PendingUpload {
+				page,
+				x,
+				y,
+				w: r.w,
+				h: r.h,
+				stride: r.w,
+				is_path: true,
+				data: r.data,
+			});
+		} else {
+			gpu.device.write_texture(
+				&self.mono.texture,
+				&TextureWrite {
+					at:     [x, y],
+					size:   [r.w, r.h],
+					layer:  page,
+					mip:    0,
+					stride: r.w,
+				},
+				&r.data,
+			);
+		}
 		let slot = PathSlot { page, x, y, w: r.w, h: r.h, ox: r.ox, oy: r.oy };
 		self.paths.insert(key, slot);
 		PathLookup::Placed(slot)
@@ -902,10 +1193,10 @@ impl Atlas {
 	/// ([`Sheet::reserve`]).
 	fn reserve_batch(&mut self, gpu: &Gpu) {
 		for rgba in [false, true] {
-			let sheet = if rgba {
-				&mut self.color
+			let (sheet, scratch) = if rgba {
+				(&mut self.color, &mut self.upload_scratch)
 			} else {
-				&mut self.mono
+				(&mut self.mono, &mut self.upload_scratch)
 			};
 			let most = sheet.edge - 1;
 			let sizes = self
@@ -915,9 +1206,25 @@ impl Atlas {
 				.filter(|image| image.format.rgba() == rgba && image.width > 0 && image.height > 0)
 				.map(|image| (image.width.min(most), image.height.min(most)));
 			let before = sheet.extent();
-			sheet.reserve(gpu, sizes);
+			sheet.reserve(gpu, sizes, scratch);
 			self.grew(rgba, before);
 		}
+	}
+
+	/// Buffers subsequent glyph and path bitmap uploads until
+	/// [`Self::finish_uploads`], coalescing brand-new shelves and contiguous
+	/// horizontal shelf runs into fewer `write_texture` calls.
+	pub(crate) const fn begin_uploads(&mut self) {
+		self.batching = true;
+	}
+
+	/// Flushes buffered glyph and path bitmap uploads, stops batching, and
+	/// drops every pending CPU raster.
+	pub(crate) fn finish_uploads(&mut self, gpu: &Gpu) {
+		self.batching = false;
+		self.mono.flush_uploads(gpu, &mut self.upload_scratch);
+		self.color.flush_uploads(gpu, &mut self.upload_scratch);
+		self.clear_rasters();
 	}
 
 	/// Drops every pending raster and its key.
@@ -1031,13 +1338,18 @@ impl Atlas {
 			self.glyphs.insert(key.0, None);
 			return None;
 		}
-		let extent = sheet.extent();
-		let placed = sheet.alloc(gpu, w, h, frame);
-		self.grew(rgba, extent);
-		let sheet = if rgba {
-			&mut self.color
+		let (sheet, scratch) = if rgba {
+			(&mut self.color, &mut self.upload_scratch)
 		} else {
-			&mut self.mono
+			(&mut self.mono, &mut self.upload_scratch)
+		};
+		let extent = sheet.extent();
+		let placed = sheet.alloc(gpu, w, h, frame, scratch);
+		self.grew(rgba, extent);
+		let (sheet, scratch) = if rgba {
+			(&mut self.color, &mut self.upload_scratch)
+		} else {
+			(&mut self.mono, &mut self.upload_scratch)
 		};
 		let Some((page, x, y, freed)) = placed else {
 			sheet.overflow = frame;
@@ -1053,16 +1365,41 @@ impl Atlas {
 			return None;
 		};
 		match miss {
-			Miss::Image(img) => gpu.device.write_texture(
-				&sheet.texture,
-				&TextureWrite { at: [x, y], size: [w, h], layer: page, mip: 0, stride },
-				&img.data,
-			),
+			Miss::Image(img) => {
+				if self.batching {
+					sheet.pending.push(PendingUpload {
+						page,
+						x,
+						y,
+						w,
+						h,
+						stride,
+						is_path: false,
+						data: img.data,
+					});
+				} else {
+					gpu.device.write_texture(
+						&sheet.texture,
+						&TextureWrite { at: [x, y], size: [w, h], layer: page, mip: 0, stride },
+						&img.data,
+					);
+					sheet.pages[page as usize].clean_y = sheet.pages[page as usize].next_y;
+				}
+			},
 			Miss::Scene(glyph) => {
+				if !sheet.pending.is_empty() {
+					sheet.flush_uploads(gpu, scratch);
+				}
 				let painter = self
 					.painter
 					.get_or_insert_with(|| Box::new(Painter::new(gpu)));
+				let sheet = if rgba {
+					&mut self.color
+				} else {
+					&mut self.mono
+				};
 				painter.paint(gpu, *glyph, &sheet.texture, page, [x, y], [w, h]);
+				sheet.pages[page as usize].clean_y = sheet.pages[page as usize].next_y;
 			},
 		}
 		match freed {
@@ -1416,5 +1753,60 @@ mod tests {
 		assert!(matches!(atlas.lookup_subpixel(b, ink), Some(Lookup::Placed(_))));
 		assert!(matches!(atlas.lookup_subpixel(c, ink), Some(Lookup::Placed(_))));
 		atlas.get_subpixel(&gpu, &mut pass, a, ink, 4).unwrap();
+	}
+
+	#[test]
+	fn batched_uploads_preserve_new_and_existing_shelf_texels() {
+		let gpu = Gpu::new().unwrap();
+		let mut atlas =
+			Atlas::new(&gpu.device, AtlasGeometry { page: 32, mono_pages: 1, color_pages: 1 });
+		struct SolidGlyphs;
+		impl GlyphSource for SolidGlyphs {
+			fn rasterize(&mut self, key: GlyphKey) -> Option<GlyphImage> {
+				let val = (key.0 as u8).saturating_mul(37).max(1);
+				let (w, h) = if key.0 <= 2 { (6, 6) } else { (6, 10) };
+				Some(GlyphImage {
+					width:  w,
+					height: h,
+					left:   0,
+					top:    h as i32,
+					data:   vec![val; (w * h) as usize],
+					format: GlyphFormat::Mask,
+				})
+			}
+		}
+		let mut source = SolidGlyphs;
+		let mut pass = GlyphPass::serial(&mut source);
+
+		// Frame 1: brand-new shelves coalesce into one bounding-box upload.
+		atlas.begin_frame(1);
+		atlas.begin_uploads();
+		let g1 = atlas.get(&gpu, &mut pass, GlyphKey(1), 1).unwrap();
+		let g2 = atlas.get(&gpu, &mut pass, GlyphKey(2), 1).unwrap();
+		let g3 = atlas.get(&gpu, &mut pass, GlyphKey(3), 1).unwrap();
+		atlas.finish_uploads(&gpu);
+
+		// Frame 2: appending to an existing shelf must not overwrite Frame 1's
+		// glyphs.
+		atlas.begin_frame(2);
+		atlas.begin_uploads();
+		let g4 = atlas.get(&gpu, &mut pass, GlyphKey(4), 2).unwrap();
+		let g5 = atlas.get(&gpu, &mut pass, GlyphKey(5), 2).unwrap();
+		atlas.finish_uploads(&gpu);
+
+		for (key, slot) in [(1u8, g1), (2, g2), (3, g3), (4, g4), (5, g5)] {
+			let expected = key.saturating_mul(37).max(1);
+			let read = gpu
+				.device
+				.read_texture(atlas.mono(), [slot.x, slot.y, slot.w, slot.h]);
+			assert!(
+				read.iter().all(|&b| b == expected),
+				"glyph {key} at ({}, {}, {}x{}) had unexpected texels",
+				slot.x,
+				slot.y,
+				slot.w,
+				slot.h
+			);
+		}
 	}
 }

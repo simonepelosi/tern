@@ -58,6 +58,36 @@ pub(super) struct Frame {
 	pub(super) cursor_colors: CursorColors,
 }
 
+/// Whether `bytes`, parsed from [`crate::parser::Parser`]'s ground state, are
+/// sure to finish by executing `CSI ? 2026 l` (ESU).
+fn closes_sync_batch(bytes: &[u8]) -> bool {
+	const ESU: &[u8] = b"\x1b[?2026l";
+	let Some(prefix) = bytes.strip_suffix(ESU) else {
+		return false;
+	};
+	// Ruling out 7-bit string introducers (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`,
+	// `ESC X`) guarantees the parser never enters `State::Str(_)`, and ruling
+	// out an unfinished `ESC` (+ intermediates `0x20..=0x2f`) at the end of
+	// `prefix` guarantees the parser is in `State::Normal` or `State::Csi` at
+	// `ESU`'s leading `0x1b`, where `ESU` always runs `set_synchronized(false)`.
+	let mut at = 0;
+	while let Some(rel) = memchr::memchr(0x1b, &prefix[at..]) {
+		let esc = at + rel;
+		let mut next = esc + 1;
+		while next < prefix.len() && (0x20..=0x2f).contains(&prefix[next]) {
+			next += 1;
+		}
+		if next >= prefix.len() {
+			return false;
+		}
+		if next == esc + 1 && matches!(prefix[next], b'P' | b'X' | b']' | b'^' | b'_') {
+			return false;
+		}
+		at = next + 1;
+	}
+	true
+}
+
 impl Screen {
 	/// Whether a synchronized update is in progress (?2026 / BSU): renderers
 	/// draw [`Screen::shown`], the screen as the update began.
@@ -83,25 +113,47 @@ impl Screen {
 	}
 
 	/// Begins (BSU) or ends (ESU) a synchronized update. Beginning one
-	/// freezes what renderers draw, unless one already holds (as in kitty),
+	/// freezes what renderers draw, unless one already holds (as in kitty) or
+	/// the batch being parsed ends the update itself ([`Screen::begin_batch`]),
 	/// and marks the running command as drawing in the cells
 	/// ([`Screen::command_drew`]).
 	pub(super) fn set_synchronized(&mut self, on: bool) {
 		self.modes.synchronized = on;
 		if !on {
-			self.vt.frozen = None;
+			if let Some(frozen) = self.vt.frozen.take() {
+				self.vt.frozen_pool = frozen.frame.lines;
+			}
 			return;
 		}
 		self.shell.command_drew = true;
-		if self.vt.frozen.is_none() {
+		if self.vt.frozen.is_none() && !self.vt.skip_sync_freeze {
 			self.freeze();
 		}
 	}
 
 	/// Ends a held synchronized update, e.g. when the embedder's timeout
-	/// expires.
+	/// expires. Its rows are not kept for another update.
 	pub(crate) fn clear_synchronized(&mut self) {
-		self.set_synchronized(false);
+		self.modes.synchronized = false;
+		self.vt.frozen = None;
+	}
+
+	/// Before parsing `bytes`: an update they both begin and end needs no
+	/// frozen frame, as nothing draws until the whole batch is parsed. A
+	/// parser that yields only does so at a TSP message, and a batch holding
+	/// any string sequence freezes as usual.
+	pub(super) fn begin_batch(&mut self, bytes: &[u8]) {
+		self.vt.skip_sync_freeze =
+			self.vt.frozen.is_none() && !self.mid_sequence() && closes_sync_batch(bytes);
+	}
+
+	/// After parsing the bytes given to [`Screen::begin_batch`]. An update
+	/// still open (a lens took the end of it) freezes from here on.
+	pub(super) fn end_batch(&mut self) {
+		self.vt.skip_sync_freeze = false;
+		if self.modes.synchronized && self.vt.frozen.is_none() {
+			self.freeze();
+		}
 	}
 
 	/// Fits a held frame to a resize so renderers go on drawing the frame the
@@ -161,16 +213,32 @@ impl Screen {
 		frozen.version = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
 	}
 
-	/// Freezes what renderers draw as the live screen is now.
+	/// Freezes what renderers draw as the live screen is now, into the rows
+	/// of the last update while they are kept: those that did not change
+	/// since are not copied again.
 	pub(super) fn freeze(&mut self) {
+		let mut lines = std::mem::take(&mut self.vt.frozen_pool);
+		lines.truncate(self.grid.len());
+		for (dst, src) in lines.iter_mut().zip(&self.grid) {
+			dst.mirror_cells(src);
+			dst.prompt = src.prompt;
+			dst.surface = src.surface;
+			dst.bar.clone_from(&src.bar);
+		}
+		lines.extend(self.grid.iter().skip(lines.len()).map(|src| {
+			// Stamped before the copy, so the next freeze can tell the row
+			// did not change.
+			let _ = src.stamp();
+			src.clone()
+		}));
 		self.hold(Frame {
-			lines:         self.grid.iter().cloned().collect(),
-			alt_screen:    self.alt_screen(),
-			cursor:        self.cursor_cell_at(0),
-			show_cursor:   self.modes.show_cursor,
-			shape:         self.look.cursor_shape,
-			shape_set:     self.look.cursor_shape_set,
-			blink:         self.modes.cursor_blink,
+			lines,
+			alt_screen: self.alt_screen(),
+			cursor: self.cursor_cell_at(0),
+			show_cursor: self.modes.show_cursor,
+			shape: self.look.cursor_shape,
+			shape_set: self.look.cursor_shape_set,
+			blink: self.modes.cursor_blink,
 			cursor_colors: self.palette.cursor_colors(),
 		});
 	}
@@ -683,5 +751,85 @@ mod tests {
 		assert_eq!(s.held_frame(), held_id);
 		assert_eq!(live_text(&s, s.shown().abs_row(0)), first);
 		assert_ne!(s.shown().version(), interactive_version);
+	}
+
+	#[test]
+	fn an_update_after_another_freezes_every_row_that_changed_since() {
+		let rows = |s: &Screen| {
+			(0..s.rows())
+				.map(|row| text(s.shown(), row))
+				.collect::<Vec<_>>()
+		};
+		let mut s = Screen::new(16, 4);
+		s.feed(b"row0\r\nrow1\r\nrow2\r\nrow3");
+		s.feed(b"\x1b[?2026h\x1b[2;1Hedit1");
+		assert_eq!(rows(&s), ["row0", "row1", "row2", "row3"]);
+		s.feed(b"\x1b[?2026l\x1b[?2026h\x1b[3;1Hedit2");
+		assert_eq!(rows(&s), ["row0", "edit1", "row2", "row3"]);
+		// Rows that moved without being written.
+		s.feed(b"\x1b[?2026l\x1b[4;1H\n\x1b[?2026h\x1b[2J");
+		assert_eq!(rows(&s), ["edit1", "edit2", "row3", ""]);
+		s.feed(b"\x1b[?2026l\x1b[1;1Ha\r\nb\r\nc\r\nd\x1b[?2026h");
+		s.resize(12, 3);
+		s.feed(b"\x1b[?2026l\x1b[?2026h\x1b[2J");
+		assert_eq!(rows(&s), ["b", "c", "d"]);
+	}
+
+	#[test]
+	fn a_batch_that_ends_its_updates_freezes_nothing() {
+		assert!(closes_sync_batch(b"\x1b[?2026hhello\x1b[?2026l"));
+		assert!(!closes_sync_batch(b"\x1b[?2026h\x1b\x1b[?2026l"));
+		assert!(!closes_sync_batch(b"\x1b[?2026h\x1b(\x1b[?2026l"));
+		assert!(!closes_sync_batch(b"\x1b[?2026h\x1b]0;title\x07\x1b[?2026l"));
+		assert!(!closes_sync_batch(b"\x1b[?2026hpartial"));
+
+		let feeds: &[fn(&mut Screen, &[u8])] = &[
+			|s, bytes| s.feed(bytes),
+			#[cfg(native)]
+			|s, bytes| assert_eq!(s.feed_yielding(bytes), bytes.len()),
+		];
+		for feed in feeds {
+			let mut s = Screen::new(16, 2);
+			feed(&mut s, b"\x1b[?2026hframe1\x1b[?2026$p\x1b[?2026l");
+			assert!(!s.synchronized());
+			assert!(s.vt.frozen_pool.is_empty(), "nothing froze");
+			assert_eq!(text(s.shown(), 0), "frame1");
+			assert_eq!(s.take_replies(), b"\x1b[?2026;1$y", "the mode reads as set inside the update");
+
+			// The first ESC takes the second, so the update never ends.
+			feed(&mut s, b"\x1b[?2026h\rchanged\x1b\x1b[?2026l");
+			assert!(s.synchronized());
+			assert_eq!(text(s.shown(), 0), "frame1");
+			feed(&mut s, b"\x1b[2K\rmore\x1b[?2026l\x1b[?2026h\rlast\x1b[?2026l");
+			assert_eq!(text(s.shown(), 0), "last");
+			// An update split between batches holds the frame before it.
+			feed(&mut s, b"\x1b[?2026h\rhalf");
+			assert_eq!(text(s.shown(), 0), "last");
+			feed(&mut s, b"\rdone\x1b[?2026l");
+			assert_eq!(text(s.shown(), 0), "done");
+		}
+	}
+
+	#[test]
+	fn a_quiet_screen_keeps_no_rows_of_past_updates() {
+		// Fed by an embedder, which never polls.
+		let mut s = Screen::new(80, 20);
+		s.feed(b"\x1b[?2026hhello\x1b[?2026l\n");
+		assert_eq!(s.vt.frozen_pool.capacity(), 0);
+
+		// Fed by a pump, which polls once output pauses.
+		s.feed_tee(b"\x1b[?2026hhello\x1b[?2026l\n".as_slice(), None, None);
+		assert_ne!(s.vt.frozen_pool.capacity(), 0, "kept for the next update");
+		s.poll_history(
+			#[cfg(native)]
+			&stencil_thread::Wake::Noop,
+		);
+		assert_eq!(s.vt.frozen_pool.capacity(), 0);
+
+		// Nor does an update the embedder timed out.
+		s.feed(b"\x1b[?2026h");
+		s.clear_synchronized();
+		assert!(!s.synchronized());
+		assert_eq!(s.vt.frozen_pool.capacity(), 0);
 	}
 }

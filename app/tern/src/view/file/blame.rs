@@ -9,6 +9,7 @@
 use std::rc::Rc;
 
 use stencil_code::BlameEntry;
+use stencil_i18n::tr;
 
 use super::*;
 
@@ -31,7 +32,7 @@ struct Reply {
 	repo_root: Option<PathBuf>,
 	#[cfg(desktop)]
 	rel_path:  Option<String>,
-	lines:     Vec<stencil_git::blame::BlameLine>,
+	blame:     Option<std::sync::Arc<stencil_git::blame::BlameFile>>,
 }
 
 /// Window-side blame state owned by [`Files`].
@@ -85,28 +86,47 @@ impl BlameManager {
 	}
 }
 
-/// Converts a `stencil_git::blame::BlameLine` into a
-/// `stencil_code::BlameEntry`.
-fn to_code_entry(line: stencil_git::blame::BlameLine) -> BlameEntry {
-	if line.uncommitted {
-		BlameEntry {
-			sha:         Rc::from(""),
-			author:      Rc::from("You"),
-			author_mail: Rc::from(""),
-			author_time: line.author_time,
-			summary:     Rc::from("Uncommitted"),
-			uncommitted: true,
-		}
-	} else {
-		BlameEntry {
-			sha:         Rc::from(line.sha),
-			author:      Rc::from(line.author),
-			author_mail: Rc::from(line.author_mail),
-			author_time: line.author_time,
-			summary:     Rc::from(line.summary),
-			uncommitted: false,
-		}
-	}
+/// Converts an interned [`stencil_git::blame::BlameFile`] into
+/// `stencil_code::BlameEntry` rows sharing `Rc<str>` handles per commit.
+pub(in crate::view) fn to_code_entries(blame: &stencil_git::blame::BlameFile) -> Vec<BlameEntry> {
+	let mut local: Option<(Rc<str>, Rc<str>, Rc<str>)> = None;
+	let interned: Vec<BlameEntry> = blame
+		.commits
+		.iter()
+		.map(|c| {
+			if c.uncommitted {
+				let (empty, author, summary) = local.get_or_insert_with(|| {
+					(
+						Rc::from(""),
+						Rc::from(tr!("git.diff.you").as_ref()),
+						Rc::from(tr!("git.diff.uncommitted").as_ref()),
+					)
+				});
+				BlameEntry {
+					sha:         Rc::clone(empty),
+					author:      Rc::clone(author),
+					author_mail: Rc::clone(empty),
+					author_time: c.author_time,
+					summary:     Rc::clone(summary),
+					uncommitted: true,
+				}
+			} else {
+				BlameEntry {
+					sha:         Rc::from(c.sha.as_str()),
+					author:      Rc::from(c.author.as_str()),
+					author_mail: Rc::from(c.author_mail.as_str()),
+					author_time: c.author_time,
+					summary:     Rc::from(c.summary.as_str()),
+					uncommitted: false,
+				}
+			}
+		})
+		.collect();
+	blame
+		.lines
+		.iter()
+		.filter_map(|line| interned.get(line.commit_idx as usize).cloned())
+		.collect()
 }
 
 /// Drains finished background blame tasks and starts blame for visible file
@@ -126,7 +146,10 @@ pub(super) fn tick(app: &mut Tern, visible: &[u64]) {
 			Err(flume::TryRecvError::Disconnected) => false,
 		});
 	for (doc_id, reply) in finished {
-		let entries: Vec<BlameEntry> = reply.lines.into_iter().map(to_code_entry).collect();
+		let entries: Vec<BlameEntry> = reply
+			.blame
+			.as_deref()
+			.map_or_else(Vec::new, to_code_entries);
 		let Tern { ui, stage, files, .. } = app;
 		for shown in files.blocks.iter().filter(|s| s.doc == doc_id) {
 			if let Some(handle) = stage
@@ -212,15 +235,12 @@ fn spawn_blame(
 ) {
 	stencil_thread::pool(stencil_thread::Qos::Utility).spawn(move || {
 		let reply = match stencil_git::blame::blame_path(&path, stencil_git::GitConfig::default()) {
-			Ok((root, rel, blame)) => Reply {
-				disk_seq,
-				repo_root: Some(root),
-				rel_path: Some(rel),
-				lines: blame.lines.clone(),
+			Ok((root, rel, blame)) => {
+				Reply { disk_seq, repo_root: Some(root), rel_path: Some(rel), blame: Some(blame) }
 			},
 			Err(error) => {
 				tracing::debug!(path = %path.display(), %error, "git blame unavailable");
-				Reply { disk_seq, repo_root: None, rel_path: None, lines: Vec::new() }
+				Reply { disk_seq, repo_root: None, rel_path: None, blame: None }
 			},
 		};
 		if tx.send(reply).is_ok() {

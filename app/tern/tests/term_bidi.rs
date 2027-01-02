@@ -173,10 +173,13 @@ fn select_cells(session: &mut Session<Tern>, row: u16, from_col: u16, to_col: u1
 /// Drags from logical column `from` to logical column `to` on visible `row`,
 /// using the drawn position each logical cell has.
 fn select_logical_cells(session: &mut Session<Tern>, row: u16, from: u16, to: u16) {
-	let a = cell_rect(session, row, from);
-	let b = cell_rect(session, row, to);
-	let a = a.center();
-	let b = b.center();
+	select_logical_span(session, (row, from), (row, to));
+}
+
+/// Drags from logical cell `from` to logical cell `to`, each (row, column).
+fn select_logical_span(session: &mut Session<Tern>, from: (u16, u16), to: (u16, u16)) {
+	let a = cell_rect(session, from.0, from.1).center();
+	let b = cell_rect(session, to.0, to.1).center();
 	drag_between(session, (a.x, a.y), (b.x, b.y));
 }
 
@@ -245,8 +248,12 @@ fn clipboard_via_find(session: &mut Session<Tern>) -> String {
 }
 
 fn file_blocks(session: &mut Session<Tern>) -> Vec<String> {
+	// A click opens when its existence check answers, if that is within the
+	// click's window: settle it before the wait runs app time past that.
+	run(session, "link-read");
 	let double_click = stencil_platform::double_click_time().as_millis();
 	run(session, &format!("wait {}", double_click + 600));
+	run(session, "link-read");
 	state(session)["file_blocks"]
 		.as_array()
 		.expect("the file blocks")
@@ -306,7 +313,8 @@ fn right_to_left_rows_select_and_copy_in_logical_order() {
 	let shown = grid_text(&mut session);
 	assert_eq!(shown.iter().map(String::as_str).collect::<Vec<_>>(), expected);
 
-	run(&mut session, "key Meta+a");
+	// 日 and 本 take two cells each.
+	select_logical_span(&mut session, (0, 0), (5, 6));
 	run(&mut session, "copy");
 	let want = expected.join("\n");
 	assert_eq!(selected(&mut session).as_deref(), Some(want.as_str()));
@@ -623,7 +631,7 @@ fn split_panes_keep_bidi_state_per_pane() {
 	clear_rows(&mut session, &dir, "שלום src/main.rs\n");
 	run(&mut session, "wait 100");
 	assert_eq!(grid_text(&mut session), ["שלום src/main.rs"]);
-	run(&mut session, "key Meta+a");
+	select_logical_cells(&mut session, 0, 0, 15);
 	assert_eq!(selected(&mut session).as_deref(), Some("שלום src/main.rs"));
 	assert_eq!(copy_selection(&mut session), "שלום src/main.rs");
 
@@ -631,7 +639,7 @@ fn split_panes_keep_bidi_state_per_pane() {
 	clear_rows(&mut session, &dir, "plain text\n");
 	run(&mut session, "wait 100");
 	assert_eq!(grid_text(&mut session), ["plain text"]);
-	run(&mut session, "key Meta+a");
+	select_logical_cells(&mut session, 0, 0, 9);
 	assert_eq!(selected(&mut session).as_deref(), Some("plain text"));
 	assert_eq!(copy_selection(&mut session), "plain text");
 }

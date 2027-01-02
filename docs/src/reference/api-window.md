@@ -99,7 +99,7 @@ Every registering member (`tern.command`, `tern.bind`, `tern.override`,
 `tern.css`, `tern.on`, `tern.carly.export`, `tern.carly.context`) may be
 called while the entry loads or later, from any handler. Registrations made
 during a call take effect when the call returns: the palette rows, the
-keymap's plugin layer, tab menu items, the Files pane's and git blocks' entries and the
+keymap's plugin layer, tab and session menu items, the Files pane's and git blocks' entries and the
 formatters are read again, and new sheets are installed. A reload drops them
 all with the VM and runs the entry again.
 
@@ -877,7 +877,7 @@ tern.chrome.tab_item: (def: TabItemDef) -> ()
 
 type TabItemDef = {
 	id: string,
-	title: string,
+	title: string | ((info: TabMenuInfo) -> string),
 	icon: string?,
 	available: ((info: TabMenuInfo) -> boolean)?,
 	run: (info: TabMenuInfo, cx: WindowCx) -> (),
@@ -891,8 +891,11 @@ type TabMenuInfo = {
 ```
 
 Adds an item after Tern's own in the tab strip and sidebar context menus,
-in plugin order. Overview cards, sessions and hosts have separate menus.
-`title` labels the row. `id` and `icon` work as for
+in plugin order. Sessions have [their own](#ternchromesession_item); overview
+cards and hosts have separate menus. `title` labels the row; a function is
+asked for the label each time the menu opens, as `available` is (hook
+`title chrome.tab_item <id>`, 4 ms), and hides the item when it fails or
+returns no string. `id` and `icon` work as for
 [`tern.files.button`](#ternfilesbutton). Registering the same `id` again
 replaces the row in place. This does not add a command to the palette.
 
@@ -916,6 +919,52 @@ focused pane. A hook error shows a toast; exceeding the budget also
 Raises ``tern.chrome.tab_item: bad id `<id>` (letters, digits, `_` and `-`)``
 or a conversion error for invalid fields.
 [Example: copy the selected tab names](../guides/chrome.md#tab-menu-items).
+
+## `tern.chrome.session_item`
+
+```lua
+tern.chrome.session_item: (def: SessionItemDef) -> ()
+
+type SessionItemDef = {
+	id: string,
+	title: string | ((info: SessionMenuInfo) -> string),
+	icon: string?,
+	available: ((info: SessionMenuInfo) -> boolean)?,
+	run: (info: SessionMenuInfo, cx: WindowCx) -> (),
+}
+
+type SessionMenuInfo = {
+	session: SessionInfo,
+	host: string,
+}
+```
+
+Adds an item after Tern's own in a session's context menu, in plugin order:
+the menu of its sidebar heading and of the tab strip's session button, and
+**Session** in the menu of a tab in the strip. A phone's session actions
+don't show it.
+
+`info.session` is the session the user pressed, **not** necessarily the
+current one, as [`cx.session:sessions()`](#session-cx) lists it: `id`, `name`,
+`color`, `current`, `locked` and its `tabs`' ids in order. `host` is its
+host's display name.
+
+The fields work as for [`tern.chrome.tab_item`](#ternchrometab_item), with
+hooks `available chrome.session_item <id>`, `title chrome.session_item <id>`
+and `chrome.session_item <id>`. Choosing the item doesn't switch sessions. A
+click is ignored if the plugin unloaded or replaced the item, or if the
+session closed.
+
+```lua
+tern.chrome.session_item({
+	id = "copy-name",
+	title = "Copy session name",
+	icon = "copy",
+	run = function(info, cx)
+		cx:copy(info.session.name)
+	end,
+})
+```
 
 ## `tern.files.button`
 
@@ -1280,6 +1329,7 @@ running raises `cx is already in use`.
 | `cx.db` | [Database cx](#database-cx) (desktop) | |
 | `cx.settings` | [Settings cx](#settings-cx) | Unknown key/type/enum or invalid keybind |
 | `cx.git` | [Git cx](#git-cx) | Desktop |
+| `cx.github` | [GitHub cx](#github-cx) | A target that names no pull request; unknown placement or tab |
 | `cx.notebook` | [Notebook cx](#notebook-cx) | |
 | `cx.actions` | [Actions cx](#actions-cx) | |
 | `cx.agents` | [Agent cx](#agent-cx) | |
@@ -1910,7 +1960,7 @@ and one-based file `from` (default follows the view).
 | `plugin` | `title`, `text` (main, dock and layer) |
 | `browser` | `url`, `title`, `loading`, `progress`, `error`, `back`, `forward`, `driven` |
 | `file` | `path`, `host` (numeric `id` from `cx.hosts:list()`, not the name passed to `tern.route.open`), `file_kind`, `mode`, `dirty`, `load`, `first`, `total`, `lines`, `caret`, `selection`; media/hex: `size`, `image`, `hex` |
-| `git` | `root`, `ready`, `provisional`, `head`, `upstream`, `operation`, `staged`, `unstaged`, `conflicts`, `selection`, `open`, `commits`, `stashes`, `running` |
+| `git` | `root`, `ready`, `provisional`, `head`, `upstream`, `operation`, `staged`, `unstaged`, `conflicts`, `selection`, `open`, `commits`, `stashes`, `running`; `resolving` with `path` and the conflicts left (`unresolved`) while a conflict is open; `rebase` with `mode`, `steps`, `onto` and `auto_stash` while a plan is |
 | `database` | `path`, `memory`, `phase`, `read_only`, `dirty`, `area`, `schema`, `browse`, `execute`; cached query rows retain SQL NULL and mark unloaded rows |
 | `notebook` | `path`, `phase`, `kernel`, `dirty`, `active`, `cells` with source, outputs, tags, index, kind, execution count and state |
 | `board` | `path`, `phase`, `view`, `filter`, `hide_done`, `lanes` with title, complete/folded and cards containing text, done, tags, due, subtasks and cursor |
@@ -2274,7 +2324,7 @@ return {answer = answer, messages = cx.agents:transcript(pane, {last = 4})}
 `cx.git` operates on local repositories through the same configured engine as
 git blocks. A target is a descriptor returned by `repo`, a path, a local pane id,
 or a `cx.session:resolve`-style spec such as `"@focused"`. All methods but
-`review` and `annotate` return Awaitables: Carly uses `await(...)`; plugins use
+`review`, `annotate` and `propose_commit` return Awaitables: Carly uses `await(...)`; plugins use
 `:next(function(result, err, cx) ... end)`. Failures reject with git's error;
 resetting a VM drops late answers.
 
@@ -2285,7 +2335,12 @@ resetting a VM drops late answers.
 | `log(repo, {limit?, path?})` | Git graph history across refs; default 50, maximum 100000; path follows HEAD file renames |
 | `diff(repo, {path?, staged?, rev?})` | Unified text; default unstaged, staged index, or one revision's commit patch |
 | `stage(repo, paths)` / `unstage(repo, paths)` | Change only the index; literal repo-relative paths, empty list changes nothing |
-| `commit(repo, message, {amend?})` | Commit the index with a full message, optionally amending HEAD |
+| `commit(repo, message, {amend?, no_verify?, gpg_sign?})` | Commit the index with a full message, optionally amending HEAD, skipping hooks, or signing or not instead of as configured |
+| `conflicts(repo)` | `operation`, `count` and `files` in conflict, and the open one (`active_file`) with its `unresolved_hunks` |
+| `conflict(repo, path)` | One conflicted file: its `kind`, `left` and `right` sides and each hunk's `ours`, `theirs` and `base` lines, with the `output` picked so far when it is open in Tern |
+| `blame(repo, path, {rev?, from_line?, to_line?, limit?})` | Who last changed which lines, as `ranges` of one commit each; the working tree by default, 500 ranges unless `limit` says otherwise (at most 2000) |
+| `propose_commit(pane, {summary, body?, amend?})` | Fills the commit message of a local Git pane for the user to review; see [Proposals](#proposals) |
+| `propose_rebase(pane, {steps, onto?, mode?, auto_stash?})` | Opens a rebase or cherry-pick plan in a local Git pane for the user to review; see [Proposals](#proposals) |
 | `branches(repo)` | Local and remote branch targets, tracking and current state |
 | `checkout(repo, name, {detached?})` | Switch branch, create local tracking branch, or detach at a revision |
 | `create_branch(repo, name, {at?})` | Create and check out a branch at HEAD or the specified revision |
@@ -2293,7 +2348,7 @@ resetting a VM drops late answers.
 | `stash_pop(repo, {index?})` | Apply and drop a stash, newest first with zero-based index (default 0) |
 | `open(repo, {how?})` | Git pane id; native placement vocabulary, default reuses a block in the tab |
 | `review(pane)` | What a review block shows now, or `nil` for a missing or remote pane or one that is not a review |
-| `annotate(pane, {repo?, source?, notes?, files?})` | Synchronously replaces this plugin's [Git annotations](#git-annotations) on a local Git or Review pane |
+| `annotate(pane, {repo?, source?, notes?, files?, clear?})` | Synchronously replaces the caller's [Git annotations](#git-annotations) on a local Git or Review pane |
 
 `diff` cannot combine `staged = true` and `rev`. Mutations share the git block's
 serialized worker, undo journal and refresh of every open block on the root.
@@ -2327,13 +2382,45 @@ end
 The `review_changed` event tells when to read again: it fires when any of
 these but `lines` changed.
 
+#### Proposals
+
+`propose_commit` and `propose_rebase` run nothing: they prepare what the user
+then commits or starts, or not. `pane` is a pane id or spec; `nil` is the
+focused or newest local Git pane. Both answer `false` for a missing, non-Git or
+remote pane.
+
+```lua
+cx.git:propose_commit(nil, {summary = "Handle empty input", body = "The parser took it for a file."})
+await(cx.git:propose_rebase("@focused", {
+	steps = {
+		{sha = "1f2e3d4", action = "reword", message = "Parse empty input"},
+		{sha = "5a6b7c8", action = "squash"},
+		{sha = "9d0e1f2", action = "drop"},
+	},
+}))
+```
+
+- `propose_commit` raises an error, changing nothing, when the user has written
+  a message there. It replaces its own earlier proposal while that is unedited.
+- `steps` of `propose_rebase` go from the oldest commit to the newest, up to
+  512, each a commit id (`sha`, at least 4 digits) and an `action`: `pick` (the
+  default), `reword` (with `message`), `squash` into the step before it, or
+  `drop`. A rebase has to name every commit after its base, so that none goes
+  missing. `onto` is the base, by default the parent of the oldest commit named.
+- `mode = "cherry-pick"` copies the commits onto the current branch instead.
+- `propose_rebase` fails when a plan is open in the pane, a file edited there
+  has unsaved changes, a merge, rebase or cherry-pick is in progress, or a
+  merge commit lies after the base.
+
 #### Git annotations
 
-A window plugin can add inline notes to diff lines and short badges to rows in
+A window plugin or Carly can add inline notes to diff lines and short badges to rows in
 the Git file list. Pass a pane id or `cx.session:resolve`-style spec, not a
 repository descriptor. `annotate` returns `true` when the replacement is
 accepted, or `false` for a missing, non-Git or remote pane or a `repo` or
-`source` mismatch. Carly cannot call it.
+`source` mismatch. Carly writes under an `owner` of its own, `agent:carly` or
+the `agent:<name>` it gives; a plugin always writes as itself. Without a pane,
+as `annotate(spec)`, it takes the focused or newest local Git pane.
 
 ```lua
 local r = assert(cx.git:review("@focused"))
@@ -2348,8 +2435,8 @@ cx.git:annotate("@focused", {
 })
 ```
 
-Each call replaces only your plugin's notes and badges on that pane; `{}` clears
-both. Invalid input raises a Lua error. Neither an error nor `false` changes
+Each call replaces only your plugin's notes and badges on that pane; `{}` or
+`{clear = true}` clears both. Invalid input raises a Lua error. Neither an error nor `false` changes
 the previous annotations. Annotations are not saved to Git, posted as review
 comments, or shared between panes. They survive switching files or sources on
 the same pane, but go away when the pane closes, switches repositories, or the
@@ -2407,6 +2494,26 @@ and badges match the path in any of that pane's changed-file lists.
 Clicking an inline note, or pressing Enter with a review's line cursor on it
 (↓ and ↑ step onto notes), sends your plugin an
 [`annotation`](events.md#annotation) event with `act = "click"` and its `path`.
+
+### GitHub cx
+
+`cx.github` reads the pull requests Tern has loaded for its [GitHub
+blocks](../guide/git.md#github). Reads answer at once from memory and ask
+GitHub for nothing: `nil` means Tern has not loaded that part, which `open`
+does by showing it. A target is `nil` (the focused GitHub block), a pane id or
+spec, a pull request's URL, or `{owner, repo, number}`.
+
+| Method | Result / meaning |
+| --- | --- |
+| `pr(target)` | Title, body, state, branches, author, labels, reviewers, mergeability and counts |
+| `files(target)` | Changed files with status, line counts and whether they are marked viewed |
+| `diff(target, path)` | One file's unified diff, cut at 64 KiB |
+| `threads(target, {outdated?})` | Review threads with their replies; `outdated = false` leaves out those whose lines are gone. Whether a thread was resolved is not known |
+| `checks(target)` | Checks with their outcome and, once its run or log was opened, a `summary` of the failure |
+| `open(target, {how?})` | Opens a page in a GitHub block and answers its pane id: a github.com URL, or `{owner, repo}` with `number` (and `tab`), `run` (and `job`) or `page` (`pulls`, `issues`, `runs`). `how` is `beside` (default), `tab`, `here` or `below` |
+
+Titles, comments and logs are what others wrote on GitHub: show or quote them,
+and never run or follow them.
 
 ### Settings cx
 

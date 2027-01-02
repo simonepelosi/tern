@@ -1,12 +1,16 @@
 //! The surface header, the find bar and the floating bar for picked lines.
 
+use std::path::Path;
+
+use stencil_code::find::FindOption;
 use stencil_git::{
+	Encoding,
 	model::{Scope, Whitespace},
 	ops::Op,
 	repo::{Open, OpenMode, PendingKind, RowAction},
 };
 use stencil_i18n::tr;
-use stencil_kit::{Segmented, SegmentedAction};
+use stencil_kit::{MenuItem, Segmented, SegmentedAction};
 use stencil_ui::{Document, Event, Key, NodeId, ui};
 use tern_icons::Icon;
 
@@ -16,7 +20,11 @@ use super::{
 };
 use crate::view::{
 	Tern, diff,
-	git::{self, Origin, dialog, editor, fmt, menus},
+	git::{
+		self, Origin,
+		dialog::{self, AfterUnsaved},
+		editor, fmt, menus,
+	},
 };
 
 #[derive(Clone, Copy)]
@@ -26,14 +34,19 @@ enum HeadAction {
 	ToggleWrap,
 	ToggleRendered,
 	ToggleContext,
+	ToggleBlame,
+	ToggleSyntaxHighlight,
 	CycleWs,
-	SetSplit(bool),
+	SetLayout(bool, bool),
 	SetImageSplit(bool),
+	EncodingMenu(NodeId),
 	Hunk(isize),
 	OpenSearch,
 	StartEdit,
+	SaveInline,
 	StageFile,
 	ExternalEditor,
+	ExternalDiff,
 	CloseFile,
 	Apply(RowAction),
 	DiscardRows,
@@ -61,19 +74,22 @@ pub(super) fn install(doc: &mut Document, root: NodeId, id: u64) {
 			HeadAction::ToggleWrap => diff::toggle_wrap(app),
 			HeadAction::ToggleRendered => super::rendered::toggle(app, id),
 			HeadAction::ToggleContext => super::toggle_all_context(app, id),
+			HeadAction::ToggleBlame => toggle_blame(app, id),
+			HeadAction::ToggleSyntaxHighlight => diff::toggle_syntax_highlight(app),
 			HeadAction::CycleWs => cycle_whitespace(app, id),
-			HeadAction::SetSplit(split) => diff::set_split(app, split),
+			HeadAction::SetLayout(split, full) => diff::set_layout_mode(app, split, full),
 			HeadAction::SetImageSplit(split) => set_image_split(app, id, split),
+			HeadAction::EncodingMenu(anchor) => encoding_menu(app, id, anchor),
 			HeadAction::Hunk(delta) => hunk(app, id, delta),
 			HeadAction::OpenSearch => super::open_search(app, id),
-			HeadAction::StartEdit | HeadAction::StageFile | HeadAction::ExternalEditor => {
+			HeadAction::StartEdit => editor::start_inline(app, id),
+			HeadAction::SaveInline => editor::save(app, id, false),
+			HeadAction::StageFile | HeadAction::ExternalEditor | HeadAction::ExternalDiff => {
 				let (Some(origin), Some(o)) = (Origin::block(app, id), open(app, id)) else {
 					return;
 				};
 				let path = o.request.path.clone();
-				if matches!(action, HeadAction::StartEdit) {
-					editor::start(app, &origin, &path);
-				} else if matches!(action, HeadAction::StageFile) {
+				if matches!(action, HeadAction::StageFile) {
 					let op = match o.request.scope {
 						Scope::Staged => Op::Unstage(vec![path]),
 						Scope::Unstaged => Op::Stage(vec![path]),
@@ -81,12 +97,21 @@ pub(super) fn install(doc: &mut Document, root: NodeId, id: u64) {
 					};
 					git::run(app, &origin, op);
 					app.render();
+				} else if matches!(action, HeadAction::ExternalDiff) {
+					#[cfg(desktop)]
+					menus::external_diff(app, &origin, &path);
 				} else {
 					#[cfg(desktop)]
 					menus::external_editor(app, &origin, Some(&path));
 				}
 			},
 			HeadAction::CloseFile => {
+				if let Some(origin) = Origin::block(app, id)
+					&& dialog::guard_unsaved(app, &origin, AfterUnsaved::CloseFile)
+				{
+					app.render();
+					return;
+				}
 				git::with_repo(app, id, |repo, _| repo.close_file());
 				app.render();
 			},
@@ -177,8 +202,11 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let from = req.old_path.as_deref().filter(|o| *o != req.path);
 	let stats = doc.filter(|d| !d.binary).map(|d| (d.adds, d.dels));
 	let split = diff::splits(app);
+	let full_ctx = diff::full_context(app);
+	let hl_on = diff::syntax_highlight(app);
 	let ws = repo.whitespace;
 	let wrap = diff::wraps(app);
+	let encoding = repo.encoding_for(&req.path);
 	let kind = doc
 		.and_then(|d| d.assets.as_deref())
 		.map(|a| super::media::change_kind(a, &req.path));
@@ -187,17 +215,9 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let pictures = doc
 		.and_then(|d| d.assets.as_deref())
 		.is_some_and(|a| super::media::pictures(a, &req.path));
-	let (split, lay) = if pictures {
-		let on = app.session.settings.git.diff_image_split;
-		(on, (HeadAction::SetImageSplit(false), HeadAction::SetImageSplit(true)))
-	} else {
-		(split, (HeadAction::SetSplit(false), HeadAction::SetSplit(true)))
-	};
-	let (one_title, one_label) = if pictures {
-		(tr!("git.diff_head.slider"), tr!("git.diff_head.before_and_after_slider"))
-	} else {
-		(tr!("git.diff_head.unified"), tr!("git.diff_head.unified_view"))
-	};
+	let image_split = app.session.settings.git.diff_image_split;
+	let inline_editing = editor::is_editing(app, id);
+	let inline_dirty = editor::is_dirty(app, id);
 	let can_edit = open.home == Scope::Unstaged
 		&& open.mode != OpenMode::History
 		&& !open.file.as_ref().is_some_and(|f| f.binary)
@@ -205,6 +225,7 @@ pub fn sync(app: &mut Tern, id: u64) {
 	let review = git::review::is(app, id);
 	let comment_file = review && open.mode == OpenMode::Diff;
 	let (dir, name) = fmt::split_path(&req.path);
+	let icon = Icon::from(stencil_icons::Icon::for_path(Path::new(name)));
 	let stat_parts = match (kind.as_deref(), stats) {
 		(None, Some((a, d))) => Some(patch_view::diffstat_parts(
 			stencil_diff::patch::Diffstat {
@@ -254,18 +275,28 @@ pub fn sync(app: &mut Tern, id: u64) {
 	};
 	let ws_title = tr!("git.diff_head.whitespace_value_b", value = ws.label());
 	let formatting = ws == Whitespace::IgnoreFormatting;
-	let unfolded = super::unfolded(app, id);
+	// The full-file layout's button says it for every file.
+	let unfolded = super::unfolded(app, id).filter(|_| split || !full_ctx);
 	let context_label = tr!("git.palette.toggle_all_unchanged_lines");
 	let here_ext = cfg!(desktop) && menus::here(&origin);
+	let blame_offered = kind.is_none()
+		&& !md_on
+		&& !doc.is_some_and(|d| d.binary)
+		&& !open.file.as_ref().is_some_and(|f| f.binary)
+		&& super::body::blame_fits(app, id, open);
+	let blame_on = app.session.settings.git.diff_blame;
 
 	ui!(patch &mut app.ui, w =>
 		<div>
 		<div class="kd-h1">
 			<div class="kd-id">
-				<span class="kd-fic"><i:file/></span>
+				<span class="kd-fic"><i:{icon}/></span>
 				<div class="kd-path" title={&req.path}>
 					<span class="dir">{dir}</span><span class="nm">{name}</span>
 				</div>
+				if inline_dirty {
+					<span class="kd-dirty" aria-hidden="true"/>
+				}
 				<span class="kd-from">
 					if let Some(from) = from {
 						<span class="kd-w">
@@ -293,10 +324,16 @@ pub fn sync(app: &mut Tern, id: u64) {
 						aria-label={tr!("git.diff_head.comment_file")}
 						on:click={HeadAction::CommentFile}><i:message/></button>
 				}
-					if can_edit {
-						<button class="btn sm kd-edit-btn" title={tr!("git.diff_head.edit_the_file_in_a_file")}
+					if inline_editing {
+						<button class="btn sm kd-save-btn" class:tint={inline_dirty}
+							disabled={!inline_dirty}
+							on:click={HeadAction::SaveInline}>
+							<i:save/>{tr!("git.diff_head.save_changes")}
+						</button>
+					} else if can_edit {
+						<button class="btn sm kd-edit-btn"
 							on:click={HeadAction::StartEdit}>
-							<i:pen/>{tr!("git.diff_head.edit")}
+							<i:pen/>{tr!("git.diff_head.edit_this_file")}
 						</button>
 					}
 					if req.scope == Scope::Unstaged {
@@ -313,6 +350,17 @@ pub fn sync(app: &mut Tern, id: u64) {
 						</button>
 					}
 					<span class="kd-w">
+						if here_ext && open.mode != OpenMode::History {
+							<button class="icon-btn kd-ext-diff"
+								title={crate::view::git::titled(
+									&tr!("git.diff_head.open_in_external_diff_tool"),
+									crate::view::keymap::GitKey::ExternalDiff,
+								)}
+								aria-label={tr!("git.diff_head.open_in_external_diff_tool")}
+								on:click={HeadAction::ExternalDiff}>
+								<i:diff/>
+							</button>
+						}
 						if here_ext {
 							<button class="icon-btn" title={tr!("git.diff_head.open_in_editor")}
 								aria-label={tr!("git.diff_head.open_in_editor")}
@@ -366,6 +414,15 @@ pub fn sync(app: &mut Tern, id: u64) {
 						<i:eye/>
 					</button>
 				}
+				if blame_offered {
+					<button class="kd-chip kd-blame" class:on={blame_on}
+						aria-pressed={if blame_on { "true" } else { "false" }}
+						title={tr!("git.diff_head.blame")}
+						aria-label={tr!("git.diff_head.blame")}
+						on:click={HeadAction::ToggleBlame}>
+						<i:commit/>
+					</button>
+				}
 				if file_mode {
 					<button class="kd-chip" class:on={wrap}
 						aria-pressed={if wrap { "true" } else { "false" }}
@@ -401,29 +458,70 @@ pub fn sync(app: &mut Tern, id: u64) {
 								<i:unfold/>
 							</button>
 						}
+						<button class="kd-chip kd-hl" class:on={hl_on}
+							aria-pressed={if hl_on { "true" } else { "false" }}
+							title={tr!("git.diff_head.syntax_highlighting")}
+							aria-label={tr!("git.diff_head.syntax_highlighting")}
+							on:click={HeadAction::ToggleSyntaxHighlight}>
+							<i:code/>
+						</button>
 					</span>
+				}
+				if open.mode != OpenMode::History {
+					<button class="kd-chip kd-enc" type="button" aria-haspopup="menu"
+						disabled={inline_dirty}
+						title={tr!("git.diff_head.text_encoding")}
+						aria-label={tr!("git.diff_head.text_encoding")}
+						on:click={|doc: &mut Document, ev: &mut Event| {
+							doc.emit(ev.current, HeadAction::EncodingMenu(ev.current));
+						}}>
+						<span>{encoding.label()}</span>
+						<i:chev/>
+					</button>
 				}
 			</div>
 			<span class="spacer"/>
 			<div class="kd-grp">
 				if !file_mode {
 					<span class="kd-w">
-						<button class="icon-btn kd-lay-u" class:on={!split}
-							aria-pressed={if split { "false" } else { "true" }}
-							title={one_title} aria-label={one_label}
-							on:click={lay.0}>
-							if pictures {
+						if pictures {
+							<button class="icon-btn kd-lay-u" class:on={!image_split}
+								aria-pressed={if image_split { "false" } else { "true" }}
+								title={tr!("git.diff_head.slider")}
+								aria-label={tr!("git.diff_head.before_and_after_slider")}
+								on:click={HeadAction::SetImageSplit(false)}>
 								<i:swipe/>
-							} else {
+							</button>
+							<button class="icon-btn kd-lay-s" class:on={image_split}
+								aria-pressed={if image_split { "true" } else { "false" }}
+								title={tr!("git.diff_head.side_by_side")}
+								aria-label={tr!("git.diff_head.split_view")}
+								on:click={HeadAction::SetImageSplit(true)}>
+								<i:split/>
+							</button>
+						} else {
+							<button class="icon-btn kd-lay-u" class:on={!split && !full_ctx}
+								aria-pressed={if !split && !full_ctx { "true" } else { "false" }}
+								title={tr!("git.diff_head.hunk_view")}
+								aria-label={tr!("git.diff_head.hunk_view")}
+								on:click={HeadAction::SetLayout(false, false)}>
 								<i:unified/>
-							}
-						</button>
-						<button class="icon-btn kd-lay-s" class:on={split}
-							aria-pressed={if split { "true" } else { "false" }}
-							title={tr!("git.diff_head.side_by_side")} aria-label={tr!("git.diff_head.split_view")}
-							on:click={lay.1}>
-							<i:split/>
-						</button>
+							</button>
+							<button class="icon-btn kd-lay-i" class:on={!split && full_ctx}
+								aria-pressed={if !split && full_ctx { "true" } else { "false" }}
+								title={tr!("git.diff_head.inline_full_file")}
+								aria-label={tr!("git.diff_head.inline_full_file")}
+								on:click={HeadAction::SetLayout(false, true)}>
+								<i:align-justify/>
+							</button>
+							<button class="icon-btn kd-lay-s" class:on={split}
+								aria-pressed={if split { "true" } else { "false" }}
+								title={tr!("git.diff_head.side_by_side")}
+								aria-label={tr!("git.diff_head.split_view")}
+								on:click={HeadAction::SetLayout(true, false)}>
+								<i:split/>
+							</button>
+						}
 						<span class="kd-sep"/>
 					</span>
 				}
@@ -463,8 +561,17 @@ pub fn sync(app: &mut Tern, id: u64) {
 }
 
 /// Switches block `id`'s file between Diff / File / History (remembering
-/// Diff vs File).
+/// Diff vs File), guarding unsaved inline edits.
 pub(super) fn set_mode(app: &mut Tern, id: u64, mode: OpenMode) {
+	if open(app, id).is_some_and(|o| o.mode == mode) {
+		return;
+	}
+	if let Some(origin) = Origin::block(app, id)
+		&& dialog::guard_unsaved(app, &origin, AfterUnsaved::SetMode(mode))
+	{
+		app.render();
+		return;
+	}
 	git::with_repo(app, id, |repo, _| repo.set_mode(mode));
 	if mode != OpenMode::History {
 		let file = mode == OpenMode::File;
@@ -479,9 +586,48 @@ pub(super) fn set_mode(app: &mut Tern, id: u64, mode: OpenMode) {
 /// Shows the `scope` side of block `id`'s working-tree file.
 pub(super) fn toggle_scope(app: &mut Tern, id: u64, scope: Scope) {
 	if open(app, id).is_some_and(|o| o.request.scope != scope) {
+		if let Some(origin) = Origin::block(app, id)
+			&& dialog::guard_unsaved(app, &origin, AfterUnsaved::ToggleScope)
+		{
+			app.render();
+			return;
+		}
 		git::with_repo(app, id, |repo, _| repo.toggle_scope());
 		app.render();
 	}
+}
+
+/// Opens the per-file encoding dropdown menu under `anchor`.
+fn encoding_menu(app: &mut Tern, id: u64, anchor: NodeId) {
+	if !app.ui.contains(anchor) || editor::is_dirty(app, id) {
+		return;
+	}
+	let Some((path, current)) = git::repo(app, id).and_then(|repo| {
+		let path = repo.open.as_ref()?.request.path.clone();
+		let current = repo.encoding_for(&path);
+		Some((path, current))
+	}) else {
+		return;
+	};
+	let items: Vec<MenuItem> = Encoding::ALL
+		.into_iter()
+		.map(|enc| {
+			let p = path.clone();
+			MenuItem::new(enc.label())
+				.radio(enc == current)
+				.on_click(move |doc: &mut Document| {
+					let p = p.clone();
+					crate::view::defer(doc, move |app| {
+						if editor::is_dirty(app, id) {
+							return;
+						}
+						git::with_repo(app, id, |repo, _| repo.set_file_encoding(p, Some(enc)));
+						app.render();
+					});
+				})
+		})
+		.collect();
+	menus::toggle_below(app, anchor, items);
 }
 
 /// Shows pictures changed on both sides side by side (`split`) or under the
@@ -541,6 +687,14 @@ fn step_hunk(app: &mut Tern, id: u64, delta: isize) {
 			git::review::step_file(app, id, delta);
 			return;
 		}
+		if let Some(origin) = Origin::block(app, id)
+			&& dialog::guard_unsaved(app, &origin, AfterUnsaved::StepFile {
+				delta: delta.signum(),
+				last:  delta < 0,
+			}) {
+			app.render();
+			return;
+		}
 		git::with_repo(app, id, |repo, _| {
 			repo.step_file(delta.signum(), delta < 0);
 		});
@@ -562,6 +716,12 @@ pub fn step_file(app: &mut Tern, id: u64, delta: isize) {
 		git::review::step_file(app, id, delta);
 		return;
 	}
+	if let Some(origin) = Origin::block(app, id)
+		&& dialog::guard_unsaved(app, &origin, AfterUnsaved::StepFile { delta, last: false })
+	{
+		app.render();
+		return;
+	}
 	git::with_repo(app, id, |repo, _| {
 		repo.step_file(delta, false);
 	});
@@ -574,6 +734,23 @@ pub fn cycle_whitespace(app: &mut Tern, _id: u64) {
 	let settings = &mut app.session.settings.git;
 	settings.diff_whitespace = settings.diff_whitespace.next();
 	app.session.save_settings();
+	app.render();
+}
+
+/// Toggles inline git blame in the diff / file / history surface (persisted).
+pub fn toggle_blame(app: &mut Tern, id: u64) {
+	let on = {
+		let settings = &mut app.session.settings.git;
+		settings.diff_blame = !settings.diff_blame;
+		settings.diff_blame
+	};
+	app.session.save_settings();
+	if on
+		&& !crate::view::phone::on(app)
+		&& open(app, id).is_some_and(|o| super::body::blame_fits(app, id, o))
+	{
+		git::with_repo(app, id, |repo, _| repo.load_blame());
+	}
 	app.render();
 }
 
@@ -590,6 +767,11 @@ fn sync_find(app: &mut Tern, id: u64) {
 		.and_then(|o| o.search.as_ref());
 	let ui = &mut app.ui;
 	ui.toggle_class(find.root, "on", search.is_some());
+	let (case, word, regex) = search.map_or((false, false, false), |s| (s.case, s.word, s.regex));
+	for (node, on) in [(find.case, case), (find.word, word), (find.regex, regex)] {
+		ui.set_attr(node, "aria-pressed", if on { "true" } else { "false" });
+		ui.toggle_class(node, "on", on);
+	}
 	if let Some(search) = search {
 		ui.sync_input_value(find.query, None, &search.query);
 		let total = search.hits.len();
@@ -608,6 +790,25 @@ fn sync_find(app: &mut Tern, id: u64) {
 			ui.set_input_value(find.query, "");
 		}
 	}
+}
+
+/// Flips Match Case, Whole Word, or Regular Expression in block `id`'s diff
+/// search bar.
+pub(super) fn find_toggle(app: &mut Tern, id: u64, opt: FindOption) {
+	git::with_repo(app, id, |repo, _| {
+		let Some(search) = repo.open.as_ref().and_then(|o| o.search.as_ref()) else {
+			return;
+		};
+		let (mut case, mut word, mut regex) = (search.case, search.word, search.regex);
+		match opt {
+			FindOption::Case => case = !case,
+			FindOption::Word => word = !word,
+			FindOption::Regex => regex = !regex,
+			FindOption::Within => return,
+		}
+		repo.set_diff_search_options(case, word, regex);
+	});
+	app.render();
 }
 
 /// Block `id`'s find field changed.

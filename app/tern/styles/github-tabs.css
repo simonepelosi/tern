@@ -1001,6 +1001,46 @@
 		.ghc {
 			background: none;
 		}
+		.ghk-row {
+			flex-wrap: wrap;
+			row-gap: 6px;
+		}
+		.ghk-main {
+			flex: 1 1 160px;
+		}
+		.ghk-details {
+			max-width: 100%;
+			min-width: 0;
+			overflow: hidden;
+		}
+		.ghk-details > span {
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+		.ghf {
+			--ghf-bar: 0px;
+		}
+		.ghf-bar {
+			position: static;
+			flex-wrap: wrap;
+			height: auto;
+			min-height: 44px;
+			padding: 6px 12px 6px 8px;
+			gap: 6px 8px;
+		}
+		.ghf-bar > .btn {
+			max-width: 100%;
+			min-width: 0;
+			overflow: hidden;
+		}
+		.ghf-bar > .btn > span {
+			overflow: hidden;
+			text-overflow: ellipsis;
+		}
+		.ghf-sum {
+			flex-wrap: wrap;
+			gap: 2px 8px;
+		}
 		.ghf-fh .ghf-n,
 		.ghf-viewed .lbl {
 			display: none;

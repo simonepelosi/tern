@@ -1,10 +1,19 @@
 //! Reading the plugins for a reload, off the UI thread.
 //!
-//! Every file a reload needs is read by a worker ([`Job::read`]), and the
-//! plugins the window has run on until [`super::poll`] puts what it read in
-//! their place: a disk that answers late delays the reload, never a frame.
+//! Every file a reload needs is read by a worker ([`Job::read`]), which also
+//! compiles the Luau among them ([`Found::compile`]), and the plugins the
+//! window has run on until [`super::poll`] puts what it read in their place: a
+//! disk that answers late or a large plugin delays the reload, never a frame.
 
-use std::{collections::HashMap, io};
+use std::{
+	collections::HashMap,
+	io,
+	path::PathBuf,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 
 use stencil_thread::{Qos, Wake, blocking};
 use tern_plugins::{
@@ -52,13 +61,15 @@ impl Asked {
 /// What to read.
 pub(super) struct Job {
 	/// Which plugins' window halves.
-	pub asked:    Asked,
+	pub asked:     Asked,
 	/// Where the packages and their data are.
-	pub paths:    Paths,
+	pub paths:     Paths,
 	/// Which plugins may load; `None`: the saved settings say.
-	pub switches: Option<Switches>,
+	pub switches:  Option<Switches>,
+	/// What the plugins directory holds; `None`: not read yet.
+	pub installed: Option<Installed>,
 	/// Watches the packages, calling this on a change.
-	pub watch:    Option<Wake>,
+	pub watch:     Option<Wake>,
 }
 
 /// What a [`Job`] read.
@@ -112,13 +123,25 @@ impl Half {
 	}
 }
 
+impl Found {
+	/// Compiles the window halves' Luau ([`Sources::compile`]), every module
+	/// whether or not it is required: for a worker, not for a launch.
+	fn compile(&mut self) {
+		for half in self.halves.values_mut() {
+			if let Some(Ok(sources)) = &mut half.sources {
+				sources.compile();
+			}
+		}
+	}
+}
+
 impl Job {
 	/// Reads it, waiting for the disk as long as that takes.
 	pub fn read(self) -> Found {
-		let Self { asked, paths, switches, watch } = self;
+		let Self { asked, paths, switches, installed, watch } = self;
 		let _span = tracing::debug_span!("plugins_window_read").entered();
 		let switches = switches.unwrap_or_else(|| plugins::switches(&Settings::load()));
-		let installed = manifest::load(&paths.plugins);
+		let installed = installed.unwrap_or_else(|| manifest::load(&paths.plugins));
 		// Before the entries and modules are read, so an edit to one meanwhile
 		// is seen.
 		let watcher = watch.map(|wake| Watcher::new(&paths.plugins, &installed, wake));
@@ -129,6 +152,21 @@ impl Job {
 			.map(|package| (package.id().to_owned(), Half::read(package, &paths)))
 			.collect();
 		Found { paths, switches, installed, halves, watcher }
+	}
+}
+
+/// Sets `stale` and calls `wake` when `plugins` no longer holds what the
+/// launch `read` of it, before the window's watch began to see edits. Reads
+/// it again on a worker: the first frame does not wait for it.
+pub(super) fn recheck(read: Installed, plugins: PathBuf, stale: Arc<AtomicBool>, wake: Wake) {
+	let queued = blocking::run(Qos::Utility, move || {
+		if manifest::load(&plugins) != read {
+			stale.store(true, Ordering::Release);
+			wake.wake();
+		}
+	});
+	if let Err(error) = queued {
+		tracing::error!(%error, "cannot check the plugins for edits made during the launch");
 	}
 }
 
@@ -161,8 +199,10 @@ impl Reading {
 		let asked = job.asked.clone();
 		let (send, found) = flume::bounded(1);
 		blocking::run_long("tern-plugins-read", Qos::User, move || {
+			let mut found = job.read();
+			found.compile();
 			// The window may have closed meanwhile.
-			let _ = send.send(job.read());
+			let _ = send.send(found);
 			wake.wake();
 		})?;
 		Ok(Self { asked, next: None, found })

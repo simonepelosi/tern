@@ -56,6 +56,7 @@ mod db;
 mod docs;
 #[cfg(desktop)]
 mod git;
+mod github;
 mod layout;
 pub mod layout_ext;
 #[cfg(desktop)]
@@ -192,6 +193,7 @@ pub const SPACES: &[Space] = &[
 	Space { name: "settings", luau: "SettingsCx" },
 	#[cfg(desktop)]
 	Space { name: "git", luau: "GitCx" },
+	Space { name: "github", luau: "GitHubCx" },
 	Space { name: "notebook", luau: "NotebookCx" },
 	Space { name: "screen", luau: "ScreenCx" },
 	Space { name: "actions", luau: "ActionsCx" },
@@ -231,6 +233,7 @@ fn space<'scope>(
 		"settings" => expiring(lua, scope, settings::SettingsCx { app, caller }),
 		#[cfg(desktop)]
 		"git" => expiring(lua, scope, git::GitCx { app, caller }),
+		"github" => expiring(lua, scope, github::GitHubCx { app }),
 		"notebook" => expiring(lua, scope, notebook::NotebookCx { app }),
 		"screen" => expiring(lua, scope, screen::ScreenCx { app }),
 		"actions" => expiring(lua, scope, actions::ActionsCx { app }),
@@ -408,7 +411,7 @@ impl UserData for Cx<'_> {
 				))
 			})?;
 			let mut app = borrow(&cx.app)?;
-			command.run(&mut app);
+			crate::view::window::run_command(&mut app, command);
 			Ok(())
 		});
 		methods.add_method(

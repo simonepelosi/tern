@@ -3857,3 +3857,99 @@ fn solid_draw_before_nonzero_storage_record_keeps_its_record() {
 		);
 	}
 }
+
+#[test]
+fn partial_clear_and_narrowed_then_full_scissor_draws_match_pixels() {
+	let gpu = Gpu::new().expect("GPU device");
+	let mut renderer = Renderer::new(&gpu);
+
+	// 1. Partial clear on transparent canvas: Frame 1 fills a red outer border
+	// and a blue inner square; Frame 2 removes the blue square so only the
+	// damaged interior tile is cleared back to transparent (`Load::Load` +
+	// `PassDesc::area` + `clear_params` fill) while outer pixels stay intact.
+	let make_border_scene = |with_inner: bool| {
+		let mut s = Scene::new(Rgba8::TRANSPARENT);
+		s.fill(
+			Rect::new(0.0, 0.0, 128.0, 20.0),
+			Radii::ZERO,
+			&Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)),
+		);
+		s.fill(
+			Rect::new(0.0, 108.0, 128.0, 20.0),
+			Radii::ZERO,
+			&Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)),
+		);
+		if with_inner {
+			s.fill(
+				Rect::new(40.0, 40.0, 32.0, 32.0),
+				Radii::ZERO,
+				&Paint::Solid(Rgba::new(0.0, 0.0, 1.0, 1.0)),
+			);
+		}
+		s
+	};
+	let b1 = make_border_scene(true);
+	let img_b1 = renderer.render_to_image(&gpu, &b1, &mut Blocks, 128, 128, 1.0, Rgba::TRANSPARENT);
+	assert_eq!(img_b1.pixel(56, 56), Rgba8([0, 0, 255, 255]));
+	assert_eq!(img_b1.pixel(10, 10), Rgba8([255, 0, 0, 255]));
+
+	let b2 = make_border_scene(false);
+	let img_b2 = renderer.render_to_image(&gpu, &b2, &mut Blocks, 128, 128, 1.0, Rgba::TRANSPARENT);
+	assert!(!renderer.frame_timings().full_redraw, "removing inner square takes partial clear pass");
+	let fresh_b2 =
+		Renderer::new(&gpu).render_to_image(&gpu, &b2, &mut Blocks, 128, 128, 1.0, Rgba::TRANSPARENT);
+	assert_eq!(max_diff_in(&img_b2, &fresh_b2, Rect::new(0.0, 0.0, 128.0, 128.0)), 0);
+	assert_eq!(
+		img_b2.pixel(56, 56),
+		Rgba8([0, 0, 0, 0]),
+		"partial clear cleared interior to transparent"
+	);
+	assert_eq!(
+		img_b2.pixel(10, 10),
+		Rgba8([255, 0, 0, 255]),
+		"pixels outside partial clear stayed red"
+	);
+
+	// 2. Narrowed-scissor draw followed by a full-scissor draw on the same
+	// target, plus single-rect partial damage followed by full redraw.
+	let mut renderer = Renderer::new(&gpu);
+	let make_scene = |badge_color: Rgba, overlay_color: Rgba| {
+		let mut s = Scene::new(Rgba8::TRANSPARENT);
+		s.fill(Rect::new(0.0, 0.0, 128.0, 128.0), Radii::ZERO, &Paint::Solid(Rgba::WHITE));
+		// Narrowed clip draw in `[16..48, 16..48]`.
+		s.push_clip(Rect::new(16.0, 16.0, 32.0, 32.0), Radii::ZERO);
+		s.fill(Rect::new(0.0, 0.0, 128.0, 128.0), Radii::ZERO, &Paint::Solid(badge_color));
+		s.pop_clip();
+		// Unclipped full-target draw right after the narrowed clip draw.
+		s.fill(Rect::new(0.0, 0.0, 128.0, 128.0), Radii::ZERO, &Paint::Solid(overlay_color));
+		s
+	};
+
+	let s1 = make_scene(Rgba::new(1.0, 0.0, 0.0, 1.0), Rgba::new(0.0, 0.0, 1.0, 0.5));
+	let img1 = renderer.render_to_image(&gpu, &s1, &mut Blocks, 128, 128, 1.0, Rgba::WHITE);
+	let fresh1 =
+		Renderer::new(&gpu).render_to_image(&gpu, &s1, &mut Blocks, 128, 128, 1.0, Rgba::WHITE);
+	assert_eq!(max_diff_in(&img1, &fresh1, Rect::new(0.0, 0.0, 128.0, 128.0)), 0);
+	// Outside the narrowed clip, white blended with 0.5 blue -> ~(128, 128,
+	// 255, 255).
+	assert!(img1.pixel(100, 100).0[2] > 240 && img1.pixel(100, 100).0[0] < 140);
+	// Inside the narrowed clip, red blended with 0.5 blue -> ~(128, 0, 128,
+	// 255).
+	assert!(img1.pixel(32, 32).0[0] > 110 && img1.pixel(32, 32).0[1] < 10);
+
+	// Frame 2: mutate only inside the narrowed clip -> single-rect partial
+	// pass.
+	let s2 = make_scene(Rgba::new(0.0, 1.0, 0.0, 1.0), Rgba::new(0.0, 0.0, 1.0, 0.5));
+	let img2 = renderer.render_to_image(&gpu, &s2, &mut Blocks, 128, 128, 1.0, Rgba::WHITE);
+	assert!(!renderer.frame_timings().full_redraw, "narrowed clip edit stays partial");
+	let fresh2 =
+		Renderer::new(&gpu).render_to_image(&gpu, &s2, &mut Blocks, 128, 128, 1.0, Rgba::WHITE);
+	assert_eq!(max_diff_in(&img2, &fresh2, Rect::new(0.0, 0.0, 128.0, 128.0)), 0);
+
+	// Frame 3: mutate the full-target overlay -> full-scissor redraw.
+	let s3 = make_scene(Rgba::new(0.0, 1.0, 0.0, 1.0), Rgba::new(1.0, 1.0, 0.0, 0.5));
+	let img3 = renderer.render_to_image(&gpu, &s3, &mut Blocks, 128, 128, 1.0, Rgba::WHITE);
+	let fresh3 =
+		Renderer::new(&gpu).render_to_image(&gpu, &s3, &mut Blocks, 128, 128, 1.0, Rgba::WHITE);
+	assert_eq!(max_diff_in(&img3, &fresh3, Rect::new(0.0, 0.0, 128.0, 128.0)), 0);
+}

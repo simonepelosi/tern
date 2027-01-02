@@ -23,7 +23,7 @@
 //! are its offsets at the element, it highlights what the selection covers
 //! of it and copies that among the rest.
 
-use std::{borrow::Cow, cell::OnceCell, cmp::Ordering, ops::Range, rc::Rc};
+use std::{borrow::Cow, cell::OnceCell, cmp::Ordering, ops::Range, ptr, rc::Rc};
 
 use smallvec::SmallVec;
 use stencil_hash::HashMap;
@@ -345,6 +345,27 @@ fn span_of(doc: &Document, node: NodeId) -> Option<(NodeId, &InlineLayout, u32)>
 	Some((holder, inline, u32::try_from(span).ok()?))
 }
 
+/// [`span_of`] for a text node of a walk in document order, `last` being where
+/// the one before sat. A paragraph's spans are in that order too: the search
+/// goes on from there instead of over all of them for every node.
+fn next_span_of<'a>(
+	doc: &'a Document,
+	last: Option<(NodeId, &'a InlineLayout, u32)>,
+	node: NodeId,
+) -> Option<(NodeId, &'a InlineLayout, u32)> {
+	if let Some((holder, inline, span)) = last
+		&& let Some(ahead) = inline
+			.spans
+			.iter()
+			.skip(span as usize + 1)
+			.position(|&s| s == node)
+		&& let Ok(ahead) = u32::try_from(ahead)
+	{
+		return Some((holder, inline, span + 1 + ahead));
+	}
+	span_of(doc, node)
+}
+
 /// Maps rects `(x, y, width, height)` in paragraph coordinates of `inline`
 /// (held by `holder`) to viewport rects, through the holder's scroll offset
 /// and transforms (resolved once for every rect mapped).
@@ -418,16 +439,16 @@ fn shares<'a>(doc: &'a Document, a: TextPos, b: TextPos, mut visit: impl FnMut(S
 		if from >= to {
 			return;
 		}
-		if let Some((_, inline, _, last)) = &mut share
-			&& let Some(span) = inline.spans.iter().position(|&s| s == node)
-			&& let Ok(span) = u32::try_from(span)
+		let last = share.map(|(holder, inline, _, (span, _))| (holder, inline, span));
+		let Some((holder, inline, span)) = next_span_of(doc, last, node) else {
+			return;
+		};
+		if let Some((_, shared, _, last)) = &mut share
+			&& ptr::eq(*shared, inline)
 		{
 			*last = (span, to);
 			return;
 		}
-		let Some((holder, inline, span)) = span_of(doc, node) else {
-			return;
-		};
 		if let Some(done) = share.replace((holder, inline, (span, from), (span, to))) {
 			visit(done);
 		}
@@ -1603,6 +1624,7 @@ pub(super) fn rects(doc: &Document) -> Vec<gfx::Rect> {
 	let Some(bounds) = Bounds::new(doc) else {
 		return out;
 	};
+	let mut last = None;
 	walk(doc, bounds.start.node, bounds.end.node, |node| {
 		if let Some(painted) = painted_text(doc, node) {
 			if bounds.painted_range(doc, node, painted.end()).is_some() {
@@ -1613,9 +1635,10 @@ pub(super) fn rects(doc: &Document) -> Vec<gfx::Rect> {
 		let Some((a, b)) = bounds.range_in(doc, node) else {
 			return;
 		};
-		let Some((holder, inline, span)) = span_of(doc, node) else {
+		let Some((holder, inline, span)) = next_span_of(doc, last, node) else {
 			return;
 		};
+		last = Some((holder, inline, span));
 		let rects = inline.paragraph.selection_rects((span, a), (span, b));
 		out.extend(
 			rects

@@ -43,7 +43,7 @@ use stencil_settings::settings;
 use stencil_term::{PromptStyle, prompt_bar::design::Parts};
 use stencil_termview::{FONT_RANGE, Keyboard};
 use stencil_window::{RenderOptions, grammar::Grammar};
-use tern_surface::{Chat, ChatWidth, view::TAB_WIDTH};
+use tern_surface::{Chat, ChatWidth, MessageTimes, view::TAB_WIDTH};
 pub(crate) use theme::Adjustment;
 pub use theme::{
 	AppIconStyle, BackgroundSettings, BackgroundSource, ColorAdjustments, ComposerText,
@@ -674,9 +674,6 @@ pub struct Settings {
 	pub close_empty_sessions:    bool = true,
 	/// Window chrome.
 	pub layout:                  Layout,
-	/// Android: show the desktop layout on unfolded screens that would
-	/// otherwise show one pane at a time (Settings › Appearance).
-	pub desktop_when_unfolded:   bool,
 	/// Tiles' tab switches slide on a carousel (`view/stage.rs` `Slide`);
 	/// off, tabs swap at once.
 	pub tab_slide:               bool = true,
@@ -1026,6 +1023,9 @@ pub struct Settings {
 	/// How wide a chat's column runs: Standard, Wide
 	/// or the pane's full width (Settings › Appearance › Programs › Chat width).
 	pub chat_width:              ChatWidth,
+	/// Which chat messages show their time without a hover or a tap: none,
+	/// the last exchange's or all (Settings › Agents › Chat › Message times).
+	pub message_times:           MessageTimes,
 	/// How an empty Reader chat opens: an intro picked per launch, or the
 	/// one named (Settings › Appearance › Programs › Welcome intro).
 	pub welcome_intro:           WelcomeIntro,

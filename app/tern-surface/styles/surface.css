@@ -1636,10 +1636,12 @@
 	/* The context line's comet goes: stopped, it would stand at the line's start
 	   and read as fill. Only the compact ring draws it on the meter itself; in the
 	   full composer that ::after is the line round the bud. */
-	.sf-blurred .sf-col[data-role^='omp.editor'][data-tone='pending']
+	.sf-blurred
+		.sf-col[data-role^='omp.editor'][data-tone='pending']
 		[data-role='omp.composer.context']
 		.sf-mt-track::after,
-	.sf-blurred.sf-compact .sf-col[data-role^='omp.editor'][data-tone='pending']
+	.sf-blurred.sf-compact
+		.sf-col[data-role^='omp.editor'][data-tone='pending']
 		.sf-meter[data-role='omp.composer.context']::after {
 		animation: none !important;
 		opacity: 0 !important;

@@ -236,8 +236,11 @@ pub(crate) struct Files {
 	stats:    HashMap<ReadId, String>,
 	/// Links waiting for their path's answer.
 	waiting:  Vec<(NodeId, String)>,
-	/// Answers came since the waiting links were looked at.
+	/// The waiting links are due a look: answers came, or [`recheck`].
 	answered: bool,
+	/// The partial path each link led on by the history was written with
+	/// ([`alias`]).
+	aliased:  HashMap<NodeId, String>,
 	/// The texts read for previews, by path, the newest last.
 	heads:    Vec<(String, Head)>,
 	/// The paths the document's links name ([`alias`]).
@@ -267,6 +270,22 @@ impl Files {
 			self.kinds.insert(path, Some(kind));
 			self.answered = true;
 		}
+	}
+}
+
+/// Has the next [`sweep`] look up again the partial paths of the links kept
+/// under `root`, a chunk just drawn: the history may name another file now.
+pub(crate) fn recheck(ui: &UiDocument, st: &mut State, root: NodeId) {
+	let files = &mut st.resources.files;
+	files.aliased.retain(|&el, _| ui.contains(el));
+	for (el, path) in files
+		.aliased
+		.extract_if(|&el, _| ui.inclusive_ancestors(el).any(|a| a == root))
+	{
+		// What it waits for is where the history led it before.
+		files.waiting.retain(|(waits, _)| *waits != el);
+		files.waiting.push((el, path));
+		files.answered = true;
 	}
 }
 
@@ -330,8 +349,14 @@ fn resolve(ui: &mut UiDocument, st: &mut State, doc: &Document, el: NodeId, path
 			false
 		},
 		// A longer path each time: the lookup ends.
-		Some(FileKind::Missing) => alias(&mut st.resources.files, doc, &path)
-			.is_some_and(|found| resolve(ui, st, doc, el, found)),
+		Some(FileKind::Missing) => {
+			let files = &mut st.resources.files;
+			let Some(found) = alias(files, doc, &path) else {
+				return false;
+			};
+			files.aliased.entry(el).or_insert(path);
+			resolve(ui, st, doc, el, found)
+		},
 		Some(kind) => decorate(ui, el, &path, kind),
 	}
 }

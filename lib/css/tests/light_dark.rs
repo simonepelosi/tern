@@ -102,6 +102,18 @@ fn unquoted_url_delimiters_do_not_change_the_selected_image() {
 }
 
 #[test]
+fn escaped_delimiters_are_part_of_their_identifier() {
+	for (value, light, dark) in [
+		(r"light-dark(Geist, Dark\[)", "Geist", r"Dark\["),
+		(r"light-dark(a\,b\), c\(\')", r"a\,b\)", r"c\(\'"),
+		(r"light-dark(a\é, b)", r"a\é", "b"),
+	] {
+		assert_eq!(pick_light_dark(value, Scheme::Light), light);
+		assert_eq!(pick_light_dark(value, Scheme::Dark), dark);
+	}
+}
+
+#[test]
 fn wide_discarded_branches_need_no_allocation() {
 	let gradient = format!("linear-gradient({}red)", "light-dark(red, blue), ".repeat(128));
 	for (scheme, value) in [
