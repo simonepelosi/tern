@@ -25,8 +25,8 @@ name: CI
 #   tests (built for the build host); those run in `linux`.
 # - `windows`: `just check-windows`'s clippy for x86_64-pc-windows-msvc,
 #   through the image's cargo-xwin and MSVC sysroot.
-# - `windows-test`: renderer and FXC tests on Direct3D 11's software
-#   rasterizer (WARP), on main pushes and release tags.
+# - `windows-test`: stencil-os's tests, and the renderer and FXC ones on
+#   Direct3D 11's software rasterizer (WARP), on main pushes and release tags.
 #
 # Every job but `tagged` runs on Namespace runners. The Linux ones boot the
 # image of tools/ci/namespace/Dockerfile, which holds the toolchains, SDKs,
@@ -292,7 +292,7 @@ jobs:
            run: cargo-nextest nextest run --archive-file "$RUNNER_TEMP/macos-tests.tar.zst"
 
    windows-test:
-      name: Windows (D3D11 WARP tests)
+      name: Windows (OS and D3D11 WARP tests)
       needs: tagged
       if: *trusted
       runs-on: namespace-profile-windows-large
@@ -318,7 +318,10 @@ jobs:
               fallback: none
               tool: just,cargo-nextest
 
-         - name: Test
+         - name: Test the OS layer
+           run: just test-windows-os
+
+         - name: Test the renderer
            run: just test-windows-gpu
 
    windows:

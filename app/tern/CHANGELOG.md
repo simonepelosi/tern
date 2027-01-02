@@ -17,6 +17,12 @@ versions (`src/changelog.rs`).
 
 - Idle windows wake far less often: Git polling pauses when unfocused or without Git views, fanned picture-in-picture cards rest while hovered, and hidden tabs skip background editor ticks
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
