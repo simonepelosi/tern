@@ -17,6 +17,12 @@ versions (`src/changelog.rs`).
 
 - Long-running windows cap cached Git author avatars, SQLite image thumbnails, browser favicons, and closed attachment temp files instead of letting them accumulate in memory and VRAM
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added

@@ -168,6 +168,12 @@ archive-macos-tests archive: (assets test_assets) (_cross-macos "nextest archive
 test-pkg pkg: (assets test_assets) && (doctest pkg)
     cargo nextest run -p {{ pkg }} --tests --locked --no-tests=pass
 
+# Test stencil-os on native Windows: clippy from another host checks its folder watches, Recycle Bin and processes but runs none.
+[windows]
+[group('test')]
+test-windows-os:
+    cargo nextest run --profile ci -p stencil-os --tests --locked
+
 # Exercise the renderer and shader compiler on native Windows.
 [windows]
 [group('test')]
