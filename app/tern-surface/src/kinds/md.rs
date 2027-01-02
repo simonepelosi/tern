@@ -1235,6 +1235,7 @@ fn draw(cx: &mut Cx<'_>, id: &str, el: NodeId, s: &mut MdState) {
 				}
 				crate::files::note_links(cx.ui, section);
 			}
+			crate::files::recheck(cx.ui, cx.st, view.root);
 		}
 		cx.ui.toggle_class(view.root, "streaming", live);
 		order.push(view.root);
@@ -1953,6 +1954,7 @@ mod tests {
 				sized_headings: false,
 				theme_markdown: false,
 				split_diffs: false,
+				plain_ask: false,
 				tab_width: TAB_WIDTH,
 				fold_work: false,
 				fold_finished: false,
@@ -1970,6 +1972,7 @@ mod tests {
 				dir: "",
 				tags: Tags::default(),
 				chat_width: ChatWidth::default(),
+				times: crate::MessageTimes::default(),
 				intro: Intro::default(),
 				settings_window: false,
 				native_editing: true,
