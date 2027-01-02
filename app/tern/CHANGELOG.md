@@ -17,6 +17,12 @@ versions (`src/changelog.rs`).
 
 - Native prompts and system vitals use less CPU while idle, in hidden panes and while a command runs
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added

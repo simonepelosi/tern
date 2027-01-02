@@ -40,6 +40,7 @@ objc2.workspace = true
 objc2-foundation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+dunce.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 windows-sys = { workspace = true, features = [
