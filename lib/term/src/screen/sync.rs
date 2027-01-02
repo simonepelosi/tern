@@ -812,9 +812,14 @@ mod tests {
 
 	#[test]
 	fn a_quiet_screen_keeps_no_rows_of_past_updates() {
+		// Fed by an embedder, which never polls.
 		let mut s = Screen::new(80, 20);
-		s.feed(b"hello\x1b[?2026h");
-		s.feed(b"\x1b[?2026l");
+		s.feed(b"\x1b[?2026hhello\x1b[?2026l\n");
+		assert_eq!(s.vt.frozen_pool.capacity(), 0);
+
+		// Fed by a pump, which polls once output pauses.
+		s.feed_tee(b"\x1b[?2026hhello\x1b[?2026l\n".as_slice(), None, None);
+		assert_ne!(s.vt.frozen_pool.capacity(), 0, "kept for the next update");
 		s.poll_history(
 			#[cfg(native)]
 			&stencil_thread::Wake::Noop,

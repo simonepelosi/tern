@@ -484,9 +484,7 @@ impl Hardware {
 		if self.msl() != attempted {
 			return true;
 		}
-		if !self.msl_from_cache.load(Ordering::Acquire) {
-			return false;
-		}
+		// Waits out a probe under way: its version is worth a retry.
 		let _guard = self.msl_reprobe.lock();
 		if self.msl() != attempted {
 			return true;
@@ -963,9 +961,10 @@ mod tests {
 	use std::sync::Arc;
 
 	use objc2::rc::autoreleasepool;
-	use objc2_metal::{MTLBuffer, MTLCreateSystemDefaultDevice};
+	use objc2_metal::{MTLBuffer, MTLCreateSystemDefaultDevice, MTLLanguageVersion};
+	use stencil_thread::{Builder, Qos};
 
-	use super::{Device, READBACK_KEEP};
+	use super::{Device, Ordering, READBACK_KEEP};
 	use crate::gpu::{
 		backend::{Commands as _, Device as _},
 		faults::Faults,
@@ -995,6 +994,32 @@ mod tests {
 		let read = device.read_texture(&texture, [0, 0, size, size]).unwrap();
 		assert_eq!(read, texels, "a {size}x{size} readback reads its own texels");
 		read
+	}
+
+	/// Pipelines compile concurrently: every one refused under a stale cached
+	/// MSL version retries, not just the first.
+	#[test]
+	fn every_pipeline_refused_under_a_stale_msl_version_retries() {
+		autoreleasepool(|_| {
+			let raw = MTLCreateSystemDefaultDevice().expect("a Metal device");
+			let device = Device::open(&raw, Arc::new(Faults::default())).unwrap();
+			let hardware = &device.shared.hardware;
+			let accepted = hardware.msl();
+			let stale = MTLLanguageVersion(0);
+			hardware.msl.store(stale.0, Ordering::Release);
+			// The first refused pipeline is probing.
+			hardware.msl_from_cache.store(false, Ordering::Release);
+			let probing = hardware.msl_reprobe.lock();
+			std::thread::scope(|scope| {
+				let second = Builder::new("metal-msl-test", Qos::User)
+					.spawn_scoped(scope, || autoreleasepool(|_| hardware.reprobe_msl(stale)))
+					.unwrap();
+				std::thread::sleep(std::time::Duration::from_millis(50));
+				hardware.msl.store(accepted.0, Ordering::Release);
+				drop(probing);
+				assert!(second.join().unwrap(), "gave up while the version was probed again");
+			});
+		});
 	}
 
 	/// Readback-only targets (`TARGET | COPY_SRC`, as backdrop sense rows

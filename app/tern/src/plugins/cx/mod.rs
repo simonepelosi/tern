@@ -411,7 +411,7 @@ impl UserData for Cx<'_> {
 				))
 			})?;
 			let mut app = borrow(&cx.app)?;
-			command.run(&mut app);
+			crate::view::window::run_command(&mut app, command);
 			Ok(())
 		});
 		methods.add_method(

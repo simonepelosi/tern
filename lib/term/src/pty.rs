@@ -406,6 +406,9 @@ enum Output {
 	Blob(RelayedBlob),
 	Image(RelayedImage),
 	SurfaceFrame(crate::surface::Frame),
+	/// Blobs the screen's own nodes name, to look up in the blob cache
+	/// ([`Screen::take_unread_blobs`]).
+	Unread(Vec<String>),
 }
 
 impl Inbox {
@@ -658,6 +661,8 @@ pub struct ScreenSummary<S> {
 	pub live:            bool,
 	/// That live surface is a chat (not just one kept in history).
 	pub live_chat:       bool,
+	/// That live surface speaks omp's dialect ([`crate::Surface::speaks_omp`]).
+	pub live_omp:        bool,
 	/// The handle of the live surface, if any.
 	pub live_id:         Option<crate::SurfaceId>,
 	/// The title `o` gave the live surface, if any.
@@ -711,6 +716,7 @@ impl<'a> ScreenSummary<&'a str> {
 			at_prompt: listening || screen.cursor_on_content(),
 			live: live.is_some(),
 			live_chat: live.is_some_and(crate::Surface::chat),
+			live_omp: live.is_some_and(crate::Surface::speaks_omp),
 			live_id,
 			live_title: live.and_then(crate::Surface::title),
 			live_flows,
@@ -745,6 +751,7 @@ impl<S> ScreenSummary<S> {
 			at_prompt: self.at_prompt,
 			live: self.live,
 			live_chat: self.live_chat,
+			live_omp: self.live_omp,
 			live_id: self.live_id,
 			live_title,
 			live_flows: self.live_flows,
@@ -1328,7 +1335,13 @@ impl Terminal {
 				}
 				n != 0
 			},
-			Backend::Remote { inbox, .. } => self.state.pump(inbox, tee),
+			Backend::Remote { inbox, .. } => {
+				let unread = self.state.screen_mut().take_unread_blobs();
+				if !unread.is_empty() {
+					inbox.enqueue(Output::Unread(unread));
+				}
+				self.state.pump(inbox, tee)
+			},
 		};
 		let missing = self.state.screen_mut().take_missing_blobs();
 		if !missing.is_empty()
@@ -1343,7 +1356,7 @@ impl Terminal {
 		}
 		self.poll_history();
 		// A lens view the tick held back shows though no more output comes.
-		changed |= self.state.screen_mut().lens_fed();
+		changed |= self.state.lens_fed();
 		self.lens_at = self
 			.screen()
 			.lens_wait()
