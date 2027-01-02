@@ -48,9 +48,16 @@ use super::{
 const WAKE: usize = 0;
 /// The tree's root watch's completion key.
 const ROOT: usize = 1;
-/// What trees listen for: names of files and folders, attributes.
-const TREE_FILTER: u32 =
-	FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_ATTRIBUTES;
+/// What trees listen for: names of files and folders, attributes, and files
+/// written, by their size: a file truncated and written again counts even when
+/// it ends up as long as before, one overwritten in place at the same length
+/// does not. `FILE_NOTIFY_CHANGE_LAST_WRITE` would see that too, but also names
+/// a folder whose entries changed, even as late as when it is next listed: who
+/// lists what an event names would never stop.
+const TREE_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
+	| FILE_NOTIFY_CHANGE_DIR_NAME
+	| FILE_NOTIFY_CHANGE_ATTRIBUTES
+	| FILE_NOTIFY_CHANGE_SIZE;
 /// What file watches' folders listen for: names and content.
 const FILES_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
 	| FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -645,6 +652,22 @@ mod tests {
 		drop(Watch::open(dir.path(), port.0, ROOT, true, TREE_FILTER, TREE_WORDS).unwrap());
 		let completion = next(port.0, 10_000).unwrap().unwrap();
 		assert_eq!((completion.key, completion.error), (ROOT, ERROR_OPERATION_ABORTED));
+	}
+
+	/// The Files pane lists each folder an event names, which must not raise
+	/// the next one.
+	#[test]
+	fn listing_a_folder_that_just_changed_reports_nothing() {
+		let dir = tempfile::tempdir().unwrap();
+		let sub = dir.path().join("sub");
+		fs::create_dir(&sub).unwrap();
+		fs::write(sub.join("new.txt"), "x").unwrap();
+		let port = Port::new().unwrap();
+		let _watch = Watch::open(dir.path(), port.0, ROOT, true, TREE_FILTER, TREE_WORDS).unwrap();
+		// What the setup still raises.
+		while next(port.0, 300).unwrap().is_some() {}
+		assert_eq!(fs::read_dir(&sub).unwrap().count(), 1);
+		assert!(next(port.0, 1000).unwrap().is_none());
 	}
 
 	/// The exit must not wait for a second completion of that read.

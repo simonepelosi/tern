@@ -19,6 +19,12 @@ versions (`src/changelog.rs`).
 
 - Long ACP agent turns stream more smoothly and use less memory
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
