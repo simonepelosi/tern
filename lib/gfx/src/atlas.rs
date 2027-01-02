@@ -41,6 +41,9 @@ const MAX_BACKOFF: u64 = 512;
 const MAX_PATH_MISSES: usize = 4096;
 /// Scratch buffer capacity retained between atlas upload flushes.
 const MAX_SCRATCH_CAP: usize = 512 * 1024;
+/// Gaps between new shelves' bitmaps worth filling to save an upload, when
+/// they outweigh the bitmaps.
+const MAX_GAP_BYTES: usize = 64 * 1024;
 
 /// A newly rasterized glyph or path bitmap waiting to be coalesced and
 /// uploaded into its sheet's texture array.
@@ -151,6 +154,46 @@ fn upload_runs(
 	}
 }
 
+/// Uploads `items` (sorted by `(y, x)`) of brand-new shelves on `page`, as
+/// many whole shelves per bounding box as keep it from being mostly gaps
+/// ([`MAX_GAP_BYTES`]). A shelf is never split: the box of its first part
+/// could overwrite the other.
+fn upload_shelves(
+	gpu: &Gpu,
+	texture: &gpu::Texture,
+	page: u32,
+	bpp: usize,
+	items: &[PendingUpload],
+	scratch: &mut Vec<u8>,
+) {
+	let (mut start, mut end) = (0, 0);
+	let (mut left, mut right, mut used) = (u32::MAX, 0, 0);
+	for shelf in items.chunk_by(|a, b| a.y == b.y) {
+		let (mut shelf_left, mut shelf_right, mut height, mut shelf_used) = (u32::MAX, 0, 0, 0);
+		for u in shelf {
+			shelf_left = shelf_left.min(u.x);
+			shelf_right = shelf_right.max(u.x + u.w);
+			height = height.max(u.h);
+			shelf_used += u.w as usize * u.h as usize * bpp;
+		}
+		if start < end {
+			let width = right.max(shelf_right) - left.min(shelf_left);
+			let rows = shelf[0].y + height - items[start].y;
+			let gaps = width as usize * rows as usize * bpp - (used + shelf_used);
+			if gaps > MAX_GAP_BYTES.max(used + shelf_used) {
+				upload_box(gpu, texture, page, bpp, &items[start..end], scratch);
+				start = end;
+				(left, right, used) = (u32::MAX, 0, 0);
+			}
+		}
+		left = left.min(shelf_left);
+		right = right.max(shelf_right);
+		used += shelf_used;
+		end += shelf.len();
+	}
+	upload_box(gpu, texture, page, bpp, &items[start..], scratch);
+}
+
 /// Page size and independent page limits of the two glyph atlases.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AtlasGeometry {
@@ -216,7 +259,7 @@ struct Page {
 	next_y:       u32,
 	/// First row below every shelf already uploaded in a previous flush:
 	/// shelves at `y >= clean_y` are brand new in the current batch and can
-	/// coalesce into one bounding-box upload without overwriting older glyphs.
+	/// coalesce into bounding-box uploads without overwriting older glyphs.
 	clean_y:      u32,
 	/// Shelves of cached paths, stacked up from the bottom: without them the
 	/// page is as if it had held glyphs alone.
@@ -346,8 +389,8 @@ impl Sheet {
 	}
 
 	/// Flushes buffered uploads into [`Self::texture`], coalescing brand-new
-	/// shelves into one upload per page and contiguous horizontal shelf runs
-	/// into one upload per run.
+	/// shelves into few uploads per page ([`upload_shelves`]) and contiguous
+	/// horizontal shelf runs into one upload per run.
 	fn flush_uploads(&mut self, gpu: &Gpu, scratch: &mut Vec<u8>) {
 		if self.pending.is_empty() {
 			for page in &mut self.pages {
@@ -391,7 +434,7 @@ impl Sheet {
 			let clean_y = self.pages.get(page as usize).map_or(0, |p| p.clean_y);
 			let new_split = glyphs.partition_point(|u| u.y < clean_y);
 			upload_runs(gpu, &self.texture, page, bpp, &glyphs[..new_split], scratch);
-			upload_box(gpu, &self.texture, page, bpp, &glyphs[new_split..], scratch);
+			upload_shelves(gpu, &self.texture, page, bpp, &glyphs[new_split..], scratch);
 			upload_runs(gpu, &self.texture, page, bpp, paths, scratch);
 			i = page_end;
 		}
