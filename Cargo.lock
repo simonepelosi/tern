@@ -8743,6 +8743,7 @@ name = "stencil-os"
 version = "0.1.0"
 dependencies = [
  "dispatch2",
+ "dunce",
  "flume",
  "libc",
  "objc2",
