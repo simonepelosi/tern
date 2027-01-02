@@ -17,6 +17,12 @@ versions (`src/changelog.rs`).
 
 - Off-screen surface blocks and blank layers release their layout and video memory instead of staying allocated in the background
 
+### Fixed
+
+#### Windows
+
+- Files, Git status, themes and plugins did not notice a file edited in place
+
 ## 1.1.0
 
 ### Added
