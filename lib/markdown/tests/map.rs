@@ -687,6 +687,19 @@ fn a_line_leaving_a_list_item_closes_its_fence() {
 }
 
 #[test]
+fn a_fence_indented_less_than_its_list_stays_whole_across_blank_lines() {
+	// Too shallow for any open item, the fence is the document's own.
+	for src in ["- item\n ~~~sh\none\n\ntwo\n", "1. x\n  ~~~sh\none\n\ntwo\n~~~\n"] {
+		assert_eq!(chunks(src).len(), 1, "{src:?}");
+		let blocks = parse(src, &Options::default()).blocks;
+		assert!(matches!(blocks[..], [Block::List { .. }, Block::Code { .. }]), "{blocks:?}");
+	}
+	// Deep enough for the outer item: a line leaving that item ends it.
+	let src = "- a\n  - b\n  ~~~\n  code\nout\n\nafter\n";
+	assert_eq!(chunks(src), [0..src.len() - 6, src.len() - 6..src.len()]);
+}
+
+#[test]
 fn reply_chunks_resume_after_svg_without_retracting_settled_paragraphs() {
 	let svg = "```svg\n<svg>\n<!-- </svg> -->\n<svg/>\n<text><![CDATA[</svg>]]></text>\n</svg>\n\n";
 	let reply = format!("{svg}Between\n\n{svg}After\n\n```\nplain\n```\n");

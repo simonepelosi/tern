@@ -1997,17 +1997,8 @@ impl MarkdownHandle {
 		// all (`2` becoming a list's next item, two backticks a bare fence):
 		// both are drawn anew then.
 		let open = self.open_start;
-		let start = if open == settled
-			|| self
-				.opts
-				.chunk_iter(&self.source[settled..])
-				.eager()
-				.any(|chunk| settled + chunk.start == open)
-		{
-			open
-		} else {
-			settled
-		};
+		let (next_settled, next_open, kept) = self.last_chunks(settled, open);
+		let start = if kept { open } else { settled };
 		let old_blocks = self
 			.open_blocks
 			.filter(|_| start == open)
@@ -2031,7 +2022,7 @@ impl MarkdownHandle {
 			self.render(doc);
 			return 0;
 		};
-		(self.settled, self.open_start) = self.last_chunks(settled);
+		(self.settled, self.open_start) = (next_settled, next_open);
 		self.marked = def_marker && self.source[self.settled..].contains("]:");
 
 		// The details still open here fold the blocks built below, no longer
@@ -2126,23 +2117,24 @@ impl MarkdownHandle {
 	/// Where the source's last chunk starts, scanning from chunk start `from`:
 	/// the streaming-stable one ([`Self::settled`]) and the open one
 	/// ([`Self::open_start`]), the same unless the last line is unfinished and
-	/// starts a block.
-	fn last_chunks(&self, from: usize) -> (usize, usize) {
-		let (mut settled, mut open) = (from, from);
+	/// starts a block. Also whether a chunk starts at `mark`.
+	fn last_chunks(&self, from: usize, mark: usize) -> (usize, usize, bool) {
+		let (mut settled, mut open, mut marked) = (from, from, from == mark);
 		for chunk in self.opts.chunk_iter(&self.source[from..]).eager() {
 			settled = open;
 			open = from + chunk.start;
+			marked |= open == mark;
 		}
 		if self.source[open..].contains('\n') {
 			settled = open;
 		}
-		(settled, open)
+		(settled, open, marked)
 	}
 
 	/// Builds the document's DOM anew.
 	fn render(&mut self, doc: &mut Document) {
 		self.dirty = false;
-		(self.settled, self.open_start) = self.last_chunks(0);
+		(self.settled, self.open_start, _) = self.last_chunks(0, 0);
 		self.marked = self.source[self.settled..].contains("]:");
 		self.source_defs = self.opts.definitions(&self.source);
 		self.block_keys.clear();
@@ -4922,6 +4914,12 @@ mod tests {
 		let doc = assert_streamed_matches_full("1. first\n\n2", &[". second\n"]);
 		assert_eq!(doc.query_all("ol").unwrap().len(), 1);
 		assert_eq!(doc.query_all("li").unwrap().len(), 2);
+	}
+
+	#[test]
+	fn append_keeps_a_fence_indented_less_than_the_list_before_it() {
+		let doc = assert_streamed_matches_full("- item\n ~~~sh\none\n\ntw", &["o"]);
+		assert!(has_tag(&doc, doc.body(), "pre"));
 	}
 
 	#[test]

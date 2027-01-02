@@ -29,7 +29,7 @@ impl Stream {
 	/// Parses `bytes` into the screen, then takes the replies, surface input
 	/// and events a pane would send to the program or hand to the window.
 	pub fn feed(&mut self, bytes: &[u8]) {
-		self.screen.feed(bytes);
+		self.screen.feed_tee(bytes, None, None);
 		black_box(self.screen.take_replies());
 		black_box(self.screen.take_surface_input());
 		black_box(self.screen.take_events());

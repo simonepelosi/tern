@@ -1024,9 +1024,10 @@ fn draw_near(cx: &mut Cx<'_>, node: &Node, s: &mut Shell, split: bool) {
 	if near.is_empty() {
 		return;
 	}
-	// What ran before they were drawn is over: no trail plays for it now.
+	// What ran before they were drawn is over: no trail plays for it now,
+	// unless the rows came with this frame's snapshot.
+	s.trails.allow_new &= s.trails.now == cx.env.now;
 	s.trails.now = cx.env.now;
-	s.trails.allow_new = false;
 	let props = Props(node.props());
 	let presented = props
 		.obj("presentation")
@@ -1679,7 +1680,12 @@ fn fill_row(
 	light: Option<Light>,
 ) {
 	if let Some(Light { cols, code }) = light {
-		if code && let Some(line) = code_line(value) {
+		// Its parts hold the text selection's ends: they stay until it moves on.
+		let selected = matches!(drawn.body, Body::Parts(_)) && holds_selection(cx.ui, drawn.el);
+		if code
+			&& !selected
+			&& let Some(line) = code_line(value)
+		{
 			draw_code(cx, drawn, value, line, cols, local, trails);
 			return;
 		}
@@ -1689,6 +1695,15 @@ fn fill_row(
 		}
 	}
 	patch_row(cx, drawn, value, local, trails, original);
+}
+
+/// Whether the text selection starts or ends in `row`.
+fn holds_selection(ui: &Document, row: NodeId) -> bool {
+	ui.input().selection().is_some_and(|selection| {
+		[selection.anchor, selection.focus]
+			.iter()
+			.any(|end| ui.contains(end.node) && ui.inclusive_ancestors(end.node).any(|el| el == row))
+	})
 }
 
 /// The line row `value` is when nothing in it needs an element of its own (a
@@ -1813,7 +1828,8 @@ fn draw_code(
 	mark_row(cx.ui, row, value, |_| true);
 	cx.ui.set_text(row, "");
 	cx.ui.add_class(row, "sv-code");
-	if drawn.depth != line.depth {
+	// A row in parts has its depth on their line.
+	if drawn.depth != line.depth || !matches!(drawn.body, Body::Code(_)) {
 		cx.ui.style(row).var("--sf-shell-d", line.depth);
 	}
 	let segments = row_values(value, "segments");

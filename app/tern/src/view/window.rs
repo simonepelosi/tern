@@ -99,6 +99,10 @@ pub struct Launch {
 	/// ([`start_services`]).
 	#[cfg(desktop)]
 	pub(super) services_due: bool,
+	/// Commands that need those services, asked for before they started
+	/// ([`run_command`]).
+	#[cfg(desktop)]
+	commands:                Vec<Command>,
 	/// The UI clock's 30-second health timer has been armed in this window.
 	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 	health_timer:            bool,
@@ -114,6 +118,8 @@ impl Default for Launch {
 			frames: 2,
 			#[cfg(desktop)]
 			services_due: false,
+			#[cfg(desktop)]
+			commands: Vec::new(),
 			#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 			health_timer: false,
 			#[cfg(windows)]
@@ -151,7 +157,42 @@ fn start_services(app: &mut Tern) -> bool {
 	}
 	// The other windows of the launch open now (`windows::open_windows`).
 	app.wakes.bus.wake_window();
+	app.stage.reclaim_terms(&mut app.session);
+	for command in std::mem::take(&mut app.launch.commands) {
+		crate::plugins::run_builtin(app, command);
+	}
 	false
+}
+
+/// Runs `command` for a plugin or Carly, who may ask before the first frame:
+/// one that needs the launch's services then runs once they start
+/// ([`start_services`]).
+pub fn run_command(app: &mut Tern, command: Command) {
+	#[cfg(desktop)]
+	if app.launch.services_due
+		&& matches!(
+			command,
+			Command::SignIn
+				| Command::SignOut
+				| Command::CheckForUpdates
+				| Command::RestartToUpdate
+				| Command::GoBackToPreviousVersion
+				| Command::InstallOmp
+				| Command::CheckOmpUpdates
+				| Command::StopManagingOmp
+				| Command::InstallOvnfs
+				| Command::CheckOvnfsUpdates
+				| Command::StopManagingOvnfs
+				| Command::InstallAbkit
+				| Command::CheckAbkitUpdates
+				| Command::StopManagingAbkit
+		) {
+		if !crate::plugins::override_command(app, command.id()) {
+			app.launch.commands.push(command);
+		}
+		return;
+	}
+	command.run(app);
 }
 
 /// The window: a tab bar holding the traffic lights, over HUD
@@ -1850,6 +1891,8 @@ impl Doc for Tern {
 	}
 
 	fn menu_action(&mut self, id: &str) {
+		#[cfg(desktop)]
+		start_services(self);
 		self.stage.reclaim_terms(&mut self.session);
 		// The sign-in card keeps the window's commands out of reach.
 		if super::account::is_shown(self) {
@@ -2000,9 +2043,10 @@ impl Doc for Tern {
 
 	/// Apply receiver effects even while occluded. Screens draw once at tick.
 	fn refresh(&mut self) {
-		self.deliver_services();
+		// Before what the deliveries run, which may need them.
 		#[cfg(desktop)]
 		start_services(self);
+		self.deliver_services();
 	}
 
 	fn host_event(&mut self, host: &mut Host, event: &Event) -> bool {
@@ -2010,6 +2054,9 @@ impl Doc for Tern {
 			super::csd::set_tablet_posture(self, on);
 			return true;
 		}
+		// Ahead of the event, which may be a shortcut that needs them.
+		#[cfg(desktop)]
+		start_services(self);
 		self.stage.reclaim_terms(&mut self.session);
 		self.drain_deferred();
 		// The window the user works in sizes the programs it shows, though
@@ -3530,5 +3577,76 @@ mod tests {
 		app.ui.now = SERVICES_WAIT.as_secs_f64() * 1000.0;
 		Doc::refresh(&mut app);
 		assert!(!app.launch.services_due, "no frame came");
+	}
+
+	/// The window of a launch whose services wait for its first frame, with
+	/// its files in `dir` and no server to reach.
+	#[cfg(desktop)]
+	fn launching(dir: &std::path::Path) -> Tern {
+		// SAFETY: nextest runs each test in a process of its own; nothing
+		// else reads the environment here.
+		unsafe {
+			std::env::set_var(settings::CONFIG_DIR_ENV, dir);
+			std::env::set_var(crate::service::BUILD_URL_ENV, "http://127.0.0.1:1");
+		}
+		stencil_secrets::boot(stencil_window::Mode::Headless);
+		let settings =
+			Settings { desktop_integration: false, auto_update: false, ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, dir.to_path_buf(), true));
+		super::super::account::launch(&mut app);
+		app.launch.services_due = true;
+		app
+	}
+
+	#[cfg(desktop)]
+	fn sign_in_phase(app: &Tern) -> String {
+		super::super::account::state(app)["phase"]
+			.as_str()
+			.expect("a phase")
+			.to_owned()
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_plugins_command_waits_for_the_services_of_the_launch() {
+		const ENTRY: &str = r#"
+			local tern = require("tern")
+			ran = {}
+			tern.override("sign_in", function() table.insert(ran, "override") end)
+			tern.timer(0, function(cx)
+				cx:command("sign_in")
+				table.insert(ran, "timer")
+			end)
+		"#;
+		for shown in [true, false] {
+			let dir = tempfile::tempdir().expect("tmp");
+			let mut app = launching(dir.path());
+			crate::plugins::load_entry(&mut app, dir.path(), "probe", ENTRY);
+			if shown {
+				app.ui.now = SERVICES_WAIT.as_secs_f64() * 1000.0;
+			}
+			app.service_wake(Capability::Plugins).wake();
+			Doc::refresh(&mut app);
+			assert_eq!(crate::plugins::plugin_strings(&app, "ran"), ["timer"]);
+			assert_eq!(app.launch.services_due, !shown, "the first frame comes before them");
+			app.ui.now = SERVICES_WAIT.as_secs_f64() * 1000.0;
+			Doc::refresh(&mut app);
+			assert_eq!(sign_in_phase(&app), "waiting", "shown: {shown}");
+			assert_eq!(
+				crate::plugins::plugin_strings(&app, "ran"),
+				["timer"],
+				"a plugin's own command is the built-in"
+			);
+		}
+	}
+
+	#[cfg(desktop)]
+	#[test]
+	fn a_menu_item_chosen_first_after_the_first_frame_finds_the_services() {
+		let dir = tempfile::tempdir().expect("tmp");
+		let mut app = launching(dir.path());
+		app.ui.now = SERVICES_WAIT.as_secs_f64() * 1000.0;
+		Doc::menu_action(&mut app, Command::SignIn.id());
+		assert_eq!(sign_in_phase(&app), "waiting");
 	}
 }

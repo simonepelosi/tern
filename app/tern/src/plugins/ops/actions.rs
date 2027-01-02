@@ -155,7 +155,7 @@ pub fn run_command(app: &mut Tern, id: &str, args: Option<&Value>) -> Result<Str
 				}
 			},
 			Command::CloseSession => app.session.close_space(app.session.space),
-			_ => command.run(app),
+			_ => crate::view::window::run_command(app, command),
 		}
 		return Ok(stencil_i18n::tr!(
 			"cli.plugins_ops_actions.ran_2",

@@ -13,7 +13,7 @@ use stencil_hash::{FixedState, HashMap};
 
 use super::{MatchSig, value_hash};
 use crate::{
-	Atom, NodeId, Nodes,
+	Atom, Dirty, NodeId, Nodes,
 	css::{AttrOp, AttrSelector},
 };
 
@@ -186,20 +186,30 @@ impl ElementIndex {
 		{
 			return;
 		}
-		*self = Self {
+		let old = std::mem::replace(self, Self {
 			classes: HashMap::default(),
 			attrs:   tested.map(|&name| (name, Values::default())).collect(),
 			peak:    nodes.len(),
-		};
+		});
 		// The text of a value replaced since the last match is gone: with it
 		// out of the signature, the match its mark leads to files the element
-		// even when the value is back by then.
+		// even when the value is back by then. That match no longer sees that
+		// a removed attribute was there, so everything below re-matches.
 		for (_, n) in nodes.iter_mut() {
+			let marked = n.dirty.contains(Dirty::STYLE);
 			if let Some(cache) = n.style.cache.held_mut()
 				&& !cache.sig.attrs.is_empty()
 			{
 				let now = MatchSig::attributes(&n.attrs);
-				cache.sig.attrs.retain(|entry| now.contains(entry));
+				let below = &mut cache.rematch_below;
+				cache.sig.attrs.retain(|entry| {
+					let kept = now.contains(entry);
+					*below |= !kept
+						&& marked
+						&& old.attrs.contains_key(&entry.0)
+						&& now.iter().all(|(name, _)| *name != entry.0);
+					kept
+				});
 			}
 		}
 		let nothing = MatchSig::default();
@@ -251,6 +261,22 @@ impl ElementIndex {
 	pub fn value(&self, name: Atom, value: &str) -> Option<&Carriers> {
 		let values = self.attrs.get(&name)?;
 		Some(values.by_value.get(value).unwrap_or(Carriers::EMPTY))
+	}
+
+	/// The live elements whose attribute `name` was `value` at their last
+	/// match.
+	pub fn matched<'a>(
+		&'a self,
+		nodes: &'a Nodes,
+		name: Atom,
+		value: &str,
+	) -> impl Iterator<Item = NodeId> + 'a {
+		let entry = (name, value_hash(value));
+		self
+			.value(name, value)
+			.into_iter()
+			.flat_map(Carriers::iter)
+			.filter(move |&node| signed(nodes, node, |sig| sig.attrs.contains(&entry)))
 	}
 
 	/// Adds to `out` the lists of the elements whose attribute `name` may
