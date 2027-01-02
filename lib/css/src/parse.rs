@@ -1651,6 +1651,11 @@ pub fn pick_light_dark(text: &str, scheme: Scheme) -> Cow<'_, str> {
 				i = skip_comment(bytes, i);
 				continue;
 			},
+			// An escaped delimiter is part of an identifier.
+			(b'\\', _) => {
+				i += 2;
+				continue;
+			},
 			(b'u' | b'U', _) if function_at(bytes, i, b"url(") => {
 				// Brackets and escaped parentheses are data in an unquoted URL.
 				let mut input = Parser::new(&text[i..]);

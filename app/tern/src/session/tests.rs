@@ -124,6 +124,26 @@ fn a_plugin_block_is_an_agent_only_as_a_chat_and_guards_closing_only_mid_work() 
 }
 
 #[test]
+fn an_omp_chat_is_known_by_its_surfaces_role() {
+	let shown = |app: &str, surface: &str| {
+		let config = stencil_term::Config { surfaces: true, ..stencil_term::Config::default() };
+		let mut screen = stencil_term::Screen::with_config(80, 24, config);
+		let hello = format!(r#"{{"q":"hello","v":[1],"app":"{app}"}}"#);
+		screen.feed(format!("\x1b_tsp;q;{hello}\x1b\\").as_bytes());
+		let open = format!(r#"{{"id":"s1","mode":"screen",{surface}}}"#);
+		screen.feed(format!("\x1b_tsp;o;{open}\x1b\\").as_bytes());
+		let mut pane = Pane::new(1, PathBuf::from("/tmp"), None);
+		pane.term = Some(Terminal::remote(screen, Played, &stencil_term::Inbox::new()));
+		assert!(pane.shows_chat() || surface.contains("rewind"), "{app} {surface}");
+		pane.shows_omp()
+	};
+	assert!(!shown("omp", r#""chat":true"#), "a chat without omp's role");
+	assert!(shown("omp", r#""role":"omp.session""#));
+	assert!(shown("fork", r#""role":"omp.session""#), "whatever its program's name");
+	assert!(shown("omp", r#""role":"omp.rewind""#), "no chat, but omp's");
+}
+
+#[test]
 fn a_closable_surface_lets_its_pane_close_without_asking() {
 	let opened = |body: &str| {
 		let config = stencil_term::Config { surfaces: true, ..stencil_term::Config::default() };

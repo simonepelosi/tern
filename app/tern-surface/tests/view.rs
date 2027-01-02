@@ -13,7 +13,7 @@ use stencil_markdown_view::{Answer, OnImage, Picture};
 use stencil_math::{Size, Vec2};
 use stencil_ui::{
 	Document, EditCommand, HostText, InputEvent, Modifiers, NodeId, Pointer, PointerButton,
-	ScrollBehavior, ScrollPhase, SvgElement, Tag, TextPos,
+	PointerType, ScrollBehavior, ScrollPhase, SvgElement, Tag, TextPos,
 	a11y::{
 		self,
 		accesskit::{Action, Role},
@@ -23,7 +23,7 @@ use stencil_ui::{
 };
 use tern_surface::{
 	Attachment, AttachmentKind, Chat, ChatWidth, Checkout, CommitCard, EditOp, EditSent, Edited,
-	Env, Intro, OMP_RICHTEXT_FLAVOR, Output, Place, Ran, RunId, Shell, Tags,
+	Env, Intro, MessageTimes, OMP_RICHTEXT_FLAVOR, Output, Place, Ran, RunId, Shell, Tags,
 	kinds::editing::{EXPECT_MS, HOLD_MS},
 	view::{DESIGN_FONT, TAB_WIDTH, View},
 };
@@ -3119,6 +3119,73 @@ fn a_long_shell_command_copies_and_presses_lines_never_seen() {
 			.any(|e| e["act"] == "shell-viz" && e["value"] == "select:n599"),
 		"{events:?}"
 	);
+}
+
+#[test]
+fn a_shell_selection_outlives_the_command_growing_long() {
+	let mut pane = long_shell_pane(&long_shell(32).0);
+	let segment = all(&pane, "[data-row='visual/r3'] .sf-shell-segment")[0];
+	let rect = pane.app.ui.rect(segment).raw();
+	drag_select(
+		&mut pane,
+		Vec2::new(rect.x + 0.5, rect.center().y),
+		Vec2::new(rect.max().x - 0.5, rect.center().y),
+	);
+	assert_eq!(stencil_ui::input::selection_text(&pane.app.ui), "echo line 3");
+	pane.frame(json!([["set", "cmd", {"presentation": long_shell(33).0}]]));
+	pane.sync();
+	assert_eq!(with_class(&pane, "sf-shell-row").len(), 33);
+	assert_eq!(stencil_ui::input::selection_text(&pane.app.ui), "echo line 3");
+}
+
+#[test]
+fn a_shell_line_keeps_its_indentation_as_the_command_grows_long() {
+	let indented = |lines: usize| {
+		let mut presentation = long_shell(lines).0;
+		presentation["rows"][3]["depth"] = json!(2);
+		presentation
+	};
+	let mut pane = long_shell_pane(&indented(32));
+	let left = |pane: &mut Pane| {
+		let segment = all(pane, "[data-row='visual/r3'] .sf-shell-segment")[0];
+		pane.app.ui.rect(segment).raw().x
+	};
+	let short = left(&mut pane);
+	pane.frame(json!([["set", "cmd", {"presentation": indented(33)}]]));
+	pane.sync();
+	assert_eq!(left(&mut pane), short);
+}
+
+#[test]
+fn a_live_long_shell_command_trails_what_just_completed_in_view_alone() {
+	let mut presentation = long_shell(600).0;
+	presentation["timeline"]["elapsedNs"] = json!(1e9);
+	for i in [1, 500] {
+		let row = &mut presentation["rows"][i];
+		row["segments"][0]["tip"] = json!("a command");
+		row["executionSeq"] = json!(i);
+		row["executedAtNs"] = json!(1e9);
+	}
+	let mut pane = Pane::new();
+	pane.clip(600.0);
+	pane.main(&[json!({"id": "cmd", "k": "shell", "p": {
+		"presentation": presentation, "steps": true, "liveOrigin": true,
+	}})]);
+	pane.sync();
+	assert_eq!(all(&pane, "[data-row='visual/r1'] .sf-shell-trail").len(), 1);
+
+	// Drawn as it scrolls near, a line that completed before is no news.
+	elapse(&mut pane, 100.0);
+	let line = pane
+		.app
+		.ui
+		.rect(all(&pane, "[data-row='visual/r1']")[0])
+		.raw()
+		.h;
+	scroll_host(&mut pane, 500.0 * line - 200.0);
+	let far = "[data-row='visual/r500'] .sf-shell-segment";
+	assert_eq!(all(&pane, far).len(), 1, "drawn");
+	assert!(all(&pane, "[data-row='visual/r500'] .sf-shell-trail").is_empty());
 }
 
 /// What `el` looks like.
@@ -9860,6 +9927,7 @@ fn sync_data_cold(pane: &mut Pane) {
 		sized_headings:    false,
 		theme_markdown:    false,
 		split_diffs:       false,
+		plain_ask:         false,
 		tab_width:         TAB_WIDTH,
 		fold_work:         false,
 		fold_finished:     false,
@@ -9877,6 +9945,7 @@ fn sync_data_cold(pane: &mut Pane) {
 		dir:               "",
 		tags:              Tags::default(),
 		chat_width:        ChatWidth::Standard,
+		times:             pane.times,
 		intro:             Intro::default(),
 		settings_window:   false,
 		native_editing:    true,
@@ -17188,6 +17257,40 @@ fn a_partial_path_leads_to_the_file_an_edited_node_names() {
 }
 
 #[test]
+fn a_partial_path_in_a_paragraph_already_written_follows_the_history() {
+	let old = "file:///work/a/src/view/peek.rs";
+	let new = "file:///work/b/src/view/peek.rs";
+	let read = |href: &str| json!([{"t": "Read "}, {"t": "peek", "s": "path", "href": href}]);
+	let mut pane = Pane::new();
+	pane.main(&[
+		json!({"id": "t", "k": "text", "p": {"spans": read(old)}}),
+		json!({"id": "a", "k": "md", "p": {"text": "In `view/peek.rs:5`.\n\nNext"}}),
+	]);
+	let answer = |pane: &mut Pane| {
+		for (id, path) in stats(pane) {
+			let kind = if path.starts_with("file:") {
+				tern_surface::FileKind::File
+			} else {
+				tern_surface::FileKind::Missing
+			};
+			pane.view.file_stat(id, kind);
+		}
+		pane.sync();
+	};
+	answer(&mut pane);
+	let link = link_text(&pane, "view/peek.rs:5");
+	assert_eq!(attr(&pane, link, "data-href"), Some(format!("{old}#L5")));
+	pane.frame(json!([
+		["set", "t", {"spans": read(new)}],
+		["set", "a", {"text": "In `view/peek.rs:5`.\n\nNext word"}],
+	]));
+	pane.sync();
+	answer(&mut pane);
+	let link = link_text(&pane, "view/peek.rs:5");
+	assert_eq!(attr(&pane, link, "data-href"), Some(format!("{new}#L5")));
+}
+
+#[test]
 fn a_link_to_a_file_previews_its_lines_around_the_linked_one() {
 	let mut pane = Pane::new();
 	pane.main(&[
@@ -18112,6 +18215,193 @@ fn a_prompts_hover_buttons_never_take_clicks_on_the_work_head_below() {
 			Some(head),
 			"{chat:?}: the head takes clicks from its top edge"
 		);
+	}
+}
+
+/// Two turns as an agent draws them, each message with the footer its time is
+/// in: prompts `p1` and `p2`, replies `a1` and `a2`.
+fn timed_turns() -> Vec<Value> {
+	let prompt = |id: &str| {
+		json!({"id": id, "k": "card", "p": {"role": "omp.user"}, "c": [
+			{"id": format!("{id}.foot"), "k": "row", "p": {"role": "omp.user.tools"}, "c": [
+				{"id": format!("{id}.time"), "k": "text", "p": {"role": "omp.user.time", "text": "09:45 PM"}},
+			]},
+			{"id": format!("{id}.md"), "k": "md", "p": {"text": "Build it"}},
+		]})
+	};
+	let reply = |id: &str| {
+		json!({"id": id, "k": "col", "p": {"role": "omp.assistant"}, "c": [
+			{"id": format!("{id}.md"), "k": "md", "p": {"text": "Done."}},
+			{"id": format!("{id}.foot"), "k": "row", "p": {"role": "omp.turn.usage"}, "c": [
+				{"id": format!("{id}.text"), "k": "text", "p": {"text": "12.4s · 09:46 PM"}},
+			]},
+		]})
+	};
+	vec![prompt("p1"), reply("a1"), prompt("p2"), reply("a2")]
+}
+
+/// The messages of [`timed_turns`] whose footer shows once it faded in.
+fn timed(pane: &mut Pane) -> Vec<&'static str> {
+	pane.sync();
+	pane.pass(1000.0);
+	["p1", "a1", "p2", "a2", "p3"]
+		.into_iter()
+		.filter(|id| {
+			pane.el(&format!("{id}.foot")).is_some_and(|foot| {
+				let style = pane.app.ui.node(foot).style();
+				style.computed.number(Property::Opacity) == Some(1.0)
+			})
+		})
+		.collect()
+}
+
+#[test]
+fn a_fingers_tap_shows_one_messages_footer_until_the_next() {
+	for phone in [false, true] {
+		for chat in Chat::ALL {
+			let mut pane = Pane::new();
+			pane.chat = chat;
+			pane.phone = phone;
+			pane.main(&timed_turns());
+			assert!(timed(&mut pane).is_empty(), "{chat:?}: none at rest");
+			let tap = |pane: &mut Pane, id: &str| {
+				let el = pane.el(id).expect("drawn");
+				let at = pane.app.ui.rect(el).raw();
+				pane.tap_at(Vec2::new(at.x + 8.0, at.center().y));
+				timed(pane)
+			};
+			assert_eq!(tap(&mut pane, "a1.md"), ["a1"], "{chat:?}: a reply");
+			assert_eq!(tap(&mut pane, "p2.md"), ["p2"], "{chat:?}: a prompt instead");
+			assert_eq!(tap(&mut pane, "p2.md"), [""; 0], "{chat:?}: the same one again");
+		}
+	}
+}
+
+#[test]
+fn a_short_prompts_footer_stays_in_the_column() {
+	for chat in Chat::ALL {
+		let mut pane = Pane::new();
+		pane.chat = chat;
+		pane.times = MessageTimes::Always;
+		let mut main = timed_turns();
+		main[0]["c"][1]["p"]["text"] = json!("y");
+		pane.main(&main);
+		let [card, foot] = ["p1", "p1.foot"].map(|id| {
+			let el = pane.el(id).expect("drawn");
+			pane.app.ui.rect(el).raw()
+		});
+		assert!(foot.x >= card.x - 0.5, "{chat:?}: {foot:?} starts before {card:?}");
+		assert!(foot.right() <= card.right() + 0.5, "{chat:?}: {foot:?} runs off {card:?}");
+	}
+}
+
+#[test]
+fn a_mouse_click_keeps_no_footer_on_screen() {
+	let mut pane = Pane::new();
+	pane.main(&timed_turns());
+	let reply = pane.el("a1.md").expect("drawn");
+	pane.click(reply);
+	pane.move_to(Vec2::new(799.0, 599.0));
+	assert!(timed(&mut pane).is_empty());
+}
+
+#[test]
+fn message_times_keep_the_last_turns_or_every_footer_on_screen() {
+	let mut pane = Pane::new();
+	pane.main(&timed_turns());
+	pane.times = MessageTimes::Latest;
+	assert_eq!(timed(&mut pane), ["p2", "a2"]);
+	// A prompt not answered yet is the latest turn alone.
+	let mut next = timed_turns().swap_remove(0);
+	next["id"] = json!("p3");
+	next["c"][0]["id"] = json!("p3.foot");
+	next["c"][0]["c"][0]["id"] = json!("p3.time");
+	next["c"][1]["id"] = json!("p3.md");
+	pane.frame(json!([["add", "p3", "main", null, next]]));
+	assert_eq!(timed(&mut pane), ["p3"]);
+	pane.times = MessageTimes::Always;
+	assert_eq!(timed(&mut pane), ["p1", "a1", "p2", "a2", "p3"]);
+	pane.times = MessageTimes::OnDemand;
+	assert!(timed(&mut pane).is_empty());
+}
+
+#[test]
+fn a_long_press_tells_a_prompts_and_a_replys_time_in_the_same_place() {
+	for (message, foot) in [("p1.md", "09:45 PM"), ("a1.md", "12.4s · 09:46 PM")] {
+		let mut pane = Pane::new();
+		pane.phone = true;
+		let root = pane.app.ui.root();
+		pane.app.ui.add_class(root, "tn-phone");
+		pane.main(&timed_turns());
+		let el = pane.el(message).expect("drawn");
+		let at = pane.middle(el);
+		pane.hold_at(at);
+		pane.lift(at);
+		pane.sync();
+		assert_eq!(only_text(&pane, ".sf-hold-foot"), foot);
+		assert_eq!(only_text(&pane, ".sf-hold-head"), "Turn 1 of 2");
+	}
+}
+
+/// A pen's taps on a screen it touches show a reply's footer and hide it
+/// again; the finger scrolling next finds no pen resting on the rows it moves.
+#[test]
+fn a_pen_tap_leaves_no_reply_footer_to_scrolling() {
+	let mut pane = Pane::new();
+	let mut config = *pane.app.ui.host_config();
+	config.caps.direct_pens = true;
+	pane.app.ui.set_host_config(config);
+	let replies: Vec<Value> = (0..12)
+		.map(|i| {
+			json!({"id": format!("a{i}"), "k": "col", "p": {"role": "omp.assistant"}, "c": [
+				{"id": format!("a{i}.md"), "k": "md", "p": {"text": "Because.\n\n".repeat(4)}},
+				{"id": format!("a{i}.tu"), "k": "row", "p": {"role": "omp.turn.usage"}, "c": [
+					{"id": format!("a{i}.tu.t"), "k": "text", "p": {"text": "6.2s this turn"}},
+				]},
+			]})
+		})
+		.collect();
+	pane.main(&replies);
+	pane.sync_range(0.0, 400.0);
+	let revealed = |pane: &mut Pane| -> Vec<String> {
+		pane.app.ui.update_hover();
+		// Past the footer's rest delay and fade.
+		for _ in 0..10 {
+			pane.pass(100.0);
+		}
+		(0..12)
+			.map(|i| format!("a{i}.tu"))
+			.filter(|id| {
+				pane.el(id).is_some_and(|el| {
+					let style = &pane.app.ui.node(el).style().computed;
+					style.number(Property::Opacity).unwrap_or(1.0) > 0.0
+				})
+			})
+			.collect()
+	};
+	let reply = pane.el("a1").expect("drawn");
+	let at = pane.middle(reply);
+	let pen = Pointer { kind: PointerType::Pen, id: 7, pressure: 0.4, ..Pointer::MOUSE };
+	let (button, mods) = (PointerButton::Primary, Modifiers::default());
+	for shown in [&["a1.tu"][..], &[]] {
+		let ui = &mut pane.app.ui;
+		ui.handle_input(InputEvent::PointerDown {
+			x: at.x,
+			y: at.y,
+			button,
+			clicks: 1,
+			pointer: pen,
+			mods,
+		});
+		ui.handle_input(InputEvent::PointerUp { x: at.x, y: at.y, button, pointer: pen, mods });
+		assert_eq!(revealed(&mut pane), shown);
+	}
+	for _ in 0..6 {
+		pane.touch_down(Vec2::new(200.0, 350.0));
+		pane.drag_to(Vec2::new(200.0, 150.0));
+		pane.lift(Vec2::new(200.0, 150.0));
+		let shown = revealed(&mut pane);
+		assert!(shown.is_empty(), "scrolled to {}: {shown:?}", pane.scroll_top());
 	}
 }
 
