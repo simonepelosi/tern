@@ -4745,6 +4745,25 @@ mod tests {
 	}
 
 	#[test]
+	fn aligned_lines_break_before_a_box_with_a_negative_margin() {
+		// 40, 40 and -20px wide: 60px together, but the second box ends at 80px.
+		let mut d = doc(concat!(
+			".r { width: 65px; font: 14px/20px sans-serif; text-align: right }",
+			".b { display: inline-block; width: 40px; height: 10px }",
+			".n { width: 20px; margin-right: -40px }",
+		));
+		let body = d.body();
+		let block = el(&mut d, body, Tag::Div, "r");
+		let first = el(&mut d, block, Tag::Span, "b");
+		let second = el(&mut d, block, Tag::Span, "b");
+		let last = el(&mut d, block, Tag::Span, "b");
+		d.add_class(last, "n");
+		d.flush();
+		let y = |n: NodeId| d.node(n).layout.y;
+		assert!(y(second) > y(first), "the second box overflows the first line");
+	}
+
+	#[test]
 	fn right_and_center_aligned_single_line_labels_reuse_paragraph_across_width_changes() {
 		let mut d = doc(concat!(
 			".box { width: 120px; font: 14px/20px sans-serif }",

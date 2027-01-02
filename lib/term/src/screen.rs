@@ -791,6 +791,9 @@ struct SurfaceState {
 	/// Blob ids nodes named that neither the store nor the blob
 	/// cache holds, until [`Screen::take_missing_blobs`].
 	missing_blobs:      Vec<String>,
+	/// Blob ids nodes named that were looked for nowhere yet
+	/// ([`Config::defer_blobs`]), until [`Screen::take_unread_blobs`].
+	unread_blobs:       Vec<String>,
 	/// The host routes live audio ([`Screen::set_live_audio`]).
 	live_audio:         bool,
 	/// The program's live audio queries, for the host to route, until
@@ -960,6 +963,7 @@ impl Screen {
 				blind: crate::surface::SurfaceBlind::default(),
 				relayed_blobs: Vec::new(),
 				missing_blobs: Vec::new(),
+				unread_blobs: Vec::new(),
 				live_audio: false,
 				live: Vec::new(),
 				#[cfg(native)]
@@ -1083,9 +1087,11 @@ impl Screen {
 		&self.palette
 	}
 
-	/// Parses program output into the screen.
+	/// Parses program output into the screen. Keeps no rows for another
+	/// synchronized update: only a pump polls the screen to free them.
 	pub fn feed(&mut self, bytes: &[u8]) {
 		self.feed_tee(bytes, None, None);
+		self.vt.frozen_pool = Vec::new();
 	}
 
 	/// Parses program output without a mirror tee, yielding at a message
@@ -1100,7 +1106,7 @@ impl Screen {
 		let consumed = self.defer_surface_work(|screen| parser.advance_yielding(screen, bytes));
 		self.parser = parser;
 		self.end_batch();
-		self.lens_fed();
+		self.defer_surface_work(Self::lens_fed);
 		self.sweep_surface_anchors();
 		consumed
 	}

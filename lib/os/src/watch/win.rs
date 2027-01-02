@@ -35,7 +35,7 @@ use windows_sys::Win32::{
 			CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
 			OVERLAPPED, PostQueuedCompletionStatus,
 		},
-		Threading::INFINITE,
+		Threading::{CreateEventW, INFINITE},
 	},
 };
 
@@ -143,6 +143,9 @@ fn next(port: HANDLE, millis: u32) -> Result<Option<Completion>, ()> {
 struct Watch {
 	/// The directory.
 	handle:     HANDLE,
+	/// Signaled when the read ends. Windows need not signal a handle bound to
+	/// a completion port, so waiting on `handle` instead can last forever.
+	event:      HANDLE,
 	/// The read's overlapped structure (stable address).
 	overlapped: Box<OVERLAPPED>,
 	/// The read's buffer (`DWORD`-aligned, stable address).
@@ -189,6 +192,8 @@ impl Watch {
 		}
 		let mut watch = Self {
 			handle,
+			// SAFETY: a new unnamed manual-reset event; starting a read resets it.
+			event: unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) },
 			// SAFETY: plain data.
 			overlapped: Box::new(unsafe { mem::zeroed() }),
 			buffer: vec![0u32; words].into_boxed_slice(),
@@ -196,6 +201,9 @@ impl Watch {
 			subtree,
 			filter,
 		};
+		if watch.event.is_null() {
+			return Err(io::Error::last_os_error());
+		}
 		// SAFETY: binds our handle to a live port.
 		if unsafe { CreateIoCompletionPort(handle, port, key, 0) }.is_null() {
 			return Err(io::Error::last_os_error());
@@ -207,7 +215,7 @@ impl Watch {
 	/// Starts the next read.
 	fn arm(&mut self) -> io::Result<()> {
 		// SAFETY: plain data.
-		*self.overlapped = unsafe { mem::zeroed() };
+		*self.overlapped = OVERLAPPED { hEvent: self.event, ..unsafe { mem::zeroed() } };
 		let bytes = u32::try_from(mem::size_of_val(&*self.buffer)).unwrap_or(u32::MAX);
 		// SAFETY: the buffer and overlapped structure live until the read
 		// completes (dropping the watch waits for a `pending` one).
@@ -272,8 +280,8 @@ impl Drop for Watch {
 		if self.pending {
 			self.cancel();
 			let mut bytes = 0;
-			// SAFETY: our own handle and its only read; returns at once when
-			// that has already completed.
+			// SAFETY: our own handle and its only read, which signals our event;
+			// returns at once when that has already completed.
 			unsafe {
 				GetOverlappedResult(self.handle, &raw const *self.overlapped, &raw mut bytes, 1)
 			};
@@ -284,8 +292,14 @@ impl Drop for Watch {
 				mem::forget((mem::take(&mut self.overlapped), mem::take(&mut self.buffer)));
 			}
 		}
-		// SAFETY: our own handle, closed once.
-		unsafe { CloseHandle(self.handle) };
+		// SAFETY: our own handles, closed once; a read still pending keeps the
+		// event itself alive.
+		unsafe {
+			CloseHandle(self.handle);
+			if !self.event.is_null() {
+				CloseHandle(self.event);
+			}
+		}
 	}
 }
 
